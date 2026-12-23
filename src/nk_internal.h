@@ -1,0 +1,428 @@
+#ifndef NK_INTERNAL_H
+#define NK_INTERNAL_H
+
+#include "nk.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------- logging ---------- */
+
+enum {
+    NK_LOG_ERROR = 0,
+    NK_LOG_WARN = 1,
+    NK_LOG_INFO = 2,
+    NK_LOG_DEBUG = 3
+};
+
+void nk_log_set_level(int level);
+int nk_log_level(void);
+void nk_log(int level, const char *fmt, ...);
+
+#define NK_LOGE(...) nk_log(NK_LOG_ERROR, __VA_ARGS__)
+#define NK_LOGW(...) nk_log(NK_LOG_WARN, __VA_ARGS__)
+#define NK_LOGI(...) nk_log(NK_LOG_INFO, __VA_ARGS__)
+#define NK_LOGD(...) nk_log(NK_LOG_DEBUG, __VA_ARGS__)
+
+/* ---------- errors ---------- */
+
+void nk_err_set(nk_error *err, const char *fmt, ...);
+
+/* ---------- arena ---------- */
+
+typedef struct nk_arena nk_arena;
+
+nk_arena *nk_arena_new(size_t block_size);
+void nk_arena_free(nk_arena *a);
+void *nk_arena_alloc(nk_arena *a, size_t size);
+void *nk_arena_calloc(nk_arena *a, size_t size);
+char *nk_arena_strndup(nk_arena *a, const char *s, size_t n);
+char *nk_arena_strdup(nk_arena *a, const char *s);
+char *nk_arena_printf(nk_arena *a, const char *fmt, ...);
+
+/* ---------- JSON ---------- */
+
+typedef enum {
+    NK_JSON_NULL = 0,
+    NK_JSON_BOOL,
+    NK_JSON_NUMBER,
+    NK_JSON_STRING,
+    NK_JSON_ARRAY,
+    NK_JSON_OBJECT
+} nk_json_type;
+
+typedef struct nk_json nk_json;
+
+struct nk_json {
+    nk_json_type type;
+    union {
+        int boolean;
+        double number;
+        struct {
+            const char *ptr;
+            size_t len;
+        } string;
+        struct {
+            nk_json **items;
+            size_t count;
+        } array;
+        struct {
+            nk_json **keys; /* string nodes */
+            nk_json **values;
+            size_t count;
+        } object;
+    } u;
+};
+
+nk_json *nk_json_parse(nk_arena *a, const char *data, size_t len, size_t *consumed, nk_error *err);
+const nk_json *nk_json_get(const nk_json *obj, const char *key);
+const nk_json *nk_json_at(const nk_json *arr, size_t idx);
+const char *nk_json_string(const nk_json *v, size_t *len);
+int nk_json_int(const nk_json *v, int def);
+int nk_json_bool(const nk_json *v, int def);
+
+/* ---------- misc utils ---------- */
+
+int nk_base64_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen);
+int nk_base64_url_decode(const char *in, size_t inlen, uint8_t *out, size_t cap, size_t *outlen);
+char *nk_base64_url_encode(nk_arena *a, const uint8_t *data, size_t len);
+int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen);
+char *nk_url_encode(nk_arena *a, const char *in, size_t inlen);
+int nk_parse_hostport(const char *s, char **host, int *port, int def_port, nk_arena *a);
+int nk_uuid_generate(char out[37]);
+int nk_uuid_parse(const char *text, uint8_t out[16]);
+uint32_t nk_rand32(void);
+void nk_rand_bytes(void *buf, size_t len);
+int nk_range_rand(int from, int to);
+
+/* ---------- net ---------- */
+
+typedef struct {
+    int fd;
+} nk_sock;
+
+int nk_tcp_listen(const char *host, int port, char *err, size_t errlen);
+int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen);
+int nk_set_nonblock(int fd, int on);
+int nk_set_nodelay(int fd);
+int nk_write_all(int fd, const void *buf, size_t len);
+int nk_read_full(int fd, void *buf, size_t len);
+
+/* ---------- TLS ---------- */
+
+typedef struct nk_tls nk_tls;
+typedef struct nk_tls_impl nk_tls_impl;
+typedef struct nk_reality nk_reality;
+
+typedef struct {
+    const char *sni;
+    const char *alpn; /* comma separated, may be NULL */
+    int verify;
+    const char *ca_file;
+    const uint8_t *reality_pubkey; /* 32 bytes, enables REALITY when set */
+    const uint8_t *reality_shortid;
+    size_t reality_shortid_len;
+} nk_tls_cfg;
+
+nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
+ssize_t nk_tls_read(nk_tls *t, void *buf, size_t len);
+ssize_t nk_tls_write(nk_tls *t, const void *buf, size_t len);
+void nk_tls_close(nk_tls *t);
+const char *nk_tls_backend(void);
+
+/* backend (tls_openssl.c / tls_mbedtls.c) */
+nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
+ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len);
+ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len);
+void nk_tls_lib_close(nk_tls_impl *t);
+const char *nk_tls_lib_backend(void);
+
+/* REALITY TLS 1.3 client (tls13.c) */
+nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
+ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len);
+ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len);
+void nk_reality_close(nk_reality *t);
+
+/* ---------- HTTP/1.1 client connection ---------- */
+
+typedef struct {
+    int fd;
+    nk_tls *tls;
+    const char *label;
+    char host[256];
+    char *head;
+    size_t head_cap, head_len;
+    int head_overflow;
+    unsigned char *rbuf;
+    size_t rcap, rpos, rlen;
+    int chunked;
+    long long body_left;
+    long long chunk_left;
+    int chunk_need_crlf;
+    int chunk_done;
+    int eof;
+    int conn_close;
+    int status;
+    char location[512];
+
+    /* HTTP/2 state (one active stream per connection) */
+    int h2;
+    uint32_t h2_stream;
+    uint32_t h2_next_stream;
+    int32_t h2_peer_window;
+    int32_t h2_peer_stream_window;
+    int32_t h2_init_window;
+    uint32_t h2_max_frame;
+    int h2_headers_done;
+    int h2_stream_done;
+    unsigned char *h2_frame;
+    uint32_t h2_frame_cap;
+    uint32_t h2_frame_len;
+    uint32_t h2_frame_off;
+    uint32_t h2_frame_flow;
+    uint8_t h2_frame_type;
+    uint8_t h2_frame_flags;
+    uint32_t h2_frame_sid;
+    unsigned char *h2_hpack;
+    size_t h2_hpack_cap;
+} nk_hconn;
+
+int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
+                  char *err, size_t errlen);
+void nk_hconn_close(nk_hconn *c);
+int nk_hconn_write(nk_hconn *c, const void *buf, size_t len, char *err, size_t errlen);
+int nk_hconn_printf(nk_hconn *c, char *err, size_t errlen, const char *fmt, ...);
+/* Sends a prepared HTTP/1.1 request head. In HTTP/2 mode it is translated
+ * into HPACK + HEADERS/CONTINUATION frames. has_body says whether DATA
+ * frames will follow. */
+int nk_hconn_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
+                       size_t errlen);
+/* Marks the end of a request body (HTTP/2 END_STREAM). No-op for HTTP/1.1. */
+int nk_hconn_end_request(nk_hconn *c, char *err, size_t errlen);
+int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen);
+ssize_t nk_hconn_read_body(nk_hconn *c, void *buf, size_t len);
+void nk_hconn_drain(nk_hconn *c);
+
+/* HTTP/2 internals (h2.c) */
+int nk_h2_init(nk_hconn *c, char *err, size_t errlen);
+int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
+                    size_t errlen);
+int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen);
+int nk_h2_end_stream(nk_hconn *c, char *err, size_t errlen);
+int nk_h2_read_response(nk_hconn *c, char *err, size_t errlen);
+ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len);
+void nk_h2_drain(nk_hconn *c);
+
+/* ---------- outbound / config model ---------- */
+
+enum {
+    NK_NET_TCP = 0,
+    NK_NET_XHTTP
+};
+
+enum {
+    NK_SEC_NONE = 0,
+    NK_SEC_TLS,
+    NK_SEC_REALITY
+};
+
+typedef struct {
+    char *key;
+    char *value;
+} nk_kv;
+
+typedef struct {
+    char *tag;
+    char *addr;
+    int port;
+    char *uuid;
+    char *flow;
+
+    int network;
+    int security;
+    char *sni;
+    char *alpn;
+    int allow_insecure;
+    char *fingerprint;
+
+    /* xhttp */
+    char *xp_host;
+    char *xp_path;
+    char *xp_mode;
+    char *up_method;
+    char *up_placement;
+    char *up_key;
+    int up_chunk;
+    int sc_max_post;
+    int sc_min_ms;
+    int no_grpc_header;
+    char *sess_placement, *sess_key;
+    char *seq_placement, *seq_key;
+
+    /* padding */
+    int pad_obfs;
+    char *pad_placement;
+    char *pad_key;
+    char *pad_header;
+    char *pad_method;
+    int pad_from, pad_to;
+
+    nk_kv *headers;
+    size_t nheaders;
+
+    /* reality */
+    char *r_pubkey;
+    char *r_shortid;
+    char *r_spiderx;
+} nk_outbound;
+
+enum {
+    NK_IN_SOCKS = 0,
+    NK_IN_HTTP,
+    NK_IN_TPROXY,
+    NK_IN_DOKODEMO
+};
+
+typedef struct {
+    int type;
+    char *listen;
+    int port;
+    char *dest_host; /* dokodemo-door target */
+    int dest_port;
+} nk_inbound;
+
+typedef struct {
+    char *remark;
+    nk_outbound *outbounds;
+    size_t nout;
+    nk_inbound *inbounds;
+    size_t ninbounds;
+    char *socks_listen;
+} nk_profile;
+
+struct nk_config {
+    nk_arena *arena;
+    nk_profile *profiles;
+    size_t nprofiles;
+};
+
+/* Resolved XHTTP behaviour used by the runtime. */
+enum {
+    NK_MODE_PACKET_UP = 0,
+    NK_MODE_STREAM_ONE,
+    NK_MODE_STREAM_UP
+};
+
+typedef struct {
+    int mode;
+    const char *path;
+    const char *host;
+    const char *method;
+    int data_in_header;
+    int data_in_cookie;
+    const char *data_key;
+    int post_size;
+    int min_interval_ms;
+    int pad_obfs;
+    const char *pad_placement;
+    const char *pad_key;
+    const char *pad_header;
+    const char *pad_method;
+    int pad_from, pad_to;
+    const char *sess_placement;
+    const char *sess_key;
+    const char *seq_placement;
+    const char *seq_key;
+} nk_xhttp_opts;
+
+void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *out);
+
+typedef struct nk_xhttp nk_xhttp;
+
+nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2);
+void nk_xhttp_free(nk_xhttp *x);
+int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen);
+int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen);
+int nk_xhttp_start_down(nk_xhttp *x, char *err, size_t errlen);
+int nk_xhttp_down_fd(const nk_xhttp *x);
+ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len);
+int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen);
+int nk_xhttp_packet_size(const nk_xhttp *x);
+
+int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_file,
+                 FILE *out, char *err, size_t errlen);
+
+/* ---------- SOCKS5 inbound ---------- */
+
+int nk_socks5_greeting(int fd, char *err, size_t errlen);
+int nk_socks5_request(int fd, int *cmd, char host[256], int *port, char *err, size_t errlen);
+int nk_socks5_reply(int fd, int rep, const char *bind_host, int bind_port, char *err,
+                    size_t errlen);
+
+/* SOCKS5 UDP ASSOCIATE relay. tcp_fd is the control connection, already past
+ * the greeting/request; this binds the relay socket, answers the request and
+ * pumps datagrams until the control connection closes. */
+typedef enum {
+    NK_UDP_SOCKS = 0, /* tcp_fd is the SOCKS control connection; udp_fd ignored */
+    NK_UDP_DNS        /* udp_fd is an already-bound socket; fixed target */
+} nk_udp_kind;
+
+int nk_udp_relay(nk_udp_kind kind, int tcp_fd, int udp_fd, const char *fixed_host,
+                 int fixed_port, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
+                 volatile int *stop, char *err, size_t errlen);
+
+/* ---------- crypto primitives (crypto.c) ---------- */
+
+enum {
+    NK_AEAD_AES128GCM = 0,
+    NK_AEAD_AES256GCM,
+    NK_AEAD_CHACHA20POLY1305
+};
+
+int nk_sha256(const void *data, size_t len, uint8_t out[32]);
+int nk_hmac_sha256(const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen,
+                   uint8_t out[32]);
+int nk_hmac_sha512(const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen,
+                   uint8_t out[64]);
+int nk_hkdf_extract_sha256(const uint8_t *salt, size_t saltlen, const uint8_t *ikm,
+                          size_t ikmlen, uint8_t out[32]);
+int nk_hkdf_expand_sha256(const uint8_t *prk, const uint8_t *info, size_t infolen,
+                         uint8_t *out, size_t outlen);
+int nk_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
+int nk_x25519_base(uint8_t out[32], const uint8_t scalar[32]);
+int nk_x25519_keypair(uint8_t pub[32], uint8_t priv[32]);
+int nk_x25519_shared(uint8_t out[32], const uint8_t priv[32], const uint8_t peer[32]);
+int nk_aead_seal(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad,
+                 size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                 size_t *outlen);
+int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad,
+                 size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                 size_t *outlen);
+
+/* ---------- ML-KEM-768 (third_party/mlkem) ---------- */
+
+#define NK_MLKEM768_EK 1184
+#define NK_MLKEM768_DK 2400
+#define NK_MLKEM768_CT 1088
+
+int nk_mlkem768_keypair(uint8_t ek[NK_MLKEM768_EK], uint8_t dk[NK_MLKEM768_DK]);
+int nk_mlkem768_encaps(uint8_t ct[NK_MLKEM768_CT], uint8_t ss[32],
+                      const uint8_t ek[NK_MLKEM768_EK]);
+int nk_mlkem768_decaps(uint8_t ss[32], const uint8_t ct[NK_MLKEM768_CT],
+                       const uint8_t dk[NK_MLKEM768_DK]);
+
+/* ---------- VLESS ---------- */
+size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid[16],
+                              int command, const char *host, int port);
+int nk_vless_read_response(nk_hconn *c, char *err, size_t errlen);
+
+#ifdef MSG_NOSIGNAL
+#define NK_MSG_NOSIGNAL MSG_NOSIGNAL
+#else
+#define NK_MSG_NOSIGNAL 0
+#endif
+
+#endif /* NK_INTERNAL_H */

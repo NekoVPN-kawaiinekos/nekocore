@@ -1,0 +1,703 @@
+#include "nk_internal.h"
+
+#include <errno.h>
+#include <limits.h>
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static const char *jstr(const nk_json *o, const char *key)
+{
+    return nk_json_string(nk_json_get(o, key), NULL);
+}
+
+static char *jstr_dup(nk_arena *a, const nk_json *o, const char *key)
+{
+    const char *s = jstr(o, key);
+    return s ? nk_arena_strdup(a, s) : NULL;
+}
+
+static void jrange(const nk_json *v, int *from, int *to)
+{
+    if (!v)
+        return;
+    if (v->type == NK_JSON_NUMBER) {
+        *from = *to = (int)v->u.number;
+    } else if (v->type == NK_JSON_STRING && v->u.string.ptr) {
+        const char *s = v->u.string.ptr;
+        char *end = NULL;
+        long lo = strtol(s, &end, 10);
+        if (end && *end == '-') {
+            long hi = strtol(end + 1, NULL, 10);
+            *from = (int)lo;
+            *to = (int)hi;
+        } else if (end && *end == '\0') {
+            *from = *to = (int)lo;
+        }
+    } else if (v->type == NK_JSON_ARRAY && v->u.array.count >= 1) {
+        *from = nk_json_int(nk_json_at(v, 0), 0);
+        *to = v->u.array.count > 1 ? nk_json_int(nk_json_at(v, 1), *from) : *from;
+    } else if (v->type == NK_JSON_OBJECT) {
+        int f = nk_json_int(nk_json_get(v, "from"), 0);
+        int t = nk_json_int(nk_json_get(v, "to"), 0);
+        if (f)
+            *from = f;
+        if (t)
+            *to = t;
+    }
+}
+
+static char *json_join_alpn(nk_arena *a, const nk_json *arr)
+{
+    if (!arr || arr->type != NK_JSON_ARRAY || arr->u.array.count == 0)
+        return NULL;
+    size_t total = 0;
+    for (size_t i = 0; i < arr->u.array.count; i++) {
+        const char *s = nk_json_string(nk_json_at(arr, i), NULL);
+        if (s)
+            total += strlen(s) + 1;
+    }
+    char *out = (char *)nk_arena_alloc(a, total + 1);
+    if (!out)
+        return NULL;
+    out[0] = '\0';
+    for (size_t i = 0; i < arr->u.array.count; i++) {
+        const char *s = nk_json_string(nk_json_at(arr, i), NULL);
+        if (!s)
+            continue;
+        if (out[0])
+            strcat(out, ",");
+        strcat(out, s);
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* XHTTP settings                                                      */
+/* ------------------------------------------------------------------ */
+
+static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x)
+{
+    if (!x || x->type != NK_JSON_OBJECT)
+        return;
+
+    const char *s;
+    if ((s = jstr(x, "mode")))
+        ob->xp_mode = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "host")))
+        ob->xp_host = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "path")))
+        ob->xp_path = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "uplinkHTTPMethod")))
+        ob->up_method = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "uplinkDataPlacement")))
+        ob->up_placement = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "uplinkDataKey")))
+        ob->up_key = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "sessionIDPlacement")))
+        ob->sess_placement = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "sessionIDKey")))
+        ob->sess_key = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "seqPlacement")))
+        ob->seq_placement = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "seqKey")))
+        ob->seq_key = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "xPaddingPlacement")))
+        ob->pad_placement = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "xPaddingKey")))
+        ob->pad_key = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "xPaddingHeader")))
+        ob->pad_header = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "xPaddingMethod")))
+        ob->pad_method = nk_arena_strdup(a, s);
+
+    const nk_json *v;
+    if ((v = nk_json_get(x, "xPaddingObfsMode")))
+        ob->pad_obfs = nk_json_bool(v, 0);
+    if ((v = nk_json_get(x, "noGRPCHeader")))
+        ob->no_grpc_header = nk_json_bool(v, 0);
+
+    int from = 0, to = 0;
+    if ((v = nk_json_get(x, "xPaddingBytes"))) {
+        jrange(v, &from, &to);
+        if (to > 0) {
+            ob->pad_from = from;
+            ob->pad_to = to;
+        }
+    }
+    if ((v = nk_json_get(x, "scMaxEachPostBytes"))) {
+        jrange(v, &from, &to);
+        if (to > 0)
+            ob->sc_max_post = to;
+    }
+    if ((v = nk_json_get(x, "scMinPostsIntervalMs"))) {
+        jrange(v, &from, &to);
+        if (from > 0)
+            ob->sc_min_ms = from;
+    }
+    if ((v = nk_json_get(x, "uplinkChunkSize"))) {
+        jrange(v, &from, &to);
+        if (to > 0)
+            ob->up_chunk = to;
+    }
+
+    const nk_json *h = nk_json_get(x, "headers");
+    if (h && h->type == NK_JSON_OBJECT) {
+        ob->headers = (nk_kv *)nk_arena_calloc(a, h->u.object.count * sizeof(nk_kv));
+        ob->nheaders = 0;
+        for (size_t i = 0; ob->headers && i < h->u.object.count; i++) {
+            const char *k = nk_json_string(h->u.object.keys[i], NULL);
+            const char *val = nk_json_string(h->u.object.values[i], NULL);
+            if (!k || !val)
+                continue;
+            ob->headers[ob->nheaders].key = nk_arena_strdup(a, k);
+            ob->headers[ob->nheaders].value = nk_arena_strdup(a, val);
+            ob->nheaders++;
+        }
+    }
+}
+
+static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err)
+{
+    if (!xs || xs->type != NK_JSON_OBJECT)
+        return;
+    const nk_json *extra = nk_json_get(xs, "extra");
+    if (extra) {
+        const nk_json *ex = extra;
+        if (extra->type == NK_JSON_STRING) {
+            size_t len = 0;
+            const char *s = nk_json_string(extra, &len);
+            ex = nk_json_parse(a, s, len, NULL, err);
+        }
+        if (ex && ex->type == NK_JSON_OBJECT)
+            xhttp_apply(ob, a, ex);
+        /* Xray keeps host/path/mode from the outer object. */
+        if ((ex = nk_json_get(xs, "host")))
+            ob->xp_host = nk_arena_strdup(a, nk_json_string(ex, NULL));
+        if ((ex = nk_json_get(xs, "path")))
+            ob->xp_path = nk_arena_strdup(a, nk_json_string(ex, NULL));
+        if ((ex = nk_json_get(xs, "mode")))
+            ob->xp_mode = nk_arena_strdup(a, nk_json_string(ex, NULL));
+    } else {
+        xhttp_apply(ob, a, xs);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* outbound                                                            */
+/* ------------------------------------------------------------------ */
+
+static void outbound_defaults(nk_outbound *ob)
+{
+    if (!ob->xp_path)
+        ob->xp_path = (char *)"/";
+    if (!ob->sc_max_post)
+        ob->sc_max_post = 1000000;
+    if (!ob->sc_min_ms)
+        ob->sc_min_ms = 30;
+    if (!ob->pad_from && !ob->pad_to) {
+        ob->pad_from = 100;
+        ob->pad_to = 1000;
+    }
+}
+
+static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_error *err)
+{
+    memset(ob, 0, sizeof(*ob));
+    ob->tag = jstr_dup(a, o, "tag");
+    if (!ob->tag)
+        ob->tag = nk_arena_strdup(a, "vless");
+
+    const nk_json *settings = nk_json_get(o, "settings");
+    const nk_json *vnext = nk_json_at(nk_json_get(settings, "vnext"), 0);
+    if (!vnext) {
+        nk_err_set(err, "vless outbound %s: no vnext", ob->tag);
+        return -1;
+    }
+    ob->addr = jstr_dup(a, vnext, "address");
+    ob->port = nk_json_int(nk_json_get(vnext, "port"), 443);
+    const nk_json *user = nk_json_at(nk_json_get(vnext, "users"), 0);
+    if (user) {
+        ob->uuid = jstr_dup(a, user, "id");
+        ob->flow = jstr_dup(a, user, "flow");
+    }
+    if (!ob->addr || !ob->uuid) {
+        nk_err_set(err, "vless outbound %s: missing address or id", ob->tag);
+        return -1;
+    }
+
+    const nk_json *ss = nk_json_get(o, "streamSettings");
+    const char *net = jstr(ss, "network");
+    if (net && !strcmp(net, "xhttp"))
+        ob->network = NK_NET_XHTTP;
+    else
+        ob->network = NK_NET_TCP;
+
+    const char *sec = jstr(ss, "security");
+    if (sec && !strcmp(sec, "tls"))
+        ob->security = NK_SEC_TLS;
+    else if (sec && !strcmp(sec, "reality"))
+        ob->security = NK_SEC_REALITY;
+    else
+        ob->security = NK_SEC_NONE;
+
+    const nk_json *ts = nk_json_get(ss, "tlsSettings");
+    if (ts) {
+        ob->sni = jstr_dup(a, ts, "serverName");
+        ob->alpn = json_join_alpn(a, nk_json_get(ts, "alpn"));
+        ob->allow_insecure = nk_json_bool(nk_json_get(ts, "allowInsecure"), 0);
+        ob->fingerprint = jstr_dup(a, ts, "fingerprint");
+    }
+    const nk_json *rs = nk_json_get(ss, "realitySettings");
+    if (rs) {
+        ob->sni = jstr_dup(a, rs, "serverName");
+        ob->r_pubkey = jstr_dup(a, rs, "publicKey");
+        ob->r_shortid = jstr_dup(a, rs, "shortId");
+        ob->r_spiderx = jstr_dup(a, rs, "spiderX");
+        ob->fingerprint = jstr_dup(a, rs, "fingerprint");
+        ob->alpn = json_join_alpn(a, nk_json_get(rs, "alpn"));
+    }
+
+    parse_xhttp(ob, a, nk_json_get(ss, "xhttpSettings"), err);
+    outbound_defaults(ob);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* share links                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *scheme;
+    char *userinfo;
+    char *host;
+    int port;
+    char *path;
+    char *query;
+    char *fragment;
+} nk_url;
+
+static int url_split(nk_arena *a, const char *s, nk_url *u)
+{
+    memset(u, 0, sizeof(*u));
+    const char *sep = strstr(s, "://");
+    if (!sep)
+        return -1;
+    u->scheme = nk_arena_strndup(a, s, (size_t)(sep - s));
+    const char *p = sep + 3;
+    const char *authority_end = p + strcspn(p, "/?#");
+    const char *at = NULL;
+    for (const char *q = p; q < authority_end; q++)
+        if (*q == '@')
+            at = q;
+    if (at) {
+        u->userinfo = nk_arena_strndup(a, p, (size_t)(at - p));
+        p = at + 1;
+    }
+    const char *host_end = authority_end;
+    if (*p == '[') {
+        const char *close = memchr(p, ']', (size_t)(authority_end - p));
+        if (!close)
+            return -1;
+        u->host = nk_arena_strndup(a, p + 1, (size_t)(close - p - 1));
+        if (close + 1 < authority_end && close[1] == ':')
+            u->port = atoi(close + 2);
+        p = close + 1;
+    } else {
+        const char *colon = memchr(p, ':', (size_t)(host_end - p));
+        if (colon) {
+            u->host = nk_arena_strndup(a, p, (size_t)(colon - p));
+            u->port = atoi(colon + 1);
+        } else {
+            u->host = nk_arena_strndup(a, p, (size_t)(host_end - p));
+        }
+    }
+    p = authority_end;
+    if (*p == '/') {
+        const char *end = p + strcspn(p, "?#");
+        u->path = nk_arena_strndup(a, p, (size_t)(end - p));
+        p = end;
+    }
+    if (*p == '?') {
+        const char *end = p + strcspn(p, "#");
+        u->query = nk_arena_strndup(a, p + 1, (size_t)(end - p - 1));
+        p = end;
+    }
+    if (*p == '#') {
+        size_t n = strlen(p + 1);
+        nk_url_decode(a, p + 1, n, &u->fragment, NULL);
+    }
+    if (!u->port)
+        u->port = 443;
+    return 0;
+}
+
+static char *query_get(nk_arena *a, const char *query, const char *key)
+{
+    if (!query)
+        return NULL;
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        const char *end = amp ? amp : p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == klen && !memcmp(p, key, klen)) {
+            char *val = NULL;
+            size_t vlen = 0;
+            if (nk_url_decode(a, eq + 1, (size_t)(end - eq - 1), &val, &vlen) == 0)
+                return val;
+        }
+        p = amp ? amp + 1 : end;
+    }
+    return NULL;
+}
+
+static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
+{
+    nk_arena *a = cfg->arena;
+    nk_url u;
+    if (url_split(a, line, &u) != 0)
+        return -1;
+
+    char *scheme = u.scheme;
+    if (!scheme)
+        return -1;
+    if (strcmp(scheme, "vless")) {
+        NK_LOGW("skipping unsupported link scheme %s", scheme);
+        return -1;
+    }
+
+    nk_outbound *ob = (nk_outbound *)nk_arena_calloc(a, sizeof(*ob));
+    if (!ob)
+        return -1;
+    memset(ob, 0, sizeof(*ob));
+    ob->tag = nk_arena_printf(a, "link-%lu", (unsigned long)prof->nout);
+    ob->addr = u.host;
+    ob->port = u.port;
+    ob->uuid = u.userinfo;
+    ob->flow = query_get(a, u.query, "flow");
+    ob->network = NK_NET_XHTTP;
+    ob->sni = query_get(a, u.query, "sni");
+    ob->alpn = query_get(a, u.query, "alpn");
+    ob->fingerprint = query_get(a, u.query, "fp");
+    ob->xp_host = query_get(a, u.query, "host");
+    ob->xp_path = query_get(a, u.query, "path");
+    ob->xp_mode = query_get(a, u.query, "mode");
+    ob->r_pubkey = query_get(a, u.query, "pbk");
+    ob->r_shortid = query_get(a, u.query, "sid");
+    ob->r_spiderx = query_get(a, u.query, "spx");
+
+    char *type = query_get(a, u.query, "type");
+    if (type && !strcmp(type, "tcp"))
+        ob->network = NK_NET_TCP;
+
+    char *sec = query_get(a, u.query, "security");
+    if (sec && !strcmp(sec, "reality"))
+        ob->security = NK_SEC_REALITY;
+    else if (sec && !strcmp(sec, "tls"))
+        ob->security = NK_SEC_TLS;
+    else
+        ob->security = NK_SEC_NONE;
+
+    char *extra = query_get(a, u.query, "extra");
+    if (extra && ob->network == NK_NET_XHTTP) {
+        nk_error err;
+        memset(&err, 0, sizeof(err));
+        nk_json *ex = nk_json_parse(a, extra, strlen(extra), NULL, &err);
+        if (ex && ex->type == NK_JSON_OBJECT)
+            xhttp_apply(ob, a, ex);
+    }
+    if (!ob->xp_host)
+        ob->xp_host = ob->sni;
+    outbound_defaults(ob);
+
+    if (!prof->remark && u.fragment)
+        prof->remark = u.fragment;
+
+    /* grow the outbound array: linked list of one-element arrays */
+    nk_outbound *arr = (nk_outbound *)nk_arena_alloc(a, (prof->nout + 1) * sizeof(*arr));
+    if (!arr)
+        return -1;
+    if (prof->nout)
+        memcpy(arr, prof->outbounds, prof->nout * sizeof(*arr));
+    arr[prof->nout] = *ob;
+    prof->outbounds = arr;
+    prof->nout++;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON profile                                                        */
+/* ------------------------------------------------------------------ */
+
+static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
+{
+    nk_arena *a = cfg->arena;
+    if (!o || o->type != NK_JSON_OBJECT) {
+        p->remark = nk_arena_strdup(a, "invalid profile");
+        return;
+    }
+    const char *remark = jstr(o, "remarks");
+    p->remark = remark ? nk_arena_strdup(a, remark) : NULL;
+
+    const nk_json *inbounds = nk_json_get(o, "inbounds");
+    size_t icount = inbounds && inbounds->type == NK_JSON_ARRAY ? inbounds->u.array.count : 0;
+    if (icount) {
+        p->inbounds = (nk_inbound *)nk_arena_calloc(a, icount * sizeof(nk_inbound));
+        for (size_t i = 0; p->inbounds && i < icount; i++) {
+            const nk_json *in = nk_json_at(inbounds, i);
+            const char *proto = jstr(in, "protocol");
+            int port = nk_json_int(nk_json_get(in, "port"), 0);
+            const char *listen = jstr(in, "listen");
+            if (!proto || port <= 0)
+                continue;
+            nk_inbound ib;
+            memset(&ib, 0, sizeof(ib));
+            ib.listen = nk_arena_strdup(a, listen ? listen : "127.0.0.1");
+            ib.port = port;
+            if (!strcmp(proto, "socks")) {
+                ib.type = NK_IN_SOCKS;
+                if (!p->socks_listen)
+                    p->socks_listen = nk_arena_printf(a, "%s:%d", ib.listen, port);
+            } else if (!strcmp(proto, "http")) {
+                ib.type = NK_IN_HTTP;
+            } else if (!strcmp(proto, "dokodemo-door")) {
+                const nk_json *sockopt = nk_json_get(nk_json_get(in, "streamSettings"), "sockopt");
+                const char *tproxy = jstr(sockopt, "tproxy");
+                if (tproxy && strcmp(tproxy, "off")) {
+                    ib.type = NK_IN_TPROXY;
+                } else {
+                    const nk_json *settings = nk_json_get(in, "settings");
+                    const char *addr = jstr(settings, "address");
+                    int dport = nk_json_int(nk_json_get(settings, "port"), 0);
+                    if (!addr || dport <= 0)
+                        continue;
+                    ib.type = NK_IN_DOKODEMO;
+                    ib.dest_host = nk_arena_strdup(a, addr);
+                    ib.dest_port = dport;
+                }
+            } else {
+                continue;
+            }
+            p->inbounds[p->ninbounds++] = ib;
+        }
+    }
+
+    const nk_json *outs = nk_json_get(o, "outbounds");
+    size_t count = 0;
+    for (size_t i = 0; outs && i < outs->u.array.count; i++) {
+        const char *proto = jstr(nk_json_at(outs, i), "protocol");
+        if (proto && !strcmp(proto, "vless"))
+            count++;
+    }
+    if (!count)
+        return;
+    p->outbounds = (nk_outbound *)nk_arena_calloc(a, count * sizeof(nk_outbound));
+    if (!p->outbounds)
+        return;
+    nk_error err;
+    memset(&err, 0, sizeof(err));
+    for (size_t i = 0; i < outs->u.array.count; i++) {
+        const nk_json *ob = nk_json_at(outs, i);
+        const char *proto = jstr(ob, "protocol");
+        if (!proto || strcmp(proto, "vless"))
+            continue;
+        if (parse_vless_json(&p->outbounds[p->nout], a, ob, &err) == 0)
+            p->nout++;
+        else
+            NK_LOGW("%s", err.message);
+    }
+    if (!p->remark && p->nout)
+        p->remark = nk_arena_strdup(a, p->outbounds[0].tag);
+}
+
+/* ------------------------------------------------------------------ */
+/* loading                                                             */
+/* ------------------------------------------------------------------ */
+
+static int looks_json(const char *s)
+{
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+        s++;
+    return *s == '{' || *s == '[';
+}
+
+static int looks_links(const char *s, size_t len)
+{
+    for (size_t i = 0; i + 3 < len; i++)
+        if (s[i] == ':' && s[i + 1] == '/' && s[i + 2] == '/')
+            return 1;
+    return 0;
+}
+
+static nk_config *load_json(nk_arena *a, const char *data, size_t len, nk_error *err)
+{
+    nk_config *cfg = (nk_config *)nk_arena_calloc(a, sizeof(*cfg));
+    if (!cfg)
+        return NULL;
+    cfg->arena = a;
+    nk_json *root = nk_json_parse(a, data, len, NULL, err);
+    if (!root)
+        return NULL;
+
+    if (root->type == NK_JSON_ARRAY) {
+        cfg->nprofiles = root->u.array.count;
+        cfg->profiles = (nk_profile *)nk_arena_calloc(a, cfg->nprofiles * sizeof(nk_profile));
+        for (size_t i = 0; cfg->profiles && i < cfg->nprofiles; i++)
+            profile_from_json(cfg, &cfg->profiles[i], nk_json_at(root, i));
+    } else if (root->type == NK_JSON_OBJECT) {
+        cfg->nprofiles = 1;
+        cfg->profiles = (nk_profile *)nk_arena_calloc(a, sizeof(nk_profile));
+        if (!cfg->profiles)
+            return NULL;
+        profile_from_json(cfg, &cfg->profiles[0], root);
+    } else {
+        nk_err_set(err, "JSON root is not an object or array");
+        return NULL;
+    }
+    return cfg;
+}
+
+static nk_config *load_links(nk_arena *a, const char *data, size_t len, nk_error *err)
+{
+    nk_config *cfg = (nk_config *)nk_arena_calloc(a, sizeof(*cfg));
+    if (!cfg)
+        return NULL;
+    cfg->arena = a;
+    cfg->nprofiles = 1;
+    cfg->profiles = (nk_profile *)nk_arena_calloc(a, sizeof(nk_profile));
+    if (!cfg->profiles)
+        return NULL;
+    nk_profile *p = &cfg->profiles[0];
+
+    char *copy = nk_arena_strndup(a, data, len);
+    if (!copy) {
+        nk_err_set(err, "out of memory");
+        return NULL;
+    }
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        while (*line == ' ' || *line == '\t')
+            line++;
+        if (*line)
+            parse_link(cfg, p, line);
+    }
+    if (!p->remark)
+        p->remark = nk_arena_strdup(a, "links");
+    return cfg;
+}
+
+nk_config *nk_config_load_string(const char *data, size_t len, nk_error *err)
+{
+    nk_arena *a = nk_arena_new(65536);
+    if (!a) {
+        nk_err_set(err, "out of memory");
+        return NULL;
+    }
+    nk_config *cfg = NULL;
+
+    if (looks_json(data)) {
+        cfg = load_json(a, data, len, err);
+    } else if (looks_links(data, len)) {
+        cfg = load_links(a, data, len, err);
+    } else {
+        char *dec = NULL;
+        size_t dlen = 0;
+        if (nk_base64_decode(a, data, len, &dec, &dlen) == 0) {
+            if (looks_json(dec))
+                cfg = load_json(a, dec, dlen, err);
+            else if (looks_links(dec, dlen))
+                cfg = load_links(a, dec, dlen, err);
+        }
+        if (!cfg && !err->message[0])
+            nk_err_set(err, "unrecognized subscription format");
+    }
+
+    if (!cfg) {
+        nk_arena_free(a);
+        return NULL;
+    }
+    return cfg;
+}
+
+nk_config *nk_config_load_file(const char *path, nk_error *err)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        nk_err_set(err, "open %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        nk_err_set(err, "seek %s failed", path);
+        return NULL;
+    }
+    long sz = ftell(f);
+    rewind(f);
+    if (sz < 0) {
+        fclose(f);
+        nk_err_set(err, "tell %s failed", path);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        nk_err_set(err, "out of memory");
+        return NULL;
+    }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) {
+        free(buf);
+        nk_err_set(err, "short read on %s", path);
+        return NULL;
+    }
+    nk_config *cfg = nk_config_load_string(buf, got, err);
+    free(buf);
+    return cfg;
+}
+
+void nk_config_free(nk_config *cfg)
+{
+    if (!cfg)
+        return;
+    nk_arena_free(cfg->arena);
+}
+
+int nk_config_profile_count(const nk_config *cfg)
+{
+    return cfg ? (int)cfg->nprofiles : 0;
+}
+
+const char *nk_config_profile_remark(const nk_config *cfg, int profile)
+{
+    if (!cfg || profile < 0 || (size_t)profile >= cfg->nprofiles)
+        return NULL;
+    return cfg->profiles[profile].remark;
+}
+
+int nk_config_outbound_count(const nk_config *cfg, int profile)
+{
+    if (!cfg || profile < 0 || (size_t)profile >= cfg->nprofiles)
+        return 0;
+    return (int)cfg->profiles[profile].nout;
+}
+
+const char *nk_config_outbound_tag(const nk_config *cfg, int profile, int index)
+{
+    if (!cfg || profile < 0 || (size_t)profile >= cfg->nprofiles)
+        return NULL;
+    nk_profile *p = &cfg->profiles[profile];
+    if (index < 0 || (size_t)index >= p->nout)
+        return NULL;
+    return p->outbounds[index].tag;
+}
+
+const char *nk_config_socks_listen(const nk_config *cfg, int profile)
+{
+    if (!cfg || profile < 0 || (size_t)profile >= cfg->nprofiles)
+        return NULL;
+    return cfg->profiles[profile].socks_listen;
+}

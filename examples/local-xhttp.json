@@ -1,0 +1,28 @@
+{
+  "remarks": "local XHTTP example (no TLS)",
+  "inbounds": [
+    { "protocol": "socks", "listen": "127.0.0.1", "port": 10808 }
+  ],
+  "outbounds": [
+    {
+      "tag": "local-xhttp",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 18443,
+            "users": [
+              { "id": "00000000-0000-0000-0000-000000000000", "flow": "" }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": { "mode": "packet-up", "host": "127.0.0.1", "path": "/test" }
+      }
+    }
+  ]
+}

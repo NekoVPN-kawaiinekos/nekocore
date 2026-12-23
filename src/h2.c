@@ -1,0 +1,550 @@
+#include "nk_internal.h"
+
+#include <errno.h>
+#include <strings.h>
+#include <sys/socket.h>
+
+/* HTTP/2 framing, flow control and a write-only HPACK encoder.
+ * We never decode HPACK: response header blocks are skipped, status is not
+ * exposed. Only DATA/END_STREAM/RST_STREAM/WINDOW_UPDATE matter to us. */
+
+#define H2_FRAME_DATA 0x0
+#define H2_FRAME_HEADERS 0x1
+#define H2_FRAME_PRIORITY 0x2
+#define H2_FRAME_RST 0x3
+#define H2_FRAME_SETTINGS 0x4
+#define H2_FRAME_PUSH 0x5
+#define H2_FRAME_PING 0x6
+#define H2_FRAME_GOAWAY 0x7
+#define H2_FRAME_WINDOW 0x8
+#define H2_FRAME_CONT 0x9
+
+#define H2_FLAG_END_STREAM 0x1
+#define H2_FLAG_ACK 0x1
+#define H2_FLAG_END_HEADERS 0x4
+#define H2_FLAG_PADDED 0x8
+#define H2_FLAG_PRIORITY 0x20
+
+static int raw_write(nk_hconn *c, const void *buf, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    while (len) {
+        ssize_t n = c->tls ? nk_tls_write(c->tls, p, len) : send(c->fd, p, len, NK_MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int raw_read(nk_hconn *c, void *buf, size_t len)
+{
+    unsigned char *p = (unsigned char *)buf;
+    while (len) {
+        ssize_t n = c->tls ? nk_tls_read(c->tls, p, len) : recv(c->fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int send_frame(nk_hconn *c, uint8_t type, uint8_t flags, uint32_t sid,
+                      const void *payload, uint32_t len)
+{
+    unsigned char hdr[9];
+    hdr[0] = (unsigned char)(len >> 16);
+    hdr[1] = (unsigned char)(len >> 8);
+    hdr[2] = (unsigned char)len;
+    hdr[3] = type;
+    hdr[4] = flags;
+    hdr[5] = (unsigned char)((sid >> 24) & 0x7F);
+    hdr[6] = (unsigned char)(sid >> 16);
+    hdr[7] = (unsigned char)(sid >> 8);
+    hdr[8] = (unsigned char)sid;
+    if (raw_write(c, hdr, sizeof(hdr)) < 0)
+        return -1;
+    if (len && raw_write(c, payload, len) < 0)
+        return -1;
+    return 0;
+}
+
+static uint32_t be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+int nk_h2_init(nk_hconn *c, char *err, size_t errlen)
+{
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    c->h2 = 1;
+    c->h2_next_stream = 1;
+    c->h2_peer_window = 65535;
+    c->h2_peer_stream_window = 65535;
+    c->h2_init_window = 65535;
+    c->h2_max_frame = 16384;
+    c->h2_frame_cap = 16384;
+    c->h2_frame = (unsigned char *)malloc(c->h2_frame_cap);
+    if (!c->h2_frame) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    if (raw_write(c, preface, sizeof(preface) - 1) < 0 ||
+        send_frame(c, H2_FRAME_SETTINGS, 0, 0, NULL, 0) < 0) {
+        snprintf(err, errlen, "h2: cannot send preface");
+        return -1;
+    }
+    return 0;
+}
+
+static int read_frame(nk_hconn *c)
+{
+    unsigned char hdr[9];
+    if (raw_read(c, hdr, sizeof(hdr)) < 0)
+        return -1;
+    uint32_t len = ((uint32_t)hdr[0] << 16) | ((uint32_t)hdr[1] << 8) | hdr[2];
+    c->h2_frame_type = hdr[3];
+    c->h2_frame_flags = hdr[4];
+    c->h2_frame_sid = (((uint32_t)hdr[5] & 0x7F) << 24) | ((uint32_t)hdr[6] << 16) |
+                      ((uint32_t)hdr[7] << 8) | hdr[8];
+    c->h2_frame_len = len;
+    c->h2_frame_off = 0;
+    c->h2_frame_flow = len;
+    if (len > c->h2_frame_cap)
+        return -1;
+    if (len && raw_read(c, c->h2_frame, len) < 0)
+        return -1;
+    return 0;
+}
+
+/* Handles one frame. Returns -1 on a fatal connection/stream error. */
+static int process_frame(nk_hconn *c, int *have_data)
+{
+    *have_data = 0;
+    switch (c->h2_frame_type) {
+    case H2_FRAME_SETTINGS:
+        if (!(c->h2_frame_flags & H2_FLAG_ACK)) {
+            for (uint32_t i = 0; i + 6 <= c->h2_frame_len; i += 6) {
+                uint16_t id = (uint16_t)((c->h2_frame[i] << 8) | c->h2_frame[i + 1]);
+                uint32_t val = be32(c->h2_frame + i + 2);
+                if (id == 4) { /* INITIAL_WINDOW_SIZE */
+                    int32_t delta = (int32_t)val - c->h2_init_window;
+                    c->h2_init_window = (int32_t)val;
+                    c->h2_peer_stream_window += delta;
+                } else if (id == 5) { /* MAX_FRAME_SIZE */
+                    c->h2_max_frame = val;
+                }
+            }
+            send_frame(c, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, NULL, 0);
+            NK_LOGD("h2: settings acked (peer window %d, max frame %u)",
+                    c->h2_peer_stream_window, c->h2_max_frame);
+        }
+        break;
+    case H2_FRAME_PING:
+        if (!(c->h2_frame_flags & H2_FLAG_ACK) && c->h2_frame_len >= 8)
+            send_frame(c, H2_FRAME_PING, H2_FLAG_ACK, 0, c->h2_frame, 8);
+        break;
+    case H2_FRAME_WINDOW: {
+        if (c->h2_frame_len < 4)
+            break;
+        int32_t inc = (int32_t)(be32(c->h2_frame) & 0x7FFFFFFF);
+        if (c->h2_frame_sid == 0)
+            c->h2_peer_window += inc;
+        else if (c->h2_frame_sid == c->h2_stream)
+            c->h2_peer_stream_window += inc;
+        break;
+    }
+    case H2_FRAME_GOAWAY:
+        NK_LOGW("h2: GOAWAY last_stream=%u error=0x%x",
+                c->h2_frame_len >= 8 ? be32(c->h2_frame) & 0x7fffffff : 0,
+                c->h2_frame_len >= 8 ? be32(c->h2_frame + 4) : 0);
+        return -1;
+    case H2_FRAME_RST:
+        if (c->h2_frame_sid == c->h2_stream) {
+            NK_LOGW("h2: RST_STREAM error=0x%x",
+                    c->h2_frame_len >= 4 ? be32(c->h2_frame) : 0);
+            return -1;
+        }
+        break;
+    case H2_FRAME_HEADERS:
+        if (c->h2_frame_sid == c->h2_stream) {
+            c->h2_headers_done = 1;
+            if (c->h2_frame_flags & H2_FLAG_END_STREAM)
+                c->h2_stream_done = 1;
+        }
+        break;
+    case H2_FRAME_DATA:
+        if (c->h2_frame_sid == c->h2_stream) {
+            if (c->h2_frame_flags & H2_FLAG_END_STREAM)
+                c->h2_stream_done = 1;
+            if (c->h2_frame_flags & H2_FLAG_PADDED) {
+                if (c->h2_frame_len < 1)
+                    break;
+                uint32_t pad = c->h2_frame[0];
+                if (pad + 1 > c->h2_frame_len)
+                    pad = 0;
+                c->h2_frame_off = 1;
+                c->h2_frame_len -= 1 + pad;
+            }
+            *have_data = c->h2_frame_len > 0;
+            if (*have_data)
+                return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int pump(nk_hconn *c)
+{
+    for (;;) {
+        if (read_frame(c) < 0)
+            return -1;
+        int have_data = 0;
+        if (process_frame(c, &have_data) < 0)
+            return -1;
+        if (have_data || c->h2_headers_done || c->h2_stream_done)
+            return 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* HPACK encoding (literal header field without indexing, no Huffman)  */
+/* ------------------------------------------------------------------ */
+
+static size_t int_len(size_t v, int prefix)
+{
+    size_t max = ((size_t)1 << prefix) - 1;
+    size_t n = 1;
+    if (v >= max) {
+        v -= max;
+        while (v >= 128) {
+            v >>= 7;
+            n++;
+        }
+        n++;
+    }
+    return n;
+}
+
+static size_t put_int(unsigned char *out, size_t v, int prefix, unsigned char pattern)
+{
+    size_t max = ((size_t)1 << prefix) - 1;
+    size_t o = 0;
+    if (v < max) {
+        out[o++] = (unsigned char)(pattern | v);
+    } else {
+        out[o++] = (unsigned char)(pattern | max);
+        v -= max;
+        while (v >= 128) {
+            out[o++] = (unsigned char)((v & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out[o++] = (unsigned char)v;
+    }
+    return o;
+}
+
+static size_t lit_size(const char *name, size_t nl, const char *val, size_t vl)
+{
+    (void)name;
+    return 1 + int_len(nl, 7) + nl + int_len(vl, 7) + vl;
+}
+
+static size_t put_lit(unsigned char *out, const char *name, size_t nl, const char *val,
+                      size_t vl)
+{
+    size_t o = 0;
+    out[o++] = 0; /* literal without indexing, new name */
+    o += put_int(out + o, nl, 7, 0);
+    for (size_t i = 0; i < nl; i++) {
+        char ch = name[i];
+        if (ch >= 'A' && ch <= 'Z')
+            ch = (char)(ch - 'A' + 'a');
+        out[o++] = (unsigned char)ch;
+    }
+    o += put_int(out + o, vl, 7, 0);
+    memcpy(out + o, val, vl);
+    o += vl;
+    return o;
+}
+
+typedef struct {
+    const char *method;
+    size_t method_len;
+    const char *path;
+    size_t path_len;
+    const char *authority;
+    size_t authority_len;
+    const char *headers; /* first header line */
+    size_t headers_len;
+} head_parts;
+
+static int parse_head(const char *head, size_t len, head_parts *hp)
+{
+    memset(hp, 0, sizeof(*hp));
+    const char *end = head + len;
+    const char *eol = head;
+    while (eol < end && !(eol + 1 < end && eol[0] == '\r' && eol[1] == '\n'))
+        eol++;
+    const char *line_end = eol;
+    const char *sp1 = memchr(head, ' ', (size_t)(line_end - head));
+    if (!sp1)
+        return -1;
+    hp->method = head;
+    hp->method_len = (size_t)(sp1 - head);
+    const char *p2 = sp1 + 1;
+    const char *sp2 = memchr(p2, ' ', (size_t)(line_end - p2));
+    if (!sp2)
+        return -1;
+    hp->path = p2;
+    hp->path_len = (size_t)(sp2 - p2);
+
+    hp->headers = line_end + 2 <= end ? line_end + 2 : end;
+    hp->headers_len = (size_t)(end - hp->headers);
+
+    const char *l = hp->headers;
+    while (l < end) {
+        const char *le = l;
+        while (le + 1 < end && !(le[0] == '\r' && le[1] == '\n'))
+            le++;
+        if (le == l)
+            break;
+        const char *colon = memchr(l, ':', (size_t)(le - l));
+        if (colon) {
+            size_t nl = (size_t)(colon - l);
+            if (nl == 4 && !strncasecmp(l, "host", 4)) {
+                const char *v = colon + 1;
+                while (v < le && *v == ' ')
+                    v++;
+                hp->authority = v;
+                hp->authority_len = (size_t)(le - v);
+            }
+        }
+        l = le + 2 <= end ? le + 2 : end;
+    }
+    return 0;
+}
+
+static int skip_header(const char *name, size_t nl)
+{
+    static const char *bad[] = { "connection", "keep-alive", "proxy-connection",
+                                 "transfer-encoding", "upgrade", "host" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        if (strlen(bad[i]) == nl && !strncasecmp(name, bad[i], nl))
+            return 1;
+    return 0;
+}
+
+static int encode_head(nk_hconn *c, const head_parts *hp, char *err, size_t errlen)
+{
+    const char *scheme = c->tls ? "https" : "http";
+    size_t need = lit_size(":method", 7, hp->method, hp->method_len) +
+                  lit_size(":scheme", 7, scheme, strlen(scheme)) +
+                  lit_size(":path", 5, hp->path, hp->path_len);
+    if (hp->authority)
+        need += lit_size(":authority", 10, hp->authority, hp->authority_len);
+
+    const char *end = hp->headers + hp->headers_len;
+    for (const char *l = hp->headers; l < end;) {
+        const char *le = l;
+        while (le + 1 < end && !(le[0] == '\r' && le[1] == '\n'))
+            le++;
+        if (le == l)
+            break;
+        const char *colon = memchr(l, ':', (size_t)(le - l));
+        if (colon) {
+            size_t nl = (size_t)(colon - l);
+            const char *v = colon + 1;
+            while (v < le && *v == ' ')
+                v++;
+            if (!skip_header(l, nl))
+                need += lit_size(l, nl, v, (size_t)(le - v));
+        }
+        l = le + 2 <= end ? le + 2 : end;
+    }
+
+    if (need + 64 > c->h2_hpack_cap) {
+        size_t cap = need + 64;
+        unsigned char *nb = (unsigned char *)realloc(c->h2_hpack, cap);
+        if (!nb) {
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+        c->h2_hpack = nb;
+        c->h2_hpack_cap = cap;
+    }
+
+    size_t o = 0;
+    o += put_lit(c->h2_hpack + o, ":method", 7, hp->method, hp->method_len);
+    o += put_lit(c->h2_hpack + o, ":scheme", 7, scheme, strlen(scheme));
+    if (hp->authority)
+        o += put_lit(c->h2_hpack + o, ":authority", 10, hp->authority, hp->authority_len);
+    o += put_lit(c->h2_hpack + o, ":path", 5, hp->path, hp->path_len);
+
+    for (const char *l = hp->headers; l < end;) {
+        const char *le = l;
+        while (le + 1 < end && !(le[0] == '\r' && le[1] == '\n'))
+            le++;
+        if (le == l)
+            break;
+        const char *colon = memchr(l, ':', (size_t)(le - l));
+        if (colon) {
+            size_t nl = (size_t)(colon - l);
+            const char *v = colon + 1;
+            while (v < le && *v == ' ')
+                v++;
+            if (!skip_header(l, nl))
+                o += put_lit(c->h2_hpack + o, l, nl, v, (size_t)(le - v));
+        }
+        l = le + 2 <= end ? le + 2 : end;
+    }
+    return (int)o;
+}
+
+int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
+                    size_t errlen)
+{
+    head_parts hp;
+    if (parse_head(head, len, &hp) != 0) {
+        snprintf(err, errlen, "h2: malformed request head");
+        return -1;
+    }
+    int blen = encode_head(c, &hp, err, errlen);
+    if (blen < 0)
+        return -1;
+
+    c->h2_stream = c->h2_next_stream;
+    c->h2_next_stream += 2;
+    c->h2_headers_done = 0;
+    c->h2_stream_done = 0;
+    c->h2_frame_len = 0;
+    c->h2_frame_off = 0;
+    c->h2_frame_type = 0xFF;
+
+    size_t off = 0;
+    int first = 1;
+    while (off < (size_t)blen || first) {
+        size_t n = (size_t)blen - off;
+        if (n > c->h2_max_frame)
+            n = c->h2_max_frame;
+        int last = off + n >= (size_t)blen;
+        uint8_t flags = last ? H2_FLAG_END_HEADERS : 0;
+        if (first && !has_body)
+            flags |= H2_FLAG_END_STREAM;
+        if (send_frame(c, first ? H2_FRAME_HEADERS : H2_FRAME_CONT, flags, c->h2_stream,
+                       c->h2_hpack + off, (uint32_t)n) < 0) {
+            snprintf(err, errlen, "h2: send headers failed");
+            return -1;
+        }
+        off += n;
+        first = 0;
+    }
+    return 0;
+}
+
+int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    while (len) {
+        int32_t window = c->h2_peer_window < c->h2_peer_stream_window ? c->h2_peer_window
+                                                                       : c->h2_peer_stream_window;
+        if (window <= 0) {
+            int32_t before = c->h2_peer_window + c->h2_peer_stream_window;
+            if (pump(c) < 0) {
+                snprintf(err, errlen, "h2: stream reset while sending");
+                return -1;
+            }
+            if (c->h2_peer_window + c->h2_peer_stream_window <= before) {
+                snprintf(err, errlen, "h2: flow control window exhausted");
+                return -1;
+            }
+            continue;
+        }
+        size_t n = len;
+        if (n > c->h2_max_frame)
+            n = c->h2_max_frame;
+        if (n > (size_t)window)
+            n = (size_t)window;
+        if (send_frame(c, H2_FRAME_DATA, 0, c->h2_stream, p, (uint32_t)n) < 0) {
+            snprintf(err, errlen, "h2: send data failed");
+            return -1;
+        }
+        c->h2_peer_window -= (int32_t)n;
+        c->h2_peer_stream_window -= (int32_t)n;
+        p += n;
+        len -= n;
+    }
+    return 0;
+}
+
+int nk_h2_end_stream(nk_hconn *c, char *err, size_t errlen)
+{
+    if (send_frame(c, H2_FRAME_DATA, H2_FLAG_END_STREAM, c->h2_stream, NULL, 0) < 0) {
+        snprintf(err, errlen, "h2: send end stream failed");
+        return -1;
+    }
+    return 0;
+}
+
+int nk_h2_read_response(nk_hconn *c, char *err, size_t errlen)
+{
+    while (!c->h2_headers_done && !c->h2_stream_done) {
+        if (pump(c) < 0) {
+            snprintf(err, errlen, "h2: stream reset before response");
+            return -1;
+        }
+    }
+    c->status = 200;
+    return 200;
+}
+
+ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)
+{
+    for (;;) {
+        if (c->h2_frame_type == H2_FRAME_DATA && c->h2_frame_sid == c->h2_stream &&
+            c->h2_frame_off < c->h2_frame_len) {
+            size_t n = c->h2_frame_len - c->h2_frame_off;
+            if (n > len)
+                n = len;
+            memcpy(buf, c->h2_frame + c->h2_frame_off, n);
+            c->h2_frame_off += (uint32_t)n;
+            if (c->h2_frame_off == c->h2_frame_len) {
+                unsigned char inc[4];
+                uint32_t v = c->h2_frame_flow;
+                inc[0] = (unsigned char)(v >> 24);
+                inc[1] = (unsigned char)(v >> 16);
+                inc[2] = (unsigned char)(v >> 8);
+                inc[3] = (unsigned char)v;
+                send_frame(c, H2_FRAME_WINDOW, 0, 0, inc, 4);
+                send_frame(c, H2_FRAME_WINDOW, 0, c->h2_stream, inc, 4);
+            }
+            return (ssize_t)n;
+        }
+        if (c->h2_stream_done)
+            return 0;
+        if (pump(c) < 0)
+            return -1;
+    }
+}
+
+void nk_h2_drain(nk_hconn *c)
+{
+    unsigned char tmp[1024];
+    while (nk_h2_read_body(c, tmp, sizeof(tmp)) > 0)
+        ;
+}

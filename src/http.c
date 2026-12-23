@@ -1,0 +1,326 @@
+#include "nk_internal.h"
+
+#include <errno.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define NK_HCONN_RBUF 8192
+
+static char *find_ci(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (const char *p = hay; *p; p++)
+        if (!strncasecmp(p, needle, n))
+            return (char *)p;
+    return NULL;
+}
+
+int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
+                  char *err, size_t errlen)
+{
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    c->body_left = -1;
+    snprintf(c->host, sizeof(c->host), "%s", host);
+
+    int fd = nk_tcp_connect(host, port, 10000, err, errlen);
+    if (fd < 0)
+        return -1;
+    c->fd = fd;
+    if (tls) {
+        c->tls = nk_tls_connect(fd, tls, err, errlen);
+        if (!c->tls) {
+            close(fd);
+            c->fd = -1;
+            return -1;
+        }
+    }
+    if (h2) {
+        if (nk_h2_init(c, err, errlen) < 0) {
+            nk_hconn_close(c);
+            return -1;
+        }
+        return 0;
+    }
+    c->rbuf = (unsigned char *)malloc(NK_HCONN_RBUF);
+    if (!c->rbuf) {
+        snprintf(err, errlen, "out of memory");
+        nk_hconn_close(c);
+        return -1;
+    }
+    c->rcap = NK_HCONN_RBUF;
+    return 0;
+}
+
+void nk_hconn_close(nk_hconn *c)
+{
+    if (!c)
+        return;
+    if (c->tls) {
+        nk_tls_close(c->tls);
+        c->tls = NULL;
+    }
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    free(c->rbuf);
+    c->rbuf = NULL;
+    free(c->head);
+    c->head = NULL;
+    free(c->h2_frame);
+    c->h2_frame = NULL;
+    free(c->h2_hpack);
+    c->h2_hpack = NULL;
+    c->rpos = c->rlen = c->rcap = 0;
+}
+
+static ssize_t raw_read(nk_hconn *c, void *buf, size_t len)
+{
+    if (c->rpos < c->rlen) {
+        size_t n = c->rlen - c->rpos;
+        if (n > len)
+            n = len;
+        memcpy(buf, c->rbuf + c->rpos, n);
+        c->rpos += n;
+        return (ssize_t)n;
+    }
+    if (c->eof)
+        return 0;
+    ssize_t n = c->tls ? nk_tls_read(c->tls, buf, len) : recv(c->fd, buf, len, 0);
+    if (n <= 0)
+        c->eof = 1;
+    return n;
+}
+
+int nk_hconn_write(nk_hconn *c, const void *buf, size_t len, char *err, size_t errlen)
+{
+    if (c->h2)
+        return nk_h2_send_data(c, buf, len, err, errlen);
+    const unsigned char *p = (const unsigned char *)buf;
+    while (len) {
+        ssize_t n = c->tls ? nk_tls_write(c->tls, p, len) : send(c->fd, p, len, NK_MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            snprintf(err, errlen, "write: %s", strerror(errno));
+            return -1;
+        }
+        if (n == 0) {
+            snprintf(err, errlen, "write: connection closed");
+            return -1;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+int nk_hconn_printf(nk_hconn *c, char *err, size_t errlen, const char *fmt, ...)
+{
+    char stack[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(stack, sizeof(stack), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return -1;
+    if ((size_t)n < sizeof(stack))
+        return nk_hconn_write(c, stack, (size_t)n, err, errlen);
+    char *heap = (char *)malloc((size_t)n + 1);
+    if (!heap) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    va_start(ap, fmt);
+    vsnprintf(heap, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    int rc = nk_hconn_write(c, heap, (size_t)n, err, errlen);
+    free(heap);
+    return rc;
+}
+
+int nk_hconn_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
+                       size_t errlen)
+{
+    if (c->h2)
+        return nk_h2_send_head(c, head, len, has_body, err, errlen);
+    return nk_hconn_write(c, head, len, err, errlen);
+}
+
+int nk_hconn_end_request(nk_hconn *c, char *err, size_t errlen)
+{
+    if (c->h2)
+        return nk_h2_end_stream(c, err, errlen);
+    return 0;
+}
+
+static int get_byte(nk_hconn *c)
+{
+    unsigned char b;
+    if (raw_read(c, &b, 1) != 1)
+        return -1;
+    return b;
+}
+
+static int get_line(nk_hconn *c, char *line, size_t cap)
+{
+    size_t o = 0;
+    for (;;) {
+        int b = get_byte(c);
+        if (b < 0)
+            return -1;
+        if (b == '\n') {
+            while (o && line[o - 1] == '\r')
+                o--;
+            line[o] = '\0';
+            return (int)o;
+        }
+        if (o + 1 < cap)
+            line[o++] = (char)b;
+        else
+            return -1;
+    }
+}
+
+int nk_hconn_begin_request(nk_hconn *c, const char *method, const char *path, long long body_len,
+                           char *err, size_t errlen)
+{
+    c->chunked = 0;
+    c->body_left = -1;
+    c->chunk_left = 0;
+    c->chunk_need_crlf = 0;
+    c->chunk_done = 0;
+    c->conn_close = 0;
+
+    if (nk_hconn_printf(c, err, errlen, "%s %s HTTP/1.1\r\nHost: %s\r\n", method, path, c->host) < 0)
+        return -1;
+    if (body_len >= 0) {
+        if (nk_hconn_printf(c, err, errlen, "Content-Length: %lld\r\n", body_len) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen)
+{
+    if (c->h2)
+        return nk_h2_read_response(c, err, errlen);
+    char line[4096];
+    if (get_line(c, line, sizeof(line)) < 0) {
+        snprintf(err, errlen, "read status line failed");
+        return -1;
+    }
+    int status = 0;
+    if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) {
+        snprintf(err, errlen, "bad status line: %.64s", line);
+        return -1;
+    }
+    c->status = status;
+    c->chunked = 0;
+    c->body_left = -1;
+    c->chunk_done = 0;
+    c->chunk_left = 0;
+    c->chunk_need_crlf = 0;
+    c->conn_close = 0;
+
+    for (;;) {
+        if (get_line(c, line, sizeof(line)) < 0) {
+            snprintf(err, errlen, "read headers failed");
+            return -1;
+        }
+        if (!line[0])
+            break;
+        if (!strncasecmp(line, "Transfer-Encoding:", 18)) {
+            if (find_ci(line, "chunked"))
+                c->chunked = 1;
+        } else if (!strncasecmp(line, "Content-Length:", 15)) {
+            c->body_left = strtoll(line + 15, NULL, 10);
+        } else if (!strncasecmp(line, "Connection:", 11)) {
+            if (find_ci(line, "close"))
+                c->conn_close = 1;
+        } else if (!strncasecmp(line, "Location:", 9)) {
+            const char *v = line + 9;
+            while (*v == ' ')
+                v++;
+            snprintf(c->location, sizeof(c->location), "%.*s", (int)(sizeof(c->location) - 1), v);
+        }
+    }
+    if (status == 204 || status == 304)
+        c->body_left = 0;
+    NK_LOGD("%s: http %d chunked=%d body_left=%lld close=%d", c->label ? c->label : "http",
+            status, c->chunked, c->body_left, c->conn_close);
+    return status;
+}
+
+ssize_t nk_hconn_read_body(nk_hconn *c, void *buf, size_t len)
+{
+    if (c->h2)
+        return nk_h2_read_body(c, buf, len);
+    if (c->chunked) {
+        for (;;) {
+            if (c->chunk_done)
+                return 0;
+            if (c->chunk_left == 0) {
+                if (c->chunk_need_crlf) {
+                    char crlf[2];
+                    if (raw_read(c, crlf, 2) != 2)
+                        return -1;
+                    c->chunk_need_crlf = 0;
+                }
+                char line[128];
+                if (get_line(c, line, sizeof(line)) < 0)
+                    return -1;
+                char *semi = strchr(line, ';');
+                if (semi)
+                    *semi = '\0';
+                long long n = strtoll(line, NULL, 16);
+                if (n <= 0) {
+                    /* trailers */
+                    while (get_line(c, line, sizeof(line)) > 0)
+                        ;
+                    c->chunk_done = 1;
+                    return 0;
+                }
+                c->chunk_left = n;
+            }
+            size_t want = len;
+            if ((long long)want > c->chunk_left)
+                want = (size_t)c->chunk_left;
+            ssize_t n = raw_read(c, buf, want);
+            if (n <= 0)
+                return -1;
+            c->chunk_left -= n;
+            if (c->chunk_left == 0)
+                c->chunk_need_crlf = 1;
+            return n;
+        }
+    }
+
+    if (c->body_left > 0) {
+        size_t want = len;
+        if ((long long)want > c->body_left)
+            want = (size_t)c->body_left;
+        ssize_t n = raw_read(c, buf, want);
+        if (n <= 0)
+            return -1;
+        c->body_left -= n;
+        return n;
+    }
+    if (c->body_left == 0)
+        return 0;
+    /* read until EOF */
+    return raw_read(c, buf, len);
+}
+
+void nk_hconn_drain(nk_hconn *c)
+{
+    if (c->h2) {
+        nk_h2_drain(c);
+        return;
+    }
+    unsigned char tmp[1024];
+    while (nk_hconn_read_body(c, tmp, sizeof(tmp)) > 0)
+        ;
+}
