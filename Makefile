@@ -11,7 +11,7 @@ PREFIX  ?= /usr/local
 BUILD   ?= build
 
 CFLAGS  ?= -O2 -g
-CFLAGS  += -std=c99 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -Ithird_party/mlkem
+CFLAGS  += -std=c99 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include
 LDFLAGS += -pthread
 
 ifeq ($(TLS),openssl)
@@ -26,7 +26,9 @@ else
 $(error TLS must be openssl or mbedtls)
 endif
 
-SRC     := $(filter-out src/main.c src/tls_openssl.c src/tls_mbedtls.c src/tls13.c,$(wildcard src/*.c)) $(TLS_SRC) third_party/mlkem/mlkem_native.c
+LWIP_SRC := $(wildcard third_party/lwip/src/core/*.c) $(wildcard third_party/lwip/src/core/ipv4/*.c)
+
+SRC     := $(filter-out src/main.c src/tls_openssl.c src/tls_mbedtls.c src/tls13.c,$(wildcard src/*.c)) $(TLS_SRC) third_party/mlkem/mlkem_native.c $(LWIP_SRC)
 OBJ     := $(patsubst %.c,$(BUILD)/$(TLS)/%.o,$(SRC))
 LIB     := $(BUILD)/$(TLS)/libnekocore.a
 BIN     := $(BUILD)/$(TLS)/nekocore

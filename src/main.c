@@ -19,7 +19,8 @@ static void usage(FILE *out)
             "\n"
             "usage:\n"
             "  nekocore run  -c <config> [-p <profile>] [-t <tag>] [-l host:port]\n"
-            "                [--insecure] [--ca <pem>] [--max-conns N] [--http1] [--gid N] [-v|-q]\n"
+            "                [--insecure] [--ca <pem>] [--max-conns N] [--http1] [--gid N]\n"
+            "                [--tun-fd N] [-v|-q]\n"
             "  nekocore list -c <config>\n"
             "  nekocore sub  <url> [-o <file>] [-A <user-agent>] [--insecure] [--ca <pem>]\n"
             "  nekocore version\n"
@@ -117,6 +118,7 @@ static int cmd_run(int argc, char **argv)
     int max_conns = 0;
     int http1 = 0;
     int gid = 0;
+    int tun_fd = -1;
     int verbose = 0;
 
     for (int i = 0; i < argc; i++) {
@@ -138,6 +140,8 @@ static int cmd_run(int argc, char **argv)
             http1 = 1;
         else if (!strcmp(argv[i], "--gid") && i + 1 < argc)
             gid = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tun-fd") && i + 1 < argc)
+            tun_fd = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-v"))
             verbose++;
         else if (!strcmp(argv[i], "-q"))
@@ -174,6 +178,7 @@ static int cmd_run(int argc, char **argv)
     opts.max_conns = max_conns;
     opts.http1 = http1;
     opts.gid = gid;
+    opts.tun_fd = tun_fd;
 
     nk_runtime *rt = nk_runtime_new(cfg, &opts, &err);
     if (!rt) {

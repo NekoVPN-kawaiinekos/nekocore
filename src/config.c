@@ -457,6 +457,15 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
             memset(&ib, 0, sizeof(ib));
             ib.listen = nk_arena_strdup(a, listen ? listen : "127.0.0.1");
             ib.port = port;
+            {
+                const nk_json *st = nk_json_get(in, "settings");
+                const char *auth = jstr(st, "auth");
+                const nk_json *acct = nk_json_at(nk_json_get(st, "accounts"), 0);
+                if (auth && !strcmp(auth, "password") && acct) {
+                    ib.user = jstr_dup(a, acct, "user");
+                    ib.pass = jstr_dup(a, acct, "pass");
+                }
+            }
             if (!strcmp(proto, "socks")) {
                 ib.type = NK_IN_SOCKS;
                 if (!p->socks_listen)

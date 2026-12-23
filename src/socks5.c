@@ -8,9 +8,10 @@ static int read_exact(int fd, void *buf, size_t len)
     return nk_read_full(fd, buf, len);
 }
 
-int nk_socks5_greeting(int fd, char *err, size_t errlen)
+int nk_socks5_greeting(int fd, const char *user, const char *pass, char *err, size_t errlen)
 {
     unsigned char buf[258];
+    int want_auth = user && *user;
     if (read_exact(fd, buf, 2) < 0) {
         snprintf(err, errlen, "socks5: connection closed during greeting");
         return -1;
@@ -24,22 +25,52 @@ int nk_socks5_greeting(int fd, char *err, size_t errlen)
         snprintf(err, errlen, "socks5: short greeting");
         return -1;
     }
-    int noauth = 0;
+    int have = 0;
     for (size_t i = 0; i < nm; i++)
-        if (buf[i] == 0)
-            noauth = 1;
-    if (!noauth) {
+        if (buf[i] == (want_auth ? 2 : 0))
+            have = 1;
+    if (!have) {
         unsigned char rej[2] = { 5, 0xFF };
         nk_write_all(fd, rej, 2);
         snprintf(err, errlen, "socks5: no acceptable auth method");
         return -1;
     }
-    unsigned char ok[2] = { 5, 0 };
+    unsigned char ok[2] = { 5, (unsigned char)(want_auth ? 2 : 0) };
     if (nk_write_all(fd, ok, 2) < 0) {
         snprintf(err, errlen, "socks5: write failed");
         return -1;
     }
+    if (!want_auth)
+        return 0;
+
+    /* RFC 1929 */
+    unsigned char a[513];
+    if (read_exact(fd, a, 2) < 0 || a[0] != 1)
+        goto authfail;
+    size_t ulen = a[1];
+    if (read_exact(fd, a, ulen) < 0)
+        goto authfail;
+    a[ulen] = '\0';
+    unsigned char plen = 0;
+    if (read_exact(fd, &plen, 1) < 0 || read_exact(fd, a + ulen + 1, plen) < 0)
+        goto authfail;
+    a[ulen + 1 + plen] = '\0';
+    if (strcmp((char *)a, user) != 0 || strcmp((char *)a + ulen + 1, pass ? pass : "") != 0)
+        goto authfail;
+    {
+        unsigned char good[2] = { 1, 0 };
+        if (nk_write_all(fd, good, 2) < 0) {
+            snprintf(err, errlen, "socks5: write failed");
+            return -1;
+        }
+    }
     return 0;
+authfail: {
+        unsigned char bad[2] = { 1, 1 };
+        nk_write_all(fd, bad, 2);
+        snprintf(err, errlen, "socks5: authentication failed");
+        return -1;
+    }
 }
 
 int nk_socks5_request(int fd, int *cmd, char host[256], int *port, char *err, size_t errlen)

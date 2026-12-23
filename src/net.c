@@ -132,6 +132,24 @@ int nk_write_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
+int nk_fd_write_all(int fd, const void *buf, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    while (len) {
+        ssize_t w = write(fd, p, len);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        p += w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
+
 int nk_read_full(int fd, void *buf, size_t len)
 {
     unsigned char *p = (unsigned char *)buf;

@@ -78,6 +78,39 @@ int nk_base64_url_decode(const char *in, size_t inlen, uint8_t *out, size_t cap,
     return 0;
 }
 
+int nk_base64_encode_std(const void *in, size_t len, char *out, size_t cap)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const uint8_t *d = (const uint8_t *)in;
+    size_t need = (len + 2) / 3 * 4;
+    if (need + 1 > cap)
+        return -1;
+    size_t o = 0, i = 0;
+    while (i + 3 <= len) {
+        uint32_t v = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8) | d[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = tbl[(v >> 6) & 63];
+        out[o++] = tbl[v & 63];
+        i += 3;
+    }
+    if (len - i == 1) {
+        uint32_t v = (uint32_t)d[i] << 16;
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = '=';
+        out[o++] = '=';
+    } else if (len - i == 2) {
+        uint32_t v = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8);
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = tbl[(v >> 6) & 63];
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return (int)o;
+}
+
 char *nk_base64_url_encode(nk_arena *a, const uint8_t *data, size_t len)
 {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

@@ -88,6 +88,7 @@ int nk_json_bool(const nk_json *v, int def);
 
 int nk_base64_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen);
 int nk_base64_url_decode(const char *in, size_t inlen, uint8_t *out, size_t cap, size_t *outlen);
+int nk_base64_encode_std(const void *in, size_t len, char *out, size_t cap);
 char *nk_base64_url_encode(nk_arena *a, const uint8_t *data, size_t len);
 int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen);
 char *nk_url_encode(nk_arena *a, const char *in, size_t inlen);
@@ -109,6 +110,7 @@ int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t
 int nk_set_nonblock(int fd, int on);
 int nk_set_nodelay(int fd);
 int nk_write_all(int fd, const void *buf, size_t len);
+int nk_fd_write_all(int fd, const void *buf, size_t len);
 int nk_read_full(int fd, void *buf, size_t len);
 
 /* ---------- TLS ---------- */
@@ -283,15 +285,19 @@ enum {
     NK_IN_SOCKS = 0,
     NK_IN_HTTP,
     NK_IN_TPROXY,
-    NK_IN_DOKODEMO
+    NK_IN_DOKODEMO,
+    NK_IN_TUN
 };
 
 typedef struct {
     int type;
     char *listen;
     int port;
+    int fd;
     char *dest_host; /* dokodemo-door target */
     int dest_port;
+    char *user; /* optional inbound auth */
+    char *pass;
 } nk_inbound;
 
 typedef struct {
@@ -355,9 +361,12 @@ int nk_xhttp_packet_size(const nk_xhttp *x);
 int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_file,
                  FILE *out, char *err, size_t errlen);
 
+int nk_tun_run(int tun_fd, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
+               volatile int *stop, char *err, size_t errlen);
+
 /* ---------- SOCKS5 inbound ---------- */
 
-int nk_socks5_greeting(int fd, char *err, size_t errlen);
+int nk_socks5_greeting(int fd, const char *user, const char *pass, char *err, size_t errlen);
 int nk_socks5_request(int fd, int *cmd, char host[256], int *port, char *err, size_t errlen);
 int nk_socks5_reply(int fd, int rep, const char *bind_host, int bind_port, char *err,
                     size_t errlen);

@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@ struct nk_runtime {
     int max_conns;
     int http1;
     int gid;
+    int tun_fd;
     pthread_mutex_t lock;
     int active;
     int stop_pipe[2];
@@ -49,6 +51,8 @@ typedef struct {
     int type;
     char dest_host[256];
     int dest_port;
+    const char *user;
+    const char *pass;
 } conn_job;
 
 typedef struct {
@@ -146,7 +150,8 @@ static void *download_main(void *arg)
     return NULL;
 }
 
-static void tunnel(nk_runtime *rt, int fd, const char *host, int port)
+static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
+                   const uint8_t *initial, size_t initial_len)
 {
     char err[256] = { 0 };
     tls_plan plan;
@@ -187,6 +192,20 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port)
     pthread_attr_destroy(&attr);
 
     int first = 1;
+    size_t ioff = 0;
+    while (initial && ioff < initial_len && !ctx.stop) {
+        size_t room = (size_t)post - (first ? hlen : 0);
+        size_t n = initial_len - ioff;
+        if (n > room)
+            n = room;
+        if (first)
+            memcpy(buf, hdr, hlen);
+        memcpy(buf + (first ? hlen : 0), initial + ioff, n);
+        if (nk_xhttp_post(xh, buf, n + (first ? hlen : 0), err, sizeof(err)) < 0)
+            break;
+        first = 0;
+        ioff += n;
+    }
     while (!ctx.stop) {
         size_t room = (size_t)post - (first ? hlen : 0);
         ssize_t n = recv(fd, buf + (first ? hlen : 0), room, 0);
@@ -216,12 +235,12 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port)
 /* inbounds                                                            */
 /* ------------------------------------------------------------------ */
 
-static void handle_socks(nk_runtime *rt, int fd)
+static void handle_socks(nk_runtime *rt, int fd, const char *user, const char *pass)
 {
     char host[256];
     int port = 0;
     char err[256] = { 0 };
-    if (nk_socks5_greeting(fd, err, sizeof(err)) < 0) {
+    if (nk_socks5_greeting(fd, user, pass, err, sizeof(err)) < 0) {
         NK_LOGW("socks: %s", err);
         return;
     }
@@ -250,7 +269,7 @@ static void handle_socks(nk_runtime *rt, int fd)
         return;
     }
     NK_LOGI("connect %s:%d", host, port);
-    tunnel(rt, fd, host, port);
+    tunnel(rt, fd, host, port, NULL, 0);
 }
 
 static int read_line(int fd, char *line, size_t cap)
@@ -272,7 +291,7 @@ static int read_line(int fd, char *line, size_t cap)
     }
 }
 
-static void handle_http(nk_runtime *rt, int fd)
+static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pass)
 {
     char line[1024];
     if (read_line(fd, line, sizeof(line)) < 0)
@@ -280,29 +299,100 @@ static void handle_http(nk_runtime *rt, int fd)
     char method[16] = { 0 }, target[512] = { 0 }, version[16] = { 0 };
     if (sscanf(line, "%15s %511s %15s", method, target, version) != 3)
         return;
+
+    char proxyauth[512] = { 0 };
+    char headers[8192];
+    size_t hlen = 0;
+    headers[0] = '\0';
     for (;;) {
         char h[1024];
         int n = read_line(fd, h, sizeof(h));
         if (n <= 0)
             break;
+        if (!strncasecmp(h, "Proxy-Authorization:", 20)) {
+            const char *v = h + 20;
+            while (*v == ' ')
+                v++;
+            snprintf(proxyauth, sizeof(proxyauth), "%.*s", (int)(sizeof(proxyauth) - 1), v);
+            continue;
+        }
+        if (!strncasecmp(h, "Proxy-Connection:", 17) || !strncasecmp(h, "Connection:", 11) ||
+            !strncasecmp(h, "Host:", 5))
+            continue;
+        if (hlen + (size_t)n + 3 < sizeof(headers)) {
+            memcpy(headers + hlen, h, (size_t)n);
+            hlen += (size_t)n;
+            headers[hlen++] = '\r';
+            headers[hlen++] = '\n';
+            headers[hlen] = '\0';
+        }
     }
-    if (strcmp(method, "CONNECT")) {
+
+    if (user && *user) {
+        char cred[256], b64[400], expect[420];
+        int cl = snprintf(cred, sizeof(cred), "%s:%s", user, pass ? pass : "");
+        if (cl < 0 || nk_base64_encode_std(cred, (size_t)cl, b64, sizeof(b64)) < 0 ||
+            snprintf(expect, sizeof(expect), "Basic %s", b64) < 0 ||
+            strcmp(proxyauth, expect) != 0) {
+            static const char msg[] =
+                "HTTP/1.1 407 Proxy Authentication Required\r\n"
+                "Proxy-Authenticate: Basic realm=\"nekocore\"\r\n"
+                "Connection: close\r\n\r\n";
+            write_all_tcp(fd, msg, sizeof(msg) - 1);
+            return;
+        }
+    }
+
+    if (!strcmp(method, "CONNECT")) {
+        char *host = target;
+        int port = 443;
+        char *colon = strrchr(target, ':');
+        if (colon) {
+            *colon = '\0';
+            port = atoi(colon + 1);
+        }
+        static const char ok[] = "HTTP/1.1 200 Connection established\r\n\r\n";
+        if (write_all_tcp(fd, ok, sizeof(ok) - 1) < 0)
+            return;
+        NK_LOGI("http connect %s:%d", host, port);
+        tunnel(rt, fd, host, port, NULL, 0);
+        return;
+    }
+
+    /* Plain HTTP: the target is an absolute URI. Rewrite it to origin form
+     * and forward the request through the tunnel. */
+    char scheme[8] = { 0 }, origin[300] = { 0 }, path[600] = { 0 };
+    int oport = 80;
+    if (sscanf(target, "%7[^:]://%299[^/]%599s", scheme, origin, path) < 2 ||
+        strcmp(scheme, "http") != 0) {
         static const char msg[] = "HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n\r\n";
         write_all_tcp(fd, msg, sizeof(msg) - 1);
         return;
     }
-    char *host = target;
-    int port = 443;
-    char *colon = strrchr(target, ':');
+    char *colon = strrchr(origin, ':');
     if (colon) {
         *colon = '\0';
-        port = atoi(colon + 1);
+        oport = atoi(colon + 1);
     }
-    static const char ok[] = "HTTP/1.1 200 Connection established\r\n\r\n";
-    if (write_all_tcp(fd, ok, sizeof(ok) - 1) < 0)
+    if (!path[0])
+        snprintf(path, sizeof(path), "/");
+
+    char req[9216];
+    size_t rl = 0;
+    int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: %s\r\n", method, path, origin);
+    if (n < 0)
         return;
-    NK_LOGI("http connect %s:%d", host, port);
-    tunnel(rt, fd, host, port);
+    rl = (size_t)n;
+    if (hlen && rl + hlen < sizeof(req)) {
+        memcpy(req + rl, headers, hlen);
+        rl += hlen;
+    }
+    n = snprintf(req + rl, sizeof(req) - rl, "Connection: close\r\n\r\n");
+    if (n < 0)
+        return;
+    rl += (size_t)n;
+    NK_LOGI("http forward %s:%d", origin, oport);
+    tunnel(rt, fd, origin, oport, (const uint8_t *)req, rl);
 }
 
 static void *conn_entry(void *arg)
@@ -312,10 +402,10 @@ static void *conn_entry(void *arg)
     int fd = j->fd;
     switch (j->type) {
     case NK_IN_SOCKS:
-        handle_socks(rt, fd);
+        handle_socks(rt, fd, j->user, j->pass);
         break;
     case NK_IN_HTTP:
-        handle_http(rt, fd);
+        handle_http(rt, fd, j->user, j->pass);
         break;
     case NK_IN_TPROXY: {
         struct sockaddr_storage ss;
@@ -333,12 +423,12 @@ static void *conn_entry(void *arg)
                 port = ntohs(in6->sin6_port);
             }
             if (port)
-                tunnel(rt, fd, host, port);
+                tunnel(rt, fd, host, port, NULL, 0);
         }
         break;
     }
     case NK_IN_DOKODEMO:
-        tunnel(rt, fd, j->dest_host, j->dest_port);
+        tunnel(rt, fd, j->dest_host, j->dest_port, NULL, 0);
         break;
     default:
         break;
@@ -379,6 +469,8 @@ static void spawn_conn(nk_listener *l, int fd)
     if (l->in.dest_host)
         snprintf(j->dest_host, sizeof(j->dest_host), "%s", l->in.dest_host);
     j->dest_port = l->in.dest_port;
+    j->user = l->in.user;
+    j->pass = l->in.pass;
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -435,6 +527,20 @@ static void *listener_main(void *arg)
             spawn_conn(l, fd);
         }
     }
+    return NULL;
+}
+
+static void *tun_main(void *arg)
+{
+    nk_listener *l = (nk_listener *)arg;
+    nk_runtime *rt = l->rt;
+    char err[256];
+    tls_plan plan;
+    if (tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
+        NK_LOGE("%s", err);
+        return NULL;
+    }
+    nk_tun_run(l->in.fd, rt->ob, &plan.tls, plan.h2, &rt->stop, err, sizeof(err));
     return NULL;
 }
 
@@ -570,6 +676,7 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     rt->max_conns = opts->max_conns > 0 ? opts->max_conns : NK_DEFAULT_MAX_CONNS;
     rt->http1 = opts->http1;
     rt->gid = opts->gid;
+    rt->tun_fd = opts->tun_fd;
     pthread_mutex_init(&rt->lock, NULL);
 
     if (opts->listen) {
@@ -613,6 +720,20 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         rt->inbounds[0].port = 10808;
         rt->ninbounds = 1;
     }
+
+    if (rt->tun_fd >= 0) {
+        nk_inbound *nb = (nk_inbound *)realloc(rt->inbounds, (rt->ninbounds + 1) * sizeof(*nb));
+        if (!nb) {
+            nk_runtime_free(rt);
+            return NULL;
+        }
+        rt->inbounds = nb;
+        memset(&rt->inbounds[rt->ninbounds], 0, sizeof(*nb));
+        rt->inbounds[rt->ninbounds].type = NK_IN_TUN;
+        rt->inbounds[rt->ninbounds].fd = rt->tun_fd;
+        rt->inbounds[rt->ninbounds].listen = strdup("tun");
+        rt->ninbounds++;
+    }
     return rt;
 }
 
@@ -641,6 +762,12 @@ int nk_runtime_run(nk_runtime *rt)
         l->in = rt->inbounds[i];
         l->fd = -1;
         l->udp_fd = -1;
+        if (l->in.type == NK_IN_TUN) {
+            NK_LOGI("inbound tun fd %d", l->in.fd);
+            if (pthread_create(&l->thread, NULL, tun_main, l) == 0)
+                l->thread_started = 1;
+            continue;
+        }
         l->fd = tcp_listen(&l->in, err, sizeof(err));
         if (l->fd < 0) {
             NK_LOGE("%s", err);

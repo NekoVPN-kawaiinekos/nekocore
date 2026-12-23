@@ -11,6 +11,14 @@ Copyright (c) The mlkem-native project authors.
 Licensed under your choice of Apache-2.0, ISC or MIT. The full license text is
 in `third_party/mlkem/LICENSE`.
 
+## lwIP
+
+`third_party/lwip/` contains lwIP 2.2.0 (https://savannah.nongnu.org/projects/lwip/),
+Copyright (c) the Swedish Institute of Computer Science and others, licensed
+under the BSD 3-clause license. The full text is in
+`third_party/lwip/COPYING`. One local change is marked `nekocore patch` in
+`src/core/ipv4/ip4.c`: the VPN interface accepts packets for every destination.
+
 ## X25519
 
 `src/x25519.c` is a compact C implementation after TweetNaCl (public domain).

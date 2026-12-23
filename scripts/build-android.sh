@@ -56,7 +56,7 @@ fi
 echo "== building nekocore for $ABI"
 make -C "$HERE" -j"$JOBS" TLS=mbedtls BUILD="$BUILD/nk" \
     CC="$CC" AR="$AR" \
-    CFLAGS="-O2 -std=c99 -D_GNU_SOURCE -DNK_TLS_MBEDTLS -Iinclude -Isrc -Ithird_party/mlkem -I$SRC/include" \
+    CFLAGS="-O2 -std=c99 -D_GNU_SOURCE -DNK_TLS_MBEDTLS -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include -I$SRC/include" \
     LDFLAGS="-pthread -L$SRC/library"
 
 cp "$BUILD/nk/mbedtls/nekocore" "$OUT/libnekocore.so"
