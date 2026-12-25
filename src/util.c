@@ -1,5 +1,6 @@
 #include "nk_internal.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <time.h>
@@ -27,7 +28,8 @@ int nk_base64_decode(nk_arena *a, const char *in, size_t inlen, char **out, size
     if (!buf)
         return -1;
     size_t o = 0;
-    int acc = 0, nbits = 0;
+    uint32_t acc = 0;
+    int nbits = 0;
     for (size_t i = 0; i < inlen; i++) {
         unsigned char c = (unsigned char)in[i];
         if (c == '=' )
@@ -54,7 +56,8 @@ int nk_base64_decode(nk_arena *a, const char *in, size_t inlen, char **out, size
 int nk_base64_url_decode(const char *in, size_t inlen, uint8_t *out, size_t cap, size_t *outlen)
 {
     size_t o = 0;
-    int acc = 0, nbits = 0;
+    uint32_t acc = 0;
+    int nbits = 0;
     for (size_t i = 0; i < inlen; i++) {
         unsigned char c = (unsigned char)in[i];
         if (c == '=')
@@ -152,7 +155,8 @@ static int hexval(char c)
     return -1;
 }
 
-int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen)
+static int percent_decode(nk_arena *a, const char *in, size_t inlen, char **out,
+                          size_t *outlen, int form)
 {
     char *buf = (char *)nk_arena_alloc(a, inlen + 1);
     if (!buf)
@@ -169,7 +173,9 @@ int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t 
                 continue;
             }
         }
-        if (c == '+')
+        if (!form && c == '%')
+            return -1;
+        if (form && c == '+')
             c = ' ';
         buf[o++] = c;
     }
@@ -178,6 +184,20 @@ int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t 
     if (outlen)
         *outlen = o;
     return 0;
+}
+
+int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen)
+{
+    return percent_decode(a, in, inlen, out, outlen, 1);
+}
+
+char *nk_uri_userinfo(nk_arena *a, const char *raw)
+{
+    size_t n;
+    char *result;
+    if (!raw || percent_decode(a, raw, strlen(raw), &result, &n, 0) || strlen(result) != n)
+        return NULL;
+    return result;
 }
 
 char *nk_url_encode(nk_arena *a, const char *in, size_t inlen)
@@ -202,38 +222,56 @@ char *nk_url_encode(nk_arena *a, const char *in, size_t inlen)
     return buf;
 }
 
-int nk_parse_hostport(const char *s, char **host, int *port, int def_port, nk_arena *a)
+/* Strip IPv6 brackets for getaddrinfo and VLESS, while leaving the
+ * authority intact for HTTP Host. A bare IPv6 literal has no port. */
+int nk_parse_hostport(const char *s, char host[256], int *port, int def_port)
 {
-    if (!s || !*s)
+    if (!s || !*s || strpbrk(s, " \t\r\n/@?#"))
         return -1;
-    const char *h = s;
-    const char *p = NULL;
+    const char *end = s + strlen(s);
+    const char *digits = NULL;
+    int ipv6 = 0;
     if (*s == '[') {
-        const char *close = strchr(s, ']');
-        if (!close)
+        end = strchr(++s, ']');
+        if (!end || (end[1] && end[1] != ':'))
             return -1;
-        h = s + 1;
-        if (close[1] == ':')
-            p = close + 2;
-        *host = nk_arena_strndup(a, h, (size_t)(close - h));
+        if (end[1])
+            digits = end + 2;
+        ipv6 = 1;
     } else {
-        const char *colon = strrchr(s, ':');
-        if (colon && strchr(s, ':') == colon) {
-            p = colon + 1;
-            *host = nk_arena_strndup(a, s, (size_t)(colon - s));
-        } else {
-            *host = nk_arena_strdup(a, s);
+        const char *colon = strchr(s, ':');
+        if (strpbrk(s, "[]"))
+            return -1;
+        if (colon && !strchr(colon + 1, ':')) {
+            end = colon;
+            digits = colon + 1;
+        } else if (colon) {
+            ipv6 = 1;
         }
     }
+    size_t n = (size_t)(end - s);
+    if (!n || n >= 256)
+        return -1;
+    memcpy(host, s, n);
+    host[n] = '\0';
+    struct in6_addr ip;
+    if (ipv6 && inet_pton(AF_INET6, host, &ip) != 1)
+        return -1;
     *port = def_port;
-    if (p && *p) {
-        char *end = NULL;
-        long v = strtol(p, &end, 10);
-        if (!end || *end || v <= 0 || v > 65535)
+    if (digits) {
+        int value = 0;
+        for (; *digits; digits++) {
+            if (*digits < '0' || *digits > '9')
+                return -1;
+            value = value * 10 + (*digits - '0');
+            if (value > 65535)
+                return -1;
+        }
+        if (!value)
             return -1;
-        *port = (int)v;
+        *port = value;
     }
-    return *host ? 0 : -1;
+    return 0;
 }
 
 int nk_uuid_parse(const char *text, uint8_t out[16])

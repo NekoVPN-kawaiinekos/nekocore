@@ -117,6 +117,8 @@ static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x)
         ob->pad_obfs = nk_json_bool(v, 0);
     if ((v = nk_json_get(x, "noGRPCHeader")))
         ob->no_grpc_header = nk_json_bool(v, 0);
+    if ((v = nk_json_get(x, "downloadSettings")) && v->type == NK_JSON_OBJECT)
+        ob->separate_download = 1;
 
     int from = 0, to = 0;
     if ((v = nk_json_get(x, "xPaddingBytes"))) {
@@ -202,6 +204,53 @@ static void outbound_defaults(nk_outbound *ob)
     }
 }
 
+static int is_hy2(const char *proto)
+{
+#ifdef NK_HY2
+    return proto && (!strcmp(proto, "hysteria") || !strcmp(proto, "hysteria2") ||
+                     !strcmp(proto, "hy2"));
+#else
+    return 0;
+#endif
+}
+
+static int hy2_valid(nk_outbound *ob)
+{
+    if (!ob->addr || !*ob->addr || ob->port < 1 || ob->port > 65535 ||
+        !ob->auth || !*ob->auth || strlen(ob->auth) > 1024 || strpbrk(ob->auth, "\r\n"))
+        return 0;
+    ob->security = NK_SEC_TLS;
+    ob->network = NK_NET_HY2;
+    outbound_defaults(ob);
+    return 1;
+}
+
+static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
+{
+    const nk_json *settings = nk_json_get(o, "settings");
+    const nk_json *ss = nk_json_get(o, "streamSettings");
+    const nk_json *hs = nk_json_get(ss, "hysteriaSettings");
+    const nk_json *ts = nk_json_get(ss, "tlsSettings");
+    const char *sec = jstr(ss, "security");
+    const char *net = jstr(ss, "network");
+    if (!sec || strcmp(sec, "tls") || !is_hy2(net) ||
+        nk_json_int(nk_json_get(settings, "version"), 2) != 2 ||
+        nk_json_int(nk_json_get(hs, "version"), 2) != 2 ||
+        nk_json_bool(nk_json_get(ts, "allowInsecure"), 0) || nk_json_get(hs, "obfs") ||
+        nk_json_get(ts, "pinnedPeerCertSha256") ||
+        nk_json_get(nk_json_get(ss, "finalmask"), "udp"))
+        return -1;
+    memset(ob, 0, sizeof(*ob));
+    ob->tag = jstr_dup(a, o, "tag");
+    if (!ob->tag)
+        ob->tag = nk_arena_strdup(a, "hy2");
+    ob->addr = jstr_dup(a, settings, "address");
+    ob->port = nk_json_int(nk_json_get(settings, "port"), 443);
+    ob->auth = jstr_dup(a, hs, "auth");
+    ob->sni = jstr_dup(a, ts, "serverName");
+    return hy2_valid(ob) ? 0 : -1;
+}
+
 static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_error *err)
 {
     memset(ob, 0, sizeof(*ob));
@@ -253,6 +302,8 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     if (rs) {
         ob->sni = jstr_dup(a, rs, "serverName");
         ob->r_pubkey = jstr_dup(a, rs, "publicKey");
+        if (!ob->r_pubkey || !*ob->r_pubkey)
+            ob->r_pubkey = jstr_dup(a, rs, "password");
         ob->r_shortid = jstr_dup(a, rs, "shortId");
         ob->r_spiderx = jstr_dup(a, rs, "spiderX");
         ob->fingerprint = jstr_dup(a, rs, "fingerprint");
@@ -295,23 +346,25 @@ static int url_split(nk_arena *a, const char *s, nk_url *u)
         u->userinfo = nk_arena_strndup(a, p, (size_t)(at - p));
         p = at + 1;
     }
-    const char *host_end = authority_end;
+    const char *colon = NULL;
     if (*p == '[') {
         const char *close = memchr(p, ']', (size_t)(authority_end - p));
         if (!close)
             return -1;
         u->host = nk_arena_strndup(a, p + 1, (size_t)(close - p - 1));
-        if (close + 1 < authority_end && close[1] == ':')
-            u->port = atoi(close + 2);
-        p = close + 1;
+        if (close + 1 < authority_end)
+            colon = close + 1;
     } else {
-        const char *colon = memchr(p, ':', (size_t)(host_end - p));
-        if (colon) {
-            u->host = nk_arena_strndup(a, p, (size_t)(colon - p));
-            u->port = atoi(colon + 1);
-        } else {
-            u->host = nk_arena_strndup(a, p, (size_t)(host_end - p));
-        }
+        colon = memchr(p, ':', (size_t)(authority_end - p));
+        u->host = nk_arena_strndup(a, p, (size_t)((colon ? colon : authority_end) - p));
+    }
+    if (colon) {
+        if (*colon != ':' || authority_end - colon > 6 ||
+            colon + 1 + strspn(colon + 1, "0123456789") != authority_end)
+            return -1;
+        u->port = atoi(colon + 1);
+        if (u->port < 1 || u->port > 65535)
+            return -1;
     }
     p = authority_end;
     if (*p == '/') {
@@ -364,7 +417,7 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
     char *scheme = u.scheme;
     if (!scheme)
         return -1;
-    if (strcmp(scheme, "vless")) {
+    if (strcmp(scheme, "vless") && !is_hy2(scheme)) {
         NK_LOGW("skipping unsupported link scheme %s", scheme);
         return -1;
     }
@@ -376,6 +429,16 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
     ob->tag = nk_arena_printf(a, "link-%lu", (unsigned long)prof->nout);
     ob->addr = u.host;
     ob->port = u.port;
+    if (is_hy2(scheme)) {
+        const char *insecure = query_get(a, u.query, "insecure");
+        ob->auth = nk_uri_userinfo(a, u.userinfo);
+        if (query_get(a, u.query, "obfs") || query_get(a, u.query, "pinSHA256") ||
+            (insecure && strcmp(insecure, "0") && strcmp(insecure, "false")) ||
+            !hy2_valid(ob))
+            return -1;
+        ob->sni = query_get(a, u.query, "sni");
+        goto append;
+    }
     ob->uuid = u.userinfo;
     ob->flow = query_get(a, u.query, "flow");
     ob->network = NK_NET_XHTTP;
@@ -413,6 +476,7 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
         ob->xp_host = ob->sni;
     outbound_defaults(ob);
 
+append:
     if (!prof->remark && u.fragment)
         prof->remark = u.fragment;
 
@@ -456,12 +520,14 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
             nk_inbound ib;
             memset(&ib, 0, sizeof(ib));
             ib.listen = nk_arena_strdup(a, listen ? listen : "127.0.0.1");
+            if (!ib.listen)
+                continue;
             ib.port = port;
             {
                 const nk_json *st = nk_json_get(in, "settings");
                 const char *auth = jstr(st, "auth");
                 const nk_json *acct = nk_json_at(nk_json_get(st, "accounts"), 0);
-                if (auth && !strcmp(auth, "password") && acct) {
+                if (acct && (!strcmp(proto, "http") || (auth && !strcmp(auth, "password")))) {
                     ib.user = jstr_dup(a, acct, "user");
                     ib.pass = jstr_dup(a, acct, "pass");
                 }
@@ -469,7 +535,8 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
             if (!strcmp(proto, "socks")) {
                 ib.type = NK_IN_SOCKS;
                 if (!p->socks_listen)
-                    p->socks_listen = nk_arena_printf(a, "%s:%d", ib.listen, port);
+                    p->socks_listen = nk_arena_printf(a, strchr(ib.listen, ':') ? "[%s]:%d" : "%s:%d",
+                                                      ib.listen, port);
             } else if (!strcmp(proto, "http")) {
                 ib.type = NK_IN_HTTP;
             } else if (!strcmp(proto, "dokodemo-door")) {
@@ -498,7 +565,7 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
     size_t count = 0;
     for (size_t i = 0; outs && i < outs->u.array.count; i++) {
         const char *proto = jstr(nk_json_at(outs, i), "protocol");
-        if (proto && !strcmp(proto, "vless"))
+        if (proto && (!strcmp(proto, "vless") || is_hy2(proto)))
             count++;
     }
     if (!count)
@@ -511,6 +578,11 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
     for (size_t i = 0; i < outs->u.array.count; i++) {
         const nk_json *ob = nk_json_at(outs, i);
         const char *proto = jstr(ob, "protocol");
+        if (is_hy2(proto)) {
+            if (!parse_hy2_json(&p->outbounds[p->nout], a, ob))
+                p->nout++;
+            continue;
+        }
         if (!proto || strcmp(proto, "vless"))
             continue;
         if (parse_vless_json(&p->outbounds[p->nout], a, ob, &err) == 0)

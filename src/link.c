@@ -1,0 +1,111 @@
+#include "nk_internal.h"
+
+#include <errno.h>
+#include <unistd.h>
+
+struct nk_link {
+    nk_xhttp *xh;
+    const nk_outbound *ob;
+    nk_hy2 *hy2;
+    int fd, udp;
+};
+
+nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
+{
+    nk_link *x = calloc(1, sizeof(*x));
+    if (!x)
+        return NULL;
+    x->fd = -1;
+    x->ob = ob;
+    x->hy2 = tls->hy2;
+    if (!x->hy2 && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
+        free(x);
+        return NULL;
+    }
+    return x;
+}
+
+int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header[320],
+                 size_t *hlen, char *err, size_t errlen)
+{
+#ifdef NK_HY2
+    if (x->hy2) {
+        *hlen = 0;
+        x->udp = udp;
+        x->fd = nk_hy2_open(x->hy2, host, port, udp);
+        if (x->fd >= 0)
+            return 0;
+        snprintf(err, errlen, "cannot allocate Hysteria 2 flow");
+        return -1;
+    }
+#endif
+    uint8_t uuid[16];
+    if (nk_uuid_parse(x->ob->uuid, uuid) ||
+        !(*hlen = nk_vless_build_request(header, 320, uuid, udp ? 2 : 1, host, port))) {
+        snprintf(err, errlen, "invalid VLESS request");
+        return -1;
+    }
+    return nk_xhttp_open_down(x->xh, err, errlen);
+}
+
+void nk_link_free(nk_link *x)
+{
+    if (!x)
+        return;
+    if (x->fd >= 0)
+        close(x->fd);
+    if (x->xh)
+        nk_xhttp_free(x->xh);
+    free(x);
+}
+
+int nk_link_down_fd(const nk_link *x)
+{
+    return x->xh ? nk_xhttp_down_fd(x->xh) : x->fd;
+}
+
+int nk_link_packet_size(const nk_link *x)
+{
+    return x->xh ? nk_xhttp_packet_size(x->xh) : 16384;
+}
+
+int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
+{
+    return x->xh ? nk_xhttp_begin_down(x->xh, err, errlen) : 0;
+}
+
+ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
+{
+    if (x->xh)
+        return nk_xhttp_read(x->xh, buf, len);
+    if (!x->udp)
+        return recv(x->fd, buf, len, 0);
+    /* Both UDP consumers accept a two-byte length followed by the datagram. */
+    if (len <= 2)
+        return -1;
+    uint8_t *b = buf;
+    ssize_t n = recv(x->fd, b + 2, len - 2, MSG_TRUNC);
+    if (n <= 0 || (size_t)n > len - 2)
+        return -1;
+    b[0] = (uint8_t)(n >> 8);
+    b[1] = (uint8_t)n;
+    return n + 2;
+}
+
+int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t errlen)
+{
+    if (x->xh)
+        return nk_xhttp_post(x->xh, data, len, err, errlen);
+    if (!nk_write_all(x->fd, data, len))
+        return 0;
+    snprintf(err, errlen, "Hysteria 2 stream: %s", strerror(errno));
+    return -1;
+}
+
+int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t hlen,
+                     const uint8_t *data, size_t len)
+{
+    if (x->xh)
+        return nk_vless_post_udp(x->xh, scratch, header, hlen, data, len);
+    return len && len <= 4094 && send(x->fd, data, len, NK_MSG_NOSIGNAL) == (ssize_t)len ? 0 : -1;
+}

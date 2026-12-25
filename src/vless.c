@@ -41,6 +41,36 @@ size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid
     return o;
 }
 
+/* One VLESS datagram can span several XHTTP uploads. The caller provides
+ * one post-sized scratch buffer. Only the first chunk needs a copy. */
+int nk_vless_post_udp(nk_xhttp *xh, uint8_t *scratch, const uint8_t *header, size_t hlen,
+                      const uint8_t *data, size_t len)
+{
+    size_t max = (size_t)nk_xhttp_packet_size(xh);
+    if (len > 65535 || hlen + 2 > max)
+        return -1;
+    memcpy(scratch, header, hlen);
+    scratch[hlen++] = (uint8_t)(len >> 8);
+    scratch[hlen++] = (uint8_t)len;
+    size_t take = len < max - hlen ? len : max - hlen;
+    memcpy(scratch + hlen, data, take);
+    char err[256];
+    const uint8_t *chunk = scratch;
+    for (;;) {
+        if (nk_xhttp_post(xh, chunk, hlen + take, err, sizeof(err)) != 0) {
+            NK_LOGW("udp up: %s", err);
+            return -1;
+        }
+        len -= take;
+        if (!len)
+            return 0;
+        data += take;
+        chunk = data;
+        hlen = 0;
+        take = len < max ? len : max;
+    }
+}
+
 int nk_vless_read_response(nk_hconn *c, char *err, size_t errlen)
 {
     unsigned char head[2];

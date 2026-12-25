@@ -1,12 +1,14 @@
 #include "nk_internal.h"
 
 #include <errno.h>
+#include <strings.h>
 
 /* Tiny HTTPS/HTTP GET used by the `sub` command. */
 
 typedef struct {
     char scheme[8];
     char host[256];
+    char authority[264];
     int port;
     char path[1024];
 } fetch_url;
@@ -22,41 +24,37 @@ static int split_url(const char *url, fetch_url *u)
         return -1;
     memcpy(u->scheme, url, sl);
     const char *p = sep + 3;
-    const char *slash = strchr(p, '/');
-    const char *hostend = slash ? slash : p + strlen(p);
-    const char *colon = NULL;
-    for (const char *q = p; q < hostend; q++)
-        if (*q == ':')
-            colon = q;
-    if (colon) {
-        size_t hl = (size_t)(colon - p);
-        if (hl >= sizeof(u->host))
-            return -1;
-        memcpy(u->host, p, hl);
-        u->port = atoi(colon + 1);
-    } else {
-        size_t hl = (size_t)(hostend - p);
-        if (hl >= sizeof(u->host))
-            return -1;
-        memcpy(u->host, p, hl);
-    }
-    if (!strcmp(u->scheme, "https"))
-        u->port = u->port ? u->port : 443;
-    else
-        u->port = u->port ? u->port : 80;
-    snprintf(u->path, sizeof(u->path), "%s", slash ? slash : "/");
+    size_t alen = strcspn(p, "/?#");
+    if (alen >= sizeof(u->authority) || strpbrk(p, "\r\n") ||
+        (strcmp(u->scheme, "https") && strcmp(u->scheme, "http")))
+        return -1;
+    memcpy(u->authority, p, alen);
+    int def = !strcmp(u->scheme, "https") ? 443 : 80;
+    if (nk_parse_hostport(u->authority, u->host, &u->port, def) != 0)
+        return -1;
+    p += alen;
+    size_t len = strcspn(p, "#");
+    if (len + (*p != '/') >= sizeof(u->path))
+        return -1;
+    snprintf(u->path, sizeof(u->path), "%s%.*s", *p == '/' ? "" : "/", (int)len, p);
     return 0;
 }
 
 int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_file,
-                 FILE *out, char *err, size_t errlen)
+                 const nk_sub_device *device, FILE *out, char *err, size_t errlen)
 {
     fetch_url u;
     if (split_url(url, &u) != 0) {
-        snprintf(err, errlen, "invalid URL '%s'", url);
+        snprintf(err, errlen, "invalid subscription URL");
         return -1;
     }
     int https = !strcmp(u.scheme, "https");
+
+    if (device && (!https || insecure || u.port != 443 ||
+                   (strcasecmp(u.host, "sub.kawaiinekos.com") && strcasecmp(u.host, "sub.kawaiinekos.cfd")))) {
+        snprintf(err, errlen, "invalid device subscription endpoint");
+        return -1;
+    }
 
     nk_hconn c;
     nk_tls_cfg tls;
@@ -71,14 +69,21 @@ int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_f
     int rc = -1;
     if (nk_hconn_printf(&c, err, errlen,
                         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\n"
-                        "Connection: close\r\n\r\n",
-                        u.path, u.host, ua ? ua : "nekocore/" NK_VERSION) < 0)
+                        "Connection: close\r\n",
+                        u.path, u.authority, ua ? ua : "nekocore/" NK_VERSION) < 0)
         goto out;
-    int status = nk_hconn_read_response(&c, err, errlen);
+    if (device && nk_hconn_printf(&c, err, errlen,
+                                  "x-hwid: %s\r\nx-device-os: Android\r\n"
+                                  "x-ver-os: %s\r\nx-device-model: %s\r\nAccept-Encoding: identity\r\n",
+                                  device->hwid, device->version, device->model) < 0)
+        goto out;
+    if (nk_hconn_write(&c, "\r\n", 2, err, errlen) < 0)
+        goto out;
+    int status = nk_http1_response(&c, device ? out : NULL, err, errlen);
     if (status < 0)
         goto out;
     if (status != 200) {
-        snprintf(err, errlen, "HTTP %d for %s", status, url);
+        snprintf(err, errlen, "HTTP %d for %s", status, u.authority);
         goto out;
     }
     unsigned char buf[8192];

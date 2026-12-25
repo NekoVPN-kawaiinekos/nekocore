@@ -323,6 +323,13 @@ tcp_input(struct pbuf *p, struct netif *inp)
         continue;
       }
 
+#if defined(NK_LWIP_TUN)
+      /* nekocore patch: one unbound dual-stack listener for all TUN ports. */
+      if (lpcb->local_port == 0 && IP_IS_ANY_TYPE_VAL(lpcb->local_ip) &&
+          nk_tun_lwip_accept(ip_data.current_input_netif)) {
+        break;
+      }
+#endif
       if (lpcb->local_port == tcphdr->dest) {
         if (IP_IS_ANY_TYPE_VAL(lpcb->local_ip)) {
           /* found an ANY TYPE (IPv4/IPv6) match */
@@ -675,7 +682,8 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
     /* Set up the new PCB. */
     ip_addr_copy(npcb->local_ip, *ip_current_dest_addr());
     ip_addr_copy(npcb->remote_ip, *ip_current_src_addr());
-    npcb->local_port = pcb->local_port;
+    /* nekocore patch: preserve the packet's port on a wildcard listener. */
+    npcb->local_port = tcphdr->dest;
     npcb->remote_port = tcphdr->src;
     npcb->state = SYN_RCVD;
     npcb->rcv_nxt = seqno + 1;

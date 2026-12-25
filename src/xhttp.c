@@ -1,5 +1,6 @@
 #include "nk_internal.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <strings.h>
 #include <unistd.h>
@@ -260,10 +261,16 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->up.fd = -1;
     x->down.fd = -1;
     nk_xhttp_resolve(ob, &x->o);
-    snprintf(x->host, sizeof(x->host), "%s", x->o.host ? x->o.host : "");
-    nk_uuid_generate(x->session);
+    struct in6_addr literal;
+    const char *host = x->o.host ? x->o.host : "";
+    if (inet_pton(AF_INET6, host, &literal) == 1)
+        snprintf(x->host, sizeof(x->host), "[%s]", host);
+    else
+        snprintf(x->host, sizeof(x->host), "%s", host);
+    if (x->o.mode == NK_MODE_PACKET_UP)
+        nk_uuid_generate(x->session);
 
-    x->head_cap = (size_t)x->o.post_size * 4 / 3 + 8192;
+    x->head_cap = x->o.mode == NK_MODE_STREAM_ONE ? 8192 : (size_t)x->o.post_size * 4 / 3 + 8192;
     return x;
 }
 
@@ -286,11 +293,55 @@ static const char *scheme_for(const nk_xhttp *x)
     return x->ob->security == NK_SEC_NONE ? "http" : "https";
 }
 
+/* Xray's stream-one carries both directions in the same HTTP/2 request.
+ * The stream has neither a session ID nor a per-packet sequence number. */
+static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
+{
+    nk_hconn *c = &x->down;
+    if (!x->h2 || x->ob->security != NK_SEC_REALITY || nk_h2_enable_duplex(c)) {
+        snprintf(err, errlen, "cannot start duplex REALITY stream");
+        return -1;
+    }
+    const char *base = x->o.path;
+    size_t plen = strcspn(base, "?");
+    int slash = (!strcmp(x->o.sess_placement, "path") || !strcmp(x->o.seq_placement, "path")) &&
+                plen && base[plen - 1] != '/';
+    char path[2048];
+    if (strlen(base) + 2 >= sizeof(path)) {
+        snprintf(err, errlen, "stream path too long");
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s%.*s%s%s", *base == '/' ? "" : "/", (int)plen,
+             base, slash ? "/" : "", base + plen);
+    head_reset(c);
+    int query_padding = x->o.pad_obfs && !strcmp(x->o.pad_placement, "query");
+    if (query_padding)
+        add_padding(x, c, path, sizeof(path), "https");
+    head_add(c, "%s %s HTTP/1.1\r\n", x->o.method, path);
+    head_add(c, "Host: %s\r\n", x->host);
+    for (size_t i = 0; i < x->ob->nheaders; i++)
+        head_add(c, "%s: %s\r\n", x->ob->headers[i].key, x->ob->headers[i].value);
+    if (!query_padding)
+        add_padding(x, c, path, sizeof(path), "https");
+    if (!x->ob->no_grpc_header)
+        head_add(c, "Content-Type: application/grpc\r\n");
+    head_add(c, "\r\n");
+    if (c->head_overflow) {
+        snprintf(err, errlen, "stream request headers too large");
+        return -1;
+    }
+    int rc = nk_hconn_send_head(c, c->head, c->head_len, 1, err, errlen);
+    /* There will be no further request headers for this connection. */
+    free(c->head);
+    c->head = NULL;
+    free(c->h2_hpack);
+    c->h2_hpack = NULL;
+    c->h2_hpack_cap = 0;
+    return rc;
+}
+
 int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
 {
-    char path[2048];
-    build_path(x, 0, path, sizeof(path));
-
     if (nk_hconn_open(&x->down, x->ob->addr, x->ob->port,
                       x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err, errlen) < 0)
         return -1;
@@ -305,6 +356,10 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
         x->down.head_cap = x->head_cap;
     }
 
+    if (x->o.mode == NK_MODE_STREAM_ONE)
+        return open_stream_one(x, err, errlen);
+    char path[2048];
+    build_path(x, 0, path, sizeof(path));
     head_reset(&x->down);
     NK_LOGD("down> GET %s", path);
     head_add(&x->down, "GET %s HTTP/1.1\r\n", path);
@@ -314,8 +369,13 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
         snprintf(err, errlen, "download request headers too large");
         return -1;
     }
-    if (nk_hconn_send_head(&x->down, (char *)x->down.head, x->down.head_len, 0, err, errlen) < 0)
-        return -1;
+    /* A CDN can buffer the response headers until the first uplink packet.
+     * The TUN and UDP loops need to be free to send that packet. */
+    return nk_hconn_send_head(&x->down, x->down.head, x->down.head_len, 0, err, errlen);
+}
+
+int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
+{
     int status = nk_hconn_read_response(&x->down, err, errlen);
     if (status < 0)
         return -1;
@@ -323,19 +383,7 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
         snprintf(err, errlen, "download request: HTTP %d", status);
         return -1;
     }
-    return 0;
-}
-
-int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
-{
     return nk_vless_read_response(&x->down, err, errlen);
-}
-
-int nk_xhttp_start_down(nk_xhttp *x, char *err, size_t errlen)
-{
-    if (nk_xhttp_open_down(x, err, errlen) != 0)
-        return -1;
-    return nk_xhttp_begin_down(x, err, errlen);
 }
 
 int nk_xhttp_down_fd(const nk_xhttp *x)
@@ -352,6 +400,8 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len)
 
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen)
 {
+    if (x->o.mode == NK_MODE_STREAM_ONE)
+        return nk_hconn_write(&x->down, data, len, err, errlen);
     const uint8_t *p = (const uint8_t *)data;
 
     if (!x->up_open) {

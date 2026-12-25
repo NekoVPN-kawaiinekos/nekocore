@@ -91,13 +91,26 @@ int nk_base64_url_decode(const char *in, size_t inlen, uint8_t *out, size_t cap,
 int nk_base64_encode_std(const void *in, size_t len, char *out, size_t cap);
 char *nk_base64_url_encode(nk_arena *a, const uint8_t *data, size_t len);
 int nk_url_decode(nk_arena *a, const char *in, size_t inlen, char **out, size_t *outlen);
+char *nk_uri_userinfo(nk_arena *a, const char *raw);
 char *nk_url_encode(nk_arena *a, const char *in, size_t inlen);
-int nk_parse_hostport(const char *s, char **host, int *port, int def_port, nk_arena *a);
+int nk_parse_hostport(const char *s, char host[256], int *port, int def_port);
 int nk_uuid_generate(char out[37]);
 int nk_uuid_parse(const char *text, uint8_t out[16]);
 uint32_t nk_rand32(void);
 void nk_rand_bytes(void *buf, size_t len);
 int nk_range_rand(int from, int to);
+
+/* Shared by the inbound and download threads. GCC and Clang provide these
+ * operations in the C99 mode used by the router and NDK builds. */
+static inline int nk_is_stopped(const int *flag)
+{
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+static inline void nk_set_stopped(int *flag)
+{
+    __atomic_store_n(flag, 1, __ATOMIC_RELEASE);
+}
 
 /* ---------- net ---------- */
 
@@ -106,7 +119,9 @@ typedef struct {
 } nk_sock;
 
 int nk_tcp_listen(const char *host, int port, char *err, size_t errlen);
+void nk_set_protect_socket(int fd);
 int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen);
+int nk_udp_connect(const char *host, int port);
 int nk_set_nonblock(int fd, int on);
 int nk_set_nodelay(int fd);
 int nk_write_all(int fd, const void *buf, size_t len);
@@ -118,6 +133,7 @@ int nk_read_full(int fd, void *buf, size_t len);
 typedef struct nk_tls nk_tls;
 typedef struct nk_tls_impl nk_tls_impl;
 typedef struct nk_reality nk_reality;
+typedef struct nk_hy2 nk_hy2;
 
 typedef struct {
     const char *sni;
@@ -127,6 +143,7 @@ typedef struct {
     const uint8_t *reality_pubkey; /* 32 bytes, enables REALITY when set */
     const uint8_t *reality_shortid;
     size_t reality_shortid_len;
+    nk_hy2 *hy2;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
@@ -172,6 +189,7 @@ typedef struct {
 
     /* HTTP/2 state (one active stream per connection) */
     int h2;
+    struct nk_h2_duplex *duplex;
     uint32_t h2_stream;
     uint32_t h2_next_stream;
     int32_t h2_peer_window;
@@ -205,11 +223,14 @@ int nk_hconn_send_head(nk_hconn *c, const char *head, size_t len, int has_body, 
 /* Marks the end of a request body (HTTP/2 END_STREAM). No-op for HTTP/1.1. */
 int nk_hconn_end_request(nk_hconn *c, char *err, size_t errlen);
 int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen);
+int nk_http1_response(nk_hconn *c, FILE *headers, char *err, size_t errlen);
 ssize_t nk_hconn_read_body(nk_hconn *c, void *buf, size_t len);
 void nk_hconn_drain(nk_hconn *c);
 
 /* HTTP/2 internals (h2.c) */
 int nk_h2_init(nk_hconn *c, char *err, size_t errlen);
+int nk_h2_enable_duplex(nk_hconn *c);
+void nk_h2_free_duplex(nk_hconn *c);
 int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
                     size_t errlen);
 int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen);
@@ -222,7 +243,8 @@ void nk_h2_drain(nk_hconn *c);
 
 enum {
     NK_NET_TCP = 0,
-    NK_NET_XHTTP
+    NK_NET_XHTTP,
+    NK_NET_HY2
 };
 
 enum {
@@ -241,6 +263,7 @@ typedef struct {
     char *addr;
     int port;
     char *uuid;
+    char *auth;
     char *flow;
 
     int network;
@@ -261,6 +284,7 @@ typedef struct {
     int sc_max_post;
     int sc_min_ms;
     int no_grpc_header;
+    int separate_download;
     char *sess_placement, *sess_key;
     char *seq_placement, *seq_key;
 
@@ -285,15 +309,13 @@ enum {
     NK_IN_SOCKS = 0,
     NK_IN_HTTP,
     NK_IN_TPROXY,
-    NK_IN_DOKODEMO,
-    NK_IN_TUN
+    NK_IN_DOKODEMO
 };
 
 typedef struct {
     int type;
     char *listen;
     int port;
-    int fd;
     char *dest_host; /* dokodemo-door target */
     int dest_port;
     char *user; /* optional inbound auth */
@@ -352,16 +374,40 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2);
 void nk_xhttp_free(nk_xhttp *x);
 int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen);
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen);
-int nk_xhttp_start_down(nk_xhttp *x, char *err, size_t errlen);
 int nk_xhttp_down_fd(const nk_xhttp *x);
 ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len);
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen);
 int nk_xhttp_packet_size(const nk_xhttp *x);
 
-int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_file,
-                 FILE *out, char *err, size_t errlen);
+nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file);
+void nk_hy2_stop(nk_hy2 *client);
+void nk_hy2_free(nk_hy2 *client);
+int nk_hy2_open(nk_hy2 *client, const char *host, int port, int udp);
 
-int nk_tun_run(int tun_fd, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
+/* Destination stream shared by local listeners and the TUN adapter. */
+typedef struct nk_link nk_link;
+nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2);
+int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header[320],
+                 size_t *hlen, char *err, size_t errlen);
+void nk_link_free(nk_link *x);
+int nk_link_down_fd(const nk_link *x);
+int nk_link_begin_down(nk_link *x, char *err, size_t errlen);
+ssize_t nk_link_read(nk_link *x, void *buf, size_t len);
+int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t errlen);
+int nk_link_packet_size(const nk_link *x);
+int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t hlen,
+                     const uint8_t *data, size_t len);
+
+typedef struct {
+    char hwid[64], version[128], model[256];
+} nk_sub_device;
+
+int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_file,
+                 const nk_sub_device *device, FILE *out, char *err, size_t errlen);
+
+void nk_probe_tunnel(nk_runtime *rt, int fd);
+
+int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
                volatile int *stop, char *err, size_t errlen);
 
 /* ---------- SOCKS5 inbound ---------- */
@@ -426,6 +472,8 @@ int nk_mlkem768_decaps(uint8_t ss[32], const uint8_t ct[NK_MLKEM768_CT],
 /* ---------- VLESS ---------- */
 size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid[16],
                               int command, const char *host, int port);
+int nk_vless_post_udp(nk_xhttp *xh, uint8_t *scratch, const uint8_t *header, size_t hlen,
+                      const uint8_t *data, size_t len);
 int nk_vless_read_response(nk_hconn *c, char *err, size_t errlen);
 
 #ifdef MSG_NOSIGNAL

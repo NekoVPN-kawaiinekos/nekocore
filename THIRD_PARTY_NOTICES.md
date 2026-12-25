@@ -16,12 +16,27 @@ in `third_party/mlkem/LICENSE`.
 `third_party/lwip/` contains lwIP 2.2.0 (https://savannah.nongnu.org/projects/lwip/),
 Copyright (c) the Swedish Institute of Computer Science and others, licensed
 under the BSD 3-clause license. The full text is in
-`third_party/lwip/COPYING`. One local change is marked `nekocore patch` in
-`src/core/ipv4/ip4.c`: the VPN interface accepts packets for every destination.
+`third_party/lwip/COPYING`. The local changes marked `nekocore patch` in `src/core/`
+allow arbitrary VPN destinations in `ipv4/ip4.c` and `ipv6/ip6.c`, preserve
+the destination port on one wildcard listener in `tcp_in.c`, and guard an
+unused router solicitation variable in `ipv6/nd6.c`. The IPv6 sources come
+from the same [2.2.0 release](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2_0_RELEASE/src/core/ipv6).
 
 ## X25519
 
 `src/x25519.c` is a compact C implementation after TweetNaCl (public domain).
+
+## Optional Hysteria 2 dependencies
+
+The QUIC build links these MIT-licensed libraries. (tracked as git submodules under `third_party/quic/`).
+
+* [ngtcp2 1.27.0](https://github.com/ngtcp2/ngtcp2/tree/v1.27.0) provides QUIC.
+  The build selects picotls's mbedTLS provider in its TLS adapter.
+* [nghttp3 1.20.0](https://github.com/ngtcp2/nghttp3/tree/v1.20.0) provides QPACK decoding.
+* [picotls](https://github.com/h2o/picotls/tree/599baf2fed416f9d2acad15eb99b5489c96492ce)
+  provides TLS 1.3 using the existing mbedTLS library.
+
+The client implements the [Hysteria 2 protocol](https://v2.hysteria.network/docs/developers/Protocol/).
 
 ## Protocol references
 

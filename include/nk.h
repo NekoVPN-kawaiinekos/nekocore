@@ -42,6 +42,8 @@ typedef struct {
     int http1;           /* force HTTP/1.1 instead of HTTP/2 */
     int gid;             /* switch to this group after start (root mode), 0 = none */
     int tun_fd;          /* TUN file descriptor to serve, -1/0 = none (non-root VPN) */
+    int tun_mtu;         /* Dual-stack TUN MTU, 1280-1500, 0 = 1500 */
+    int tun_control;     /* optional connected supervisor socket, 0 = none */
 } nk_run_opts;
 
 /* ---- configuration ---- */

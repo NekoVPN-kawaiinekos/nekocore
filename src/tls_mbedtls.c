@@ -1,12 +1,26 @@
 #include "nk_internal.h"
+#include "mbed_env.h"
 
 #include <errno.h>
-#include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
+#if defined(__ANDROID__) && __ANDROID_API__ < 21
+#include <mbedtls/platform.h>
+#endif
+#if defined(__ANDROID__) && (__ANDROID_API__ < 21 || defined(NK_ANDROID_LEGACY_CA))
+#include <sys/system_properties.h>
+#endif
+#ifdef NK_ANDROID_LEGACY_CA
+#include "android_ca.h"
+#endif
 #include <mbedtls/ssl.h>
-#include <mbedtls/x509_crt.h>
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+#include <psa/crypto.h>
+#if !defined(MBEDTLS_THREADING_C)
+#error "TLS 1.3 requires a thread-safe mbedTLS build for parallel XHTTP connections"
+#endif
+#endif
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -16,7 +30,6 @@ struct nk_tls_impl {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
     mbedtls_x509_crt ca;
-    int ca_loaded;
     int fd;
     const char *alpn[8];
     char alpn_buf[8][32];
@@ -28,13 +41,81 @@ static mbedtls_ctr_drbg_context g_ctr_drbg;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static int g_seed_ok;
 
+/* Each XHTTP session opens two TLS connections. Keep one read-only copy of
+ * the platform roots for the process. User-specified bundles stay per client. */
+static pthread_once_t system_ca_once = PTHREAD_ONCE_INIT;
+static mbedtls_x509_crt system_ca;
+static int system_ca_ready;
+
+static void load_system_ca(void)
+{
+    static const char *bundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+    };
+    mbedtls_x509_crt_init(&system_ca);
+    for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
+        struct stat st;
+        if (stat(bundles[i], &st) != 0)
+            continue;
+        int rc = S_ISDIR(st.st_mode)
+            ? mbedtls_x509_crt_parse_path(&system_ca, bundles[i])
+            : mbedtls_x509_crt_parse_file(&system_ca, bundles[i]);
+        if (rc == 0 && system_ca.raw.p) {
+            system_ca_ready = 1;
+            break;
+        }
+        mbedtls_x509_crt_free(&system_ca);
+        mbedtls_x509_crt_init(&system_ca);
+    }
+#ifdef NK_ANDROID_LEGACY_CA
+    /* Both the XHTTP transport and the probe use the shared store. The
+     * binary can run on a much newer Android version than its NDK target. */
+    char version[PROP_VALUE_MAX];
+    if (__system_property_get("ro.build.version.sdk", version) > 0) {
+        int sdk = atoi(version);
+        if (sdk >= 19 && sdk < 25 &&
+            mbedtls_x509_crt_parse_der(&system_ca, legacy_ca, sizeof(legacy_ca)) == 0)
+            system_ca_ready = 1;
+    }
+#endif
+}
+
 static void drbg_init(void)
 {
+#if defined(__ANDROID__) && __ANDROID_API__ < 21 && defined(MBEDTLS_PLATFORM_HAVE_DEV_RANDOM)
+    /* On old kernels without getrandom(), /dev/random can stall the entire
+     * TUN loop during PSA initialization. Keep the library default at boot
+     * and select the kernel CSPRNG for interactive use after Android starts. */
+    char boot[PROP_VALUE_MAX];
+    if (__system_property_get("sys.boot_completed", boot) > 0 && !strcmp(boot, "1"))
+        mbedtls_platform_dev_random = "/dev/urandom";
+#endif
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+    /* Upload and download can enter their first handshake simultaneously. */
+    if (psa_crypto_init() != PSA_SUCCESS)
+        return;
+#endif
     mbedtls_entropy_init(&g_entropy);
     mbedtls_ctr_drbg_init(&g_ctr_drbg);
     if (mbedtls_ctr_drbg_seed(&g_ctr_drbg, mbedtls_entropy_func, &g_entropy,
                              (const unsigned char *)"nekocore", 8) == 0)
         g_seed_ok = 1;
+}
+
+mbedtls_ctr_drbg_context *nk_mbed_rng(void)
+{
+    pthread_once(&g_once, drbg_init);
+    return g_seed_ok ? &g_ctr_drbg : NULL;
+}
+
+mbedtls_x509_crt *nk_mbed_system_ca(void)
+{
+    pthread_once(&system_ca_once, load_system_ca);
+    return system_ca_ready ? &system_ca : NULL;
 }
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
@@ -80,8 +161,8 @@ static void mbed_error(char *err, size_t errlen, const char *what, int rc)
 
 nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
 {
-    pthread_once(&g_once, drbg_init);
-    if (!g_seed_ok) {
+    mbedtls_ctr_drbg_context *rng = nk_mbed_rng();
+    if (!rng) {
         snprintf(err, errlen, "mbedtls: cannot seed RNG");
         return NULL;
     }
@@ -103,7 +184,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         mbed_error(err, errlen, "config_defaults", rc);
         goto fail;
     }
-    mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, &g_ctr_drbg);
+    mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, rng);
 #if defined(MBEDTLS_SSL_VERSION_TLS1_2)
     mbedtls_ssl_conf_min_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
 #else
@@ -119,33 +200,14 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
                 mbed_error(err, errlen, "load CA file", rc);
                 goto fail;
             }
-            t->ca_loaded = 1;
             mbedtls_ssl_conf_ca_chain(&t->conf, &t->ca, NULL);
         } else {
-            static const char *bundles[] = {
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/etc/ssl/cert.pem",
-                "/system/etc/security/cacerts",
-            };
-            int loaded = 0;
-            for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]) && !loaded; i++) {
-                struct stat st;
-                if (stat(bundles[i], &st) != 0)
-                    continue;
-                if (S_ISDIR(st.st_mode))
-                    rc = mbedtls_x509_crt_parse_path(&t->ca, bundles[i]);
-                else
-                    rc = mbedtls_x509_crt_parse_file(&t->ca, bundles[i]);
-                if (rc == 0)
-                    loaded = 1;
-            }
-            if (!loaded) {
+            mbedtls_x509_crt *roots = nk_mbed_system_ca();
+            if (!roots) {
                 snprintf(err, errlen, "mbedtls: no usable CA bundle found");
                 goto fail;
             }
-            t->ca_loaded = 1;
-            mbedtls_ssl_conf_ca_chain(&t->conf, &t->ca, NULL);
+            mbedtls_ssl_conf_ca_chain(&t->conf, roots, NULL);
         }
     } else {
         mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_NONE);
@@ -190,7 +252,16 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
             break;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
             continue;
-        mbed_error(err, errlen, "handshake", rc);
+        uint32_t flags = mbedtls_ssl_get_verify_result(&t->ssl);
+        if (rc == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED && flags && flags != UINT32_MAX) {
+            char detail[192] = { 0 };
+            mbedtls_x509_crt_verify_info(detail, sizeof(detail), "", flags);
+            detail[strcspn(detail, "\r\n")] = '\0';
+            snprintf(err, errlen, "TLS certificate verification failed (0x%x): %s",
+                     (unsigned)flags, detail);
+        } else {
+            mbed_error(err, errlen, "handshake", rc);
+        }
         goto fail;
     }
     return t;
@@ -198,8 +269,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
 fail:
     mbedtls_ssl_free(&t->ssl);
     mbedtls_ssl_config_free(&t->conf);
-    if (t->ca_loaded)
-        mbedtls_x509_crt_free(&t->ca);
+    mbedtls_x509_crt_free(&t->ca);
     free(t);
     return NULL;
 }
@@ -241,8 +311,7 @@ void nk_tls_lib_close(nk_tls_impl *t)
     mbedtls_ssl_close_notify(&t->ssl);
     mbedtls_ssl_free(&t->ssl);
     mbedtls_ssl_config_free(&t->conf);
-    if (t->ca_loaded)
-        mbedtls_x509_crt_free(&t->ca);
+    mbedtls_x509_crt_free(&t->ca);
     free(t);
 }
 

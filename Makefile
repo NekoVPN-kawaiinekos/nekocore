@@ -26,34 +26,51 @@ else
 $(error TLS must be openssl or mbedtls)
 endif
 
-LWIP_SRC := $(wildcard third_party/lwip/src/core/*.c) $(wildcard third_party/lwip/src/core/ipv4/*.c)
+OUT := $(BUILD)/$(TLS)
+ifeq ($(QUIC),1)
+ifneq ($(TLS),mbedtls)
+$(error QUIC=1 needs TLS=mbedtls)
+endif
+OUT := $(OUT)-hy2
+Q := $(OUT)/quic
+override CFLAGS += -DNK_HY2 -DPTLS_HAVE_LOG=0 -I$(Q)/ngtcp2/lib/includes -I$(Q)/ngtcp2/crypto/includes -I$(Q)/picotls/include -I$(Q)/nghttp3/lib/includes
+override LDFLAGS += -Wl,--gc-sections
+TLS_LIBS := $(Q)/libquic.a $(TLS_LIBS) -lm
+endif
+
+LWIP_SRC := $(wildcard third_party/lwip/src/core/*.c) $(wildcard third_party/lwip/src/core/ipv4/*.c) \
+            $(wildcard third_party/lwip/src/core/ipv6/*.c)
 
 SRC     := $(filter-out src/main.c src/tls_openssl.c src/tls_mbedtls.c src/tls13.c,$(wildcard src/*.c)) $(TLS_SRC) third_party/mlkem/mlkem_native.c $(LWIP_SRC)
-OBJ     := $(patsubst %.c,$(BUILD)/$(TLS)/%.o,$(SRC))
-LIB     := $(BUILD)/$(TLS)/libnekocore.a
-BIN     := $(BUILD)/$(TLS)/nekocore
+OBJ     := $(patsubst %.c,$(OUT)/%.o,$(SRC))
+LIB     := $(OUT)/libnekocore.a
+BIN     := $(OUT)/nekocore
 
 TEST_SRC := $(wildcard tests/test_*.c)
-TEST_BIN := $(patsubst tests/%.c,$(BUILD)/$(TLS)/%,$(TEST_SRC))
+TEST_BIN := $(patsubst tests/%.c,$(OUT)/%,$(TEST_SRC))
 
 all: $(BIN)
 
-$(BUILD)/$(TLS)/%.o: %.c
+# Changing lwipopts.h changes the layout of lwIP structs across compilation units.
+$(OBJ) $(OUT)/main.o: src/lwipopts.h
+-include $(OBJ:.o=.d) $(OUT)/main.d
+
+$(OUT)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(LIB): $(OBJ)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
-$(BIN): $(LIB) $(BUILD)/$(TLS)/main.o
-	$(CC) $(CFLAGS) $(BUILD)/$(TLS)/main.o $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
+$(BIN): $(LIB) $(OUT)/main.o
+	$(CC) $(CFLAGS) $(OUT)/main.o $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
 
-$(BUILD)/$(TLS)/main.o: src/main.c
+$(OUT)/main.o: src/main.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(BUILD)/$(TLS)/test_%: tests/test_%.c $(LIB)
+$(OUT)/test_%: tests/test_%.c $(LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
 
@@ -67,3 +84,40 @@ install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/nekocore
 
 .PHONY: all test clean install
+
+# Separate opt-in executable. Do not link server-side TLS into the VPN client.
+.PHONY: bridge bridge-test
+ifeq ($(TLS),mbedtls)
+bridge: $(OUT)/nekobridge
+
+$(OUT)/nekobridge: tools/nekobridge.c src/mbed_env.h $(LIB)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
+
+bridge-test: bridge
+	python3 tests/bridge_integration.py $(OUT)/nekobridge
+else
+bridge bridge-test:
+	$(error Use make TLS=mbedtls $@ with mbedTLS 3.6)
+endif
+
+.PHONY: integration
+integration: $(BIN)
+	python3 tests/tun_integration.py $(BIN)
+
+.PHONY: reality-test
+reality-test: $(BIN)
+	python3 tests/reality_integration.py $(BIN)
+
+ifeq ($(QUIC),1)
+$(OBJ) $(OUT)/main.o: | $(Q)/.ready
+$(Q)/.ready: scripts/prepare-quic.sh
+	sh $< $(Q)
+	touch $@
+$(Q)/libquic.a: $(Q)/.ready scripts/quic.mk
+	$(MAKE) -f scripts/quic.mk Q="$(Q)" CFLAGS="$(CFLAGS)" $@
+$(BIN) $(TEST_BIN): $(Q)/libquic.a
+
+.PHONY: hy2-test
+hy2-test: $(BIN)
+	python3 tests/hy2_integration.py $(BIN)
+endif

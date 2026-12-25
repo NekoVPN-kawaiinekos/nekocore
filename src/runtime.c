@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,6 +20,7 @@
 
 struct nk_runtime {
     nk_config *cfg;
+    nk_hy2 *hy2;
     const nk_outbound *ob;
     nk_inbound *inbounds;
     size_t ninbounds;
@@ -28,8 +30,11 @@ struct nk_runtime {
     int max_conns;
     int http1;
     int gid;
-    int tun_fd;
+    int tun_fd, tun_mtu, tun_control;
+    char *listen_override;
     pthread_mutex_t lock;
+    pthread_cond_t drained;
+    struct conn_job *jobs;
     int active;
     int stop_pipe[2];
 };
@@ -45,8 +50,9 @@ typedef struct {
     int has_udp_thread;
 } nk_listener;
 
-typedef struct {
+typedef struct conn_job {
     nk_runtime *rt;
+    struct conn_job *next;
     int fd;
     int type;
     char dest_host[256];
@@ -71,12 +77,14 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
 {
     memset(p, 0, sizeof(*p));
     const nk_outbound *ob = rt->ob;
+    p->tls.hy2 = rt->hy2;
     p->tls.sni = ob->sni && *ob->sni ? ob->sni
                  : ob->xp_host && *ob->xp_host ? ob->xp_host
                                               : ob->addr;
     if (ob->security == NK_SEC_REALITY) {
         size_t plen = 0;
-        if (!ob->r_pubkey ||
+        if (!ob->r_pubkey || strspn(ob->r_pubkey, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != 43 ||
+            (ob->r_pubkey[43] && strcmp(ob->r_pubkey + 43, "=")) ||
             nk_base64_url_decode(ob->r_pubkey, strlen(ob->r_pubkey), p->pub, 32, &plen) != 0 ||
             plen != 32) {
             snprintf(err, errlen, "invalid REALITY public key");
@@ -84,6 +92,11 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
         }
         if (ob->r_shortid) {
             const char *h = ob->r_shortid;
+            size_t n = strlen(h);
+            if (n > 16 || (n & 1) || strspn(h, "0123456789abcdefABCDEF") != n) {
+                snprintf(err, errlen, "invalid REALITY short ID");
+                return -1;
+            }
             while (h[0] && h[1] && p->sid_len < 8) {
                 int hi = h[0] <= '9' ? h[0] - '0' : (h[0] | 32) - 'a' + 10;
                 int lo = h[1] <= '9' ? h[1] - '0' : (h[1] | 32) - 'a' + 10;
@@ -116,10 +129,10 @@ static int write_all_tcp(int fd, const void *buf, size_t len)
 
 typedef struct {
     int fd;
-    nk_xhttp *xh;
+    nk_link *xh;
     pthread_t down;
     int down_started;
-    volatile int stop;
+    int stop;
 } relay_ctx;
 
 static void *download_main(void *arg)
@@ -128,23 +141,23 @@ static void *download_main(void *arg)
     char err[256];
     unsigned char *buf = (unsigned char *)malloc(16384);
     if (!buf) {
-        c->stop = 1;
+        nk_set_stopped(&c->stop);
         shutdown(c->fd, SHUT_RDWR);
         return NULL;
     }
-    if (nk_xhttp_start_down(c->xh, err, sizeof(err)) < 0) {
-        if (!c->stop)
+    if (nk_link_begin_down(c->xh, err, sizeof(err)) < 0) {
+        if (!nk_is_stopped(&c->stop))
             NK_LOGW("download: %s", err);
     } else {
-        while (!c->stop) {
-            ssize_t n = nk_xhttp_read(c->xh, buf, 16384);
+        while (!nk_is_stopped(&c->stop)) {
+            ssize_t n = nk_link_read(c->xh, buf, 16384);
             if (n <= 0)
                 break;
             if (write_all_tcp(c->fd, buf, (size_t)n) < 0)
                 break;
         }
     }
-    c->stop = 1;
+    nk_set_stopped(&c->stop);
     shutdown(c->fd, SHUT_RDWR);
     free(buf);
     return NULL;
@@ -159,7 +172,7 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
         NK_LOGE("%s", err);
         return;
     }
-    nk_xhttp *xh = nk_xhttp_new(rt->ob, &plan.tls, plan.h2);
+    nk_link *xh = nk_link_new(rt->ob, &plan.tls, plan.h2);
     if (!xh) {
         NK_LOGE("out of memory");
         return;
@@ -170,30 +183,35 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
     ctx.fd = fd;
     ctx.xh = xh;
 
-    int post = nk_xhttp_packet_size(xh);
+    int post = nk_link_packet_size(xh);
     unsigned char *buf = (unsigned char *)malloc((size_t)post + 320);
-    uint8_t uuid[16];
-    unsigned char *hdr = buf ? buf + post : NULL;
-    size_t hlen = 0;
-    if (buf && nk_uuid_parse(rt->ob->uuid, uuid) == 0)
-        hlen = nk_vless_build_request(hdr, 320, uuid, 1, host, port);
-    if (!buf || hlen == 0) {
-        NK_LOGE("cannot build VLESS request");
-        free(buf);
-        nk_xhttp_free(xh);
+    if (!buf) {
+        nk_link_free(xh);
         return;
     }
-
+    unsigned char *hdr = buf + post;
+    size_t hlen = 0;
+    if (nk_link_open(xh, host, port, 0, hdr, &hlen, err, sizeof(err))) {
+        NK_LOGW("open download: %s", err);
+        free(buf);
+        nk_link_free(xh);
+        return;
+    }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, NK_STACK_SIZE);
     if (pthread_create(&ctx.down, &attr, download_main, &ctx) == 0)
         ctx.down_started = 1;
     pthread_attr_destroy(&attr);
+    if (!ctx.down_started) {
+        free(buf);
+        nk_link_free(xh);
+        return;
+    }
 
     int first = 1;
     size_t ioff = 0;
-    while (initial && ioff < initial_len && !ctx.stop) {
+    while (initial && ioff < initial_len && !nk_is_stopped(&ctx.stop)) {
         size_t room = (size_t)post - (first ? hlen : 0);
         size_t n = initial_len - ioff;
         if (n > room)
@@ -201,12 +219,12 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
         if (first)
             memcpy(buf, hdr, hlen);
         memcpy(buf + (first ? hlen : 0), initial + ioff, n);
-        if (nk_xhttp_post(xh, buf, n + (first ? hlen : 0), err, sizeof(err)) < 0)
+        if (nk_link_post(xh, buf, n + (first ? hlen : 0), err, sizeof(err)) < 0)
             break;
         first = 0;
         ioff += n;
     }
-    while (!ctx.stop) {
+    while (!nk_is_stopped(&ctx.stop)) {
         size_t room = (size_t)post - (first ? hlen : 0);
         ssize_t n = recv(fd, buf + (first ? hlen : 0), room, 0);
         if (n <= 0)
@@ -217,23 +235,30 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
             total += hlen;
             first = 0;
         }
-        if (nk_xhttp_post(xh, buf, total, err, sizeof(err)) < 0) {
-            if (!ctx.stop)
+        if (nk_link_post(xh, buf, total, err, sizeof(err)) < 0) {
+            if (!nk_is_stopped(&ctx.stop))
                 NK_LOGW("upload: %s", err);
             break;
         }
     }
-    ctx.stop = 1;
+    nk_set_stopped(&ctx.stop);
     shutdown(fd, SHUT_RDWR);
-    if (ctx.down_started)
-        pthread_join(ctx.down, NULL);
+    shutdown(nk_link_down_fd(xh), SHUT_RDWR);
+    pthread_join(ctx.down, NULL);
     free(buf);
-    nk_xhttp_free(xh);
+    nk_link_free(xh);
 }
 
 /* ------------------------------------------------------------------ */
 /* inbounds                                                            */
 /* ------------------------------------------------------------------ */
+
+/* One connected stream, no listeners or routes. The calling app performs
+ * HTTPS over the tunnel and validates the response itself. */
+void nk_probe_tunnel(nk_runtime *rt, int fd)
+{
+    tunnel(rt, fd, "www.gstatic.com", 443, NULL, 0);
+}
 
 static void handle_socks(nk_runtime *rt, int fd, const char *user, const char *pass)
 {
@@ -331,7 +356,8 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
     if (user && *user) {
         char cred[256], b64[400], expect[420];
         int cl = snprintf(cred, sizeof(cred), "%s:%s", user, pass ? pass : "");
-        if (cl < 0 || nk_base64_encode_std(cred, (size_t)cl, b64, sizeof(b64)) < 0 ||
+        if (cl < 0 || (size_t)cl >= sizeof(cred) ||
+            nk_base64_encode_std(cred, (size_t)cl, b64, sizeof(b64)) < 0 ||
             snprintf(expect, sizeof(expect), "Basic %s", b64) < 0 ||
             strcmp(proxyauth, expect) != 0) {
             static const char msg[] =
@@ -344,13 +370,10 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
     }
 
     if (!strcmp(method, "CONNECT")) {
-        char *host = target;
-        int port = 443;
-        char *colon = strrchr(target, ':');
-        if (colon) {
-            *colon = '\0';
-            port = atoi(colon + 1);
-        }
+        char host[256];
+        int port;
+        if (nk_parse_hostport(target, host, &port, 443) != 0)
+            goto bad_authority;
         static const char ok[] = "HTTP/1.1 200 Connection established\r\n\r\n";
         if (write_all_tcp(fd, ok, sizeof(ok) - 1) < 0)
             return;
@@ -369,11 +392,9 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
         write_all_tcp(fd, msg, sizeof(msg) - 1);
         return;
     }
-    char *colon = strrchr(origin, ':');
-    if (colon) {
-        *colon = '\0';
-        oport = atoi(colon + 1);
-    }
+    char host[256];
+    if (nk_parse_hostport(origin, host, &oport, 80) != 0)
+        goto bad_authority;
     if (!path[0])
         snprintf(path, sizeof(path), "/");
 
@@ -391,8 +412,14 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
     if (n < 0)
         return;
     rl += (size_t)n;
-    NK_LOGI("http forward %s:%d", origin, oport);
-    tunnel(rt, fd, origin, oport, (const uint8_t *)req, rl);
+    NK_LOGI("http forward %s", origin);
+    tunnel(rt, fd, host, oport, (const uint8_t *)req, rl);
+    return;
+
+bad_authority: {
+        static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+        write_all_tcp(fd, bad, sizeof(bad) - 1);
+    }
 }
 
 static void *conn_entry(void *arg)
@@ -433,9 +460,15 @@ static void *conn_entry(void *arg)
     default:
         break;
     }
-    close(fd);
     pthread_mutex_lock(&rt->lock);
+    conn_job **slot = &rt->jobs;
+    while (*slot != j)
+        slot = &(*slot)->next;
+    *slot = j->next;
+    close(fd);
     rt->active--;
+    if (!rt->active)
+        pthread_cond_signal(&rt->drained);
     pthread_mutex_unlock(&rt->lock);
     free(j);
     return NULL;
@@ -476,18 +509,21 @@ static void spawn_conn(nk_listener *l, int fd)
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, NK_STACK_SIZE);
     pthread_t t;
+    pthread_mutex_lock(&rt->lock);
+    j->next = rt->jobs;
+    rt->jobs = j;
     int rc = pthread_create(&t, &attr, conn_entry, j);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         NK_LOGE("pthread_create: %s", strerror(rc));
+        rt->jobs = j->next;
         free(j);
         close(fd);
-        pthread_mutex_lock(&rt->lock);
         rt->active--;
-        pthread_mutex_unlock(&rt->lock);
     } else {
         pthread_detach(t);
     }
+    pthread_mutex_unlock(&rt->lock);
 }
 
 static void *listener_main(void *arg)
@@ -527,20 +563,6 @@ static void *listener_main(void *arg)
             spawn_conn(l, fd);
         }
     }
-    return NULL;
-}
-
-static void *tun_main(void *arg)
-{
-    nk_listener *l = (nk_listener *)arg;
-    nk_runtime *rt = l->rt;
-    char err[256];
-    tls_plan plan;
-    if (tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
-        NK_LOGE("%s", err);
-        return NULL;
-    }
-    nk_tun_run(l->in.fd, rt->ob, &plan.tls, plan.h2, &rt->stop, err, sizeof(err));
     return NULL;
 }
 
@@ -595,17 +617,19 @@ static int tcp_listen(const nk_inbound *in, char *err, size_t errlen)
     return fd;
 }
 
-static int udp_bind(const nk_inbound *in, char *err, size_t errlen)
+/* Bind the DNS UDP socket to exactly the address and family previously
+ * selected for TCP, including when a hostname resolves to both families. */
+static int udp_bind(int tcp_fd, char *err, size_t errlen)
 {
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)in->port);
-    if (inet_pton(AF_INET, in->listen, &addr.sin_addr) != 1)
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        snprintf(err, errlen, "udp bind %s:%d: %s", in->listen, in->port, strerror(errno));
+    struct sockaddr_storage addr;
+    socklen_t len = sizeof(addr);
+    if (getsockname(tcp_fd, (struct sockaddr *)&addr, &len) != 0) {
+        snprintf(err, errlen, "dns listener: %s", strerror(errno));
+        return -1;
+    }
+    int fd = socket(addr.ss_family, SOCK_DGRAM, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, len) != 0) {
+        snprintf(err, errlen, "dns udp bind: %s", strerror(errno));
         if (fd >= 0)
             close(fd);
         return -1;
@@ -647,7 +671,7 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         }
     } else {
         for (size_t i = 0; i < p->nout; i++) {
-            if (p->outbounds[i].network == NK_NET_XHTTP) {
+            if (p->outbounds[i].network == NK_NET_XHTTP || p->outbounds[i].network == NK_NET_HY2) {
                 pick = &p->outbounds[i];
                 break;
             }
@@ -659,8 +683,15 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         nk_err_set(err, "profile %d has no usable outbound", pid);
         return NULL;
     }
-    if (pick->network != NK_NET_XHTTP) {
-        nk_err_set(err, "outbound '%s': only XHTTP transport is implemented", pick->tag);
+    if (pick->network != NK_NET_XHTTP && pick->network != NK_NET_HY2) {
+        nk_err_set(err, "outbound '%s': unsupported transport", pick->tag);
+        return NULL;
+    }
+    nk_xhttp_opts xo;
+    nk_xhttp_resolve(pick, &xo);
+    if (pick->separate_download || xo.mode == NK_MODE_STREAM_UP ||
+        (xo.mode == NK_MODE_STREAM_ONE && pick->security != NK_SEC_REALITY)) {
+        nk_err_set(err, "unsupported XHTTP mode or separate download settings");
         return NULL;
     }
 
@@ -677,30 +708,42 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     rt->http1 = opts->http1;
     rt->gid = opts->gid;
     rt->tun_fd = opts->tun_fd;
+    rt->tun_mtu = opts->tun_mtu ? opts->tun_mtu : 1500;
+    rt->tun_control = opts->tun_control > 0 ? opts->tun_control : -1;
+    rt->stop_pipe[0] = rt->stop_pipe[1] = -1;
     pthread_mutex_init(&rt->lock, NULL);
+    pthread_cond_init(&rt->drained, NULL);
 
+#ifdef NK_HY2
+    if (pick->network == NK_NET_HY2 && !(rt->hy2 = nk_hy2_new(pick, opts->ca_file))) {
+        nk_err_set(err, "cannot initialize Hysteria 2");
+        nk_runtime_free(rt);
+        return NULL;
+    }
+#endif
     if (opts->listen) {
-        char *host = NULL;
-        int port = 0;
-        nk_arena *tmp = nk_arena_new(4096);
-        if (!tmp || nk_parse_hostport(opts->listen, &host, &port, 10808, tmp) != 0 || !host) {
+        char host[256];
+        int port;
+        if (nk_parse_hostport(opts->listen, host, &port, 10808) != 0) {
             nk_err_set(err, "bad listen address '%s'", opts->listen);
-            if (tmp)
-                nk_arena_free(tmp);
             nk_runtime_free(rt);
             return NULL;
         }
         rt->inbounds = (nk_inbound *)calloc(1, sizeof(nk_inbound));
         if (!rt->inbounds) {
-            nk_arena_free(tmp);
             nk_runtime_free(rt);
             return NULL;
         }
         rt->inbounds[0].type = NK_IN_SOCKS;
-        rt->inbounds[0].listen = strdup(host);
+        rt->listen_override = strdup(host);
+        if (!rt->listen_override) {
+            nk_err_set(err, "out of memory");
+            nk_runtime_free(rt);
+            return NULL;
+        }
+        rt->inbounds[0].listen = rt->listen_override;
         rt->inbounds[0].port = port;
         rt->ninbounds = 1;
-        nk_arena_free(tmp);
     } else if (p->ninbounds) {
         rt->inbounds = (nk_inbound *)calloc(p->ninbounds, sizeof(nk_inbound));
         if (!rt->inbounds) {
@@ -716,23 +759,19 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
             return NULL;
         }
         rt->inbounds[0].type = NK_IN_SOCKS;
-        rt->inbounds[0].listen = strdup("127.0.0.1");
+        rt->inbounds[0].listen = "127.0.0.1";
         rt->inbounds[0].port = 10808;
         rt->ninbounds = 1;
     }
 
-    if (rt->tun_fd >= 0) {
-        nk_inbound *nb = (nk_inbound *)realloc(rt->inbounds, (rt->ninbounds + 1) * sizeof(*nb));
-        if (!nb) {
+    if (rt->tun_fd > 0) {
+        int flags = fcntl(rt->tun_fd, F_GETFL);
+        if (flags < 0 || (flags & O_ACCMODE) != O_RDWR ||
+            rt->tun_mtu < 1280 || rt->tun_mtu > 1500) {
+            nk_err_set(err, "invalid TUN descriptor or MTU");
             nk_runtime_free(rt);
             return NULL;
         }
-        rt->inbounds = nb;
-        memset(&rt->inbounds[rt->ninbounds], 0, sizeof(*nb));
-        rt->inbounds[rt->ninbounds].type = NK_IN_TUN;
-        rt->inbounds[rt->ninbounds].fd = rt->tun_fd;
-        rt->inbounds[rt->ninbounds].listen = strdup("tun");
-        rt->ninbounds++;
     }
     return rt;
 }
@@ -741,62 +780,82 @@ int nk_runtime_run(nk_runtime *rt)
 {
     if (!rt)
         return -1;
-    if (rt->gid > 0 && setgid((gid_t)rt->gid) != 0)
-        NK_LOGW("setgid(%d): %s", rt->gid, strerror(errno));
+    if (rt->gid > 0 && setgid((gid_t)rt->gid) != 0) {
+        NK_LOGE("setgid(%d): %s", rt->gid, strerror(errno));
+        return -1;
+    }
 
+    char err[256] = {0};
+    tls_plan plan;
+    uint8_t uuid[16];
+    if ((!rt->hy2 && nk_uuid_parse(rt->ob->uuid, uuid) != 0) ||
+        tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
+        NK_LOGE("%s", err[0] ? err : "invalid VLESS UUID");
+        return -1;
+    }
+    nk_listener *ls = (nk_listener *)calloc(rt->ninbounds, sizeof(nk_listener));
+    if (!ls)
+        return -1;
     if (pipe(rt->stop_pipe) != 0) {
         NK_LOGE("pipe: %s", strerror(errno));
+        free(ls);
         return -1;
     }
     nk_set_nonblock(rt->stop_pipe[0], 1);
     nk_set_nonblock(rt->stop_pipe[1], 1);
 
-    nk_listener *ls = (nk_listener *)calloc(rt->ninbounds, sizeof(nk_listener));
-    if (!ls)
-        return -1;
-
+    int rc = -1;
+    size_t opened = 0;
     for (size_t i = 0; i < rt->ninbounds; i++) {
-        char err[256];
-        nk_listener *l = &ls[i];
+        nk_listener *l = &ls[opened++];
         l->rt = rt;
         l->in = rt->inbounds[i];
-        l->fd = -1;
         l->udp_fd = -1;
-        if (l->in.type == NK_IN_TUN) {
-            NK_LOGI("inbound tun fd %d", l->in.fd);
-            if (pthread_create(&l->thread, NULL, tun_main, l) == 0)
-                l->thread_started = 1;
-            continue;
-        }
         l->fd = tcp_listen(&l->in, err, sizeof(err));
         if (l->fd < 0) {
             NK_LOGE("%s", err);
-            continue;
+            goto finish;
         }
         if (l->in.type == NK_IN_DOKODEMO) {
-            l->udp_fd = udp_bind(&l->in, err, sizeof(err));
-            if (l->udp_fd < 0)
-                NK_LOGW("%s", err);
+            l->udp_fd = udp_bind(l->fd, err, sizeof(err));
+            if (l->udp_fd < 0) {
+                NK_LOGE("%s", err);
+                goto finish;
+            }
         }
+    }
+    for (size_t i = 0; i < opened; i++) {
+        nk_listener *l = &ls[i];
         NK_LOGI("inbound %s:%d type %d", l->in.listen, l->in.port, l->in.type);
         if (pthread_create(&l->thread, NULL, listener_main, l) != 0) {
             NK_LOGE("cannot start listener");
-            close(l->fd);
-            l->fd = -1;
-            if (l->udp_fd >= 0) {
-                close(l->udp_fd);
-                l->udp_fd = -1;
-            }
-            continue;
+            goto finish;
         }
         l->thread_started = 1;
-        if (l->udp_fd >= 0 && pthread_create(&l->udp_thread, NULL, dns_udp_main, l) == 0)
+        if (l->udp_fd >= 0) {
+            if (pthread_create(&l->udp_thread, NULL, dns_udp_main, l) != 0) {
+                NK_LOGE("cannot start UDP listener");
+                goto finish;
+            }
             l->has_udp_thread = 1;
+        }
     }
     NK_LOGI("nekocore %s (%s) -> %s [%s]", NK_VERSION, nk_tls_backend(), rt->ob->tag,
             rt->ob->addr);
 
-    for (size_t i = 0; i < rt->ninbounds; i++) {
+    /* Own lwIP on this thread. A broken VPN must take the proxy listeners
+     * down too, otherwise a child with no packet path can look healthy. */
+    rc = 0;
+    if (rt->tun_fd > 0) {
+        rc = nk_tun_run(rt->tun_fd, rt->tun_mtu, rt->tun_control, rt->max_conns, rt->ob, &plan.tls,
+                        plan.h2, &rt->stop, err, sizeof(err));
+        if (rc != 0)
+            NK_LOGE("%s", err);
+    }
+finish:
+    if (rc != 0 || rt->tun_fd > 0)
+        nk_runtime_stop(rt);
+    for (size_t i = 0; i < opened; i++) {
         nk_listener *l = &ls[i];
         if (l->thread_started)
             pthread_join(l->thread, NULL);
@@ -808,10 +867,23 @@ int nk_runtime_run(nk_runtime *rt)
             close(l->udp_fd);
     }
     free(ls);
+#ifdef NK_HY2
+    /* All acceptors have stopped. Wake both ends of each relay before
+     * freeing the shared session or its borrowed profile. */
+    if (rt->hy2) {
+        nk_hy2_stop(rt->hy2);
+        pthread_mutex_lock(&rt->lock);
+        for (conn_job *j = rt->jobs; j; j = j->next)
+            shutdown(j->fd, SHUT_RDWR);
+        while (rt->active)
+            pthread_cond_wait(&rt->drained, &rt->lock);
+        pthread_mutex_unlock(&rt->lock);
+    }
+#endif
     close(rt->stop_pipe[0]);
     close(rt->stop_pipe[1]);
     rt->stop_pipe[0] = rt->stop_pipe[1] = -1;
-    return 0;
+    return rc;
 }
 
 void nk_runtime_stop(nk_runtime *rt)
@@ -830,7 +902,12 @@ void nk_runtime_free(nk_runtime *rt)
 {
     if (!rt)
         return;
+#ifdef NK_HY2
+    nk_hy2_free(rt->hy2);
+#endif
+    free(rt->listen_override);
     free(rt->inbounds);
+    pthread_cond_destroy(&rt->drained);
     pthread_mutex_destroy(&rt->lock);
     free(rt);
 }

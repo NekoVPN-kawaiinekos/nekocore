@@ -4,7 +4,7 @@
 /* lwIP configuration for nekocore's TUN inbound.
  *
  * Single-threaded raw API: our own thread feeds packets from the Android TUN
- * fd and services callbacks. IPv4 only; TCP is terminated by lwIP, UDP is
+ * fd and services callbacks. Dual-stack TCP is terminated by lwIP, UDP is
  * forwarded by tun.c itself. */
 
 #define NO_SYS 1
@@ -14,8 +14,10 @@
 #define LWIP_DONT_PROVIDE_BYTEORDER_FUNCTIONS 1
 #define LWIP_TIMERS 1
 
-/* libc allocation keeps the footprint predictable; pbufs still come from a
- * small fixed pool. */
+/* TUN has no Ethernet header. Avoid its 14-byte offset, which misaligns
+ * lwIP's 32-bit TCP options on strict-alignment CPUs. */
+#define PBUF_LINK_HLEN 0
+#define MEM_ALIGNMENT 4
 #define MEM_LIBC_MALLOC 1
 #define MEMP_MEM_MALLOC 1
 #define MEM_SIZE (8 * 1024)
@@ -23,7 +25,8 @@
 #define PBUF_POOL_BUFSIZE 1600
 #define MEMP_NUM_PBUF 16
 #define MEMP_NUM_TCP_PCB 16
-#define MEMP_NUM_TCP_PCB_LISTEN 24
+#define MEMP_NUM_TCP_PCB_LISTEN 1
+#define TCP_LISTEN_BACKLOG 1
 #define MEMP_NUM_TCP_SEG 48
 
 #define TCP_MSS 1400
@@ -33,7 +36,25 @@
 #define TCP_QUEUE_OOSEQ 0
 
 #define LWIP_IPV4 1
-#define LWIP_IPV6 0
+#define LWIP_IPV6 1
+/* Point-to-point TUN. The host manages addresses and routing, and the
+ * packet loop only passes complete TCP segments to lwIP. */
+#define LWIP_IPV6_NUM_ADDRESSES 1
+#define LWIP_IPV6_AUTOCONFIG 0
+#define LWIP_IPV6_DUP_DETECT_ATTEMPTS 0
+#define LWIP_IPV6_SEND_ROUTER_SOLICIT 0
+#define LWIP_IPV6_MLD 0
+#define LWIP_ND6_ALLOW_RA_UPDATES 0
+#define LWIP_ND6_QUEUEING 0
+#define LWIP_ND6_NUM_NEIGHBORS 1
+#define LWIP_ND6_NUM_DESTINATIONS 1
+#define LWIP_ND6_NUM_PREFIXES 1
+#define LWIP_ND6_NUM_ROUTERS 1
+#define LWIP_ND6_TCP_REACHABILITY_HINTS 0
+#define LWIP_IPV6_FRAG 0
+#define LWIP_IPV6_REASS 0
+#define IP_FRAG 0
+#define IP_REASSEMBLY 0
 #define LWIP_ARP 0
 #define LWIP_ETHERNET 0
 #define LWIP_DHCP 0
@@ -42,7 +63,7 @@
 #define LWIP_ICMP 0
 #define LWIP_DNS 0
 #define LWIP_RAW 0
-#define LWIP_UDP 1
+#define LWIP_UDP 0
 #define LWIP_TCP 1
 
 #define LWIP_SINGLE_NETIF 1

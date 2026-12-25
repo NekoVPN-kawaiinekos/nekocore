@@ -1,6 +1,7 @@
 #include "nk_internal.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <time.h>
 
 /* Minimal TLS 1.3 client used for REALITY.
@@ -29,6 +30,7 @@ enum {
 
 struct nk_reality {
     int fd;
+    pthread_mutex_t writer;
     uint8_t client_priv[32];
     uint8_t client_pub[32];
     uint8_t random[32];
@@ -59,7 +61,7 @@ struct nk_reality {
     uint8_t wr_plain[16385];
     uint8_t wr_cipher[16416];
     uint8_t scratch[4096 + 8192];
-    uint8_t app[16384];
+    uint8_t app[MAX_RECORD];
     size_t app_len, app_pos;
     int app_eof;
 };
@@ -351,7 +353,7 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
 typedef struct {
     nk_reality *t;
     int epoch;
-    uint8_t rec[16385];
+    uint8_t rec[MAX_RECORD];
     size_t len, pos;
 } hs_reader;
 
@@ -800,6 +802,11 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
+    if (pthread_mutex_init(&t->writer, NULL)) {
+        free(t);
+        snprintf(err, errlen, "reality: cannot initialize writer");
+        return NULL;
+    }
     t->fd = fd;
 
     if (nk_x25519_keypair(t->client_pub, t->client_priv) != 0 ||
@@ -899,7 +906,7 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
 
     /* EncryptedExtensions, Certificate, CertificateVerify, Finished */
     r.epoch = EPOCH_HS_S2C;
-    int got_finished = 0;
+    int got_finished = 0, authenticated = 0;
     while (!got_finished) {
         if (hsr_msg(&r, &type, body, 8192, &blen, err, errlen) != 0)
             goto fail;
@@ -909,8 +916,9 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
             if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
                 goto fail;
         } else if (type == 11) { /* Certificate */
-            if (check_reality_cert(t, body, blen, err, errlen) != 0)
+            if (authenticated || check_reality_cert(t, body, blen, err, errlen) != 0)
                 goto fail;
+            authenticated = 1;
             if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
                 goto fail;
         } else if (type == 15) { /* CertificateVerify */
@@ -918,7 +926,7 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
                 goto fail;
         } else if (type == 20) { /* Finished */
             uint8_t th[32], fk[32], want[32];
-            if (transcript_hash(t, th) != 0 ||
+            if (!authenticated || transcript_hash(t, th) != 0 ||
                 expand_label(t->s_hs_secret, "finished", NULL, 0, fk, 32) != 0 ||
                 nk_hmac_sha256(fk, 32, th, 32, want) != 0 || blen != 32 ||
                 memcmp(want, body, 32) != 0) {
@@ -1032,7 +1040,12 @@ ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len)
                     break;
                 if (mt == 24) {
                     int req = ml >= 1 && t->app[o + 4] == 1;
-                    if (key_update(t, req, err, sizeof(err)) != 0) {
+                    /* A post-handshake reply and an upload can now share
+                     * the same socket, sequence number and record buffer. */
+                    pthread_mutex_lock(&t->writer);
+                    int rc = key_update(t, req, err, sizeof(err));
+                    pthread_mutex_unlock(&t->writer);
+                    if (rc != 0) {
                         NK_LOGD("%s", err);
                         return -1;
                     }
@@ -1051,7 +1064,10 @@ ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len)
     if (!t)
         return -1;
     char err[128];
-    if (write_record(t, EPOCH_AP_C2S, 23, (const uint8_t *)buf, len, err, sizeof(err)) != 0) {
+    pthread_mutex_lock(&t->writer);
+    int rc = write_record(t, EPOCH_AP_C2S, 23, (const uint8_t *)buf, len, err, sizeof(err));
+    pthread_mutex_unlock(&t->writer);
+    if (rc != 0) {
         NK_LOGD("reality: %s", err);
         return -1;
     }
@@ -1062,6 +1078,7 @@ void nk_reality_close(nk_reality *t)
 {
     if (!t)
         return;
+    pthread_mutex_destroy(&t->writer);
     free(t->transcript);
     memset(t, 0, sizeof(*t));
     free(t);

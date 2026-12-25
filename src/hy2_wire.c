@@ -1,0 +1,183 @@
+#ifdef NK_HY2
+#include "hy2_wire.h"
+#include <nghttp3/nghttp3.h>
+#include <strings.h>
+
+/* All outbound lengths fit the two-byte QUIC varint form. */
+static size_t put_int(uint8_t *out, size_t n)
+{
+    if (n < 64) {
+        out[0] = (uint8_t)n;
+        return 1;
+    }
+    out[0] = 0x40 | (uint8_t)(n >> 8);
+    out[1] = (uint8_t)n;
+    return 2;
+}
+
+static int get_int(const uint8_t *in, size_t len, size_t *off, uint64_t *n)
+{
+    if (*off >= len)
+        return 0;
+    size_t width = 1u << (in[*off] >> 6);
+    if (len - *off < width)
+        return 0;
+    *n = in[(*off)++] & 63;
+    while (--width)
+        *n = (*n << 8) | in[(*off)++];
+    return 1;
+}
+
+/* Static-only QPACK. Literal field lines with literal names, never indexed. */
+static size_t prefix(uint8_t *p, unsigned mask, unsigned bits, size_t n)
+{
+    if (n < mask) {
+        *p = (uint8_t)(bits | n);
+        return 1;
+    }
+    size_t i = 1;
+    *p = (uint8_t)(bits | mask);
+    n -= mask;
+    while (n >= 128) {
+        p[i++] = (uint8_t)(n | 128);
+        n >>= 7;
+    }
+    p[i++] = (uint8_t)n;
+    return i;
+}
+
+static size_t literal(uint8_t *p, const char *name, const char *value)
+{
+    size_t n = strlen(name), v = strlen(value);
+    size_t pos = prefix(p, 7, 0x30, n);
+    memcpy(p + pos, name, n);
+    pos += n;
+    pos += prefix(p + pos, 127, 0, v);
+    memcpy(p + pos, value, v);
+    return pos + v;
+}
+
+size_t hy2_auth_request(uint8_t buf[HY2_AUTH_CAP], const char *auth)
+{
+    if (!auth || !*auth || strlen(auth) > 1024)
+        return 0;
+    char pad[257];
+    memset(pad, 'x', sizeof(pad) - 1);
+    pad[256] = 0;
+    buf[0] = 1; /* HEADERS */
+    buf[3] = buf[4] = 0; /* required insert count and base */
+    size_t n = 5;
+    n += literal(buf + n, ":method", "POST");
+    n += literal(buf + n, ":scheme", "https");
+    n += literal(buf + n, ":authority", "hysteria");
+    n += literal(buf + n, ":path", "/auth");
+    n += literal(buf + n, "hysteria-auth", auth);
+    n += literal(buf + n, "hysteria-cc-rx", "0");
+    n += literal(buf + n, "hysteria-padding", pad);
+    put_int(buf + 1, n - 3);
+    return n;
+}
+
+static int equal(nghttp3_rcbuf *s, const char *value)
+{
+    nghttp3_vec v = nghttp3_rcbuf_get_buf(s);
+    return v.len == strlen(value) && !strncasecmp((const char *)v.base, value, v.len);
+}
+
+/* Return 0 for an incomplete frame, 1 for accepted and -1 for rejection. */
+int hy2_auth_reply(const uint8_t *buf, size_t len, int *udp)
+{
+    uint64_t type, size;
+    size_t off = 0;
+    if (!get_int(buf, len, &off, &type) || !get_int(buf, len, &off, &size))
+        return 0;
+    if (type != 1 || size > 16384)
+        return -1;
+    if (size > len - off)
+        return 0;
+    nghttp3_qpack_decoder *dec = NULL;
+    nghttp3_qpack_stream_context *s = NULL;
+    int rc = -1, status = 0;
+    *udp = 0;
+    if (nghttp3_qpack_decoder_new(&dec, 0, 0, nghttp3_mem_default()) ||
+        nghttp3_qpack_stream_context_new(&s, 0, nghttp3_mem_default()))
+        goto out;
+    for (;;) {
+        nghttp3_qpack_nv nv;
+        uint8_t flags = 0;
+        nghttp3_ssize used = nghttp3_qpack_decoder_read_request(dec, s, &nv, &flags,
+                                                               buf + off, (size_t)size, 1);
+        if (used < 0 || (uint64_t)used > size || (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED))
+            break;
+        size -= (size_t)used;
+        off += (size_t)used;
+        if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
+            if (equal(nv.name, ":status"))
+                status = !status && equal(nv.value, "233") ? 1 : -1;
+            if (equal(nv.name, "hysteria-udp"))
+                *udp = equal(nv.value, "true") || equal(nv.value, "1");
+            nghttp3_rcbuf_decref(nv.name);
+            nghttp3_rcbuf_decref(nv.value);
+        }
+        if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) {
+            if (status == 1 && !size)
+                rc = 1;
+            break;
+        }
+        if (!used && !flags)
+            break;
+    }
+out:
+    if (s)
+        nghttp3_qpack_stream_context_del(s);
+    if (dec)
+        nghttp3_qpack_decoder_del(dec);
+    return rc;
+}
+
+size_t hy2_put_address(uint8_t *buf, const char *address)
+{
+    size_t n = strlen(address);
+    size_t off = put_int(buf, n);
+    memcpy(buf + off, address, n);
+    return off + n;
+}
+
+int hy2_get_address(const uint8_t *buf, size_t len)
+{
+    size_t off = 0;
+    uint64_t size;
+    if (!get_int(buf, len, &off, &size) || !size || size > 2048 || size > len - off)
+        return -1;
+    return (int)(off + size);
+}
+
+size_t hy2_tcp_request(uint8_t *buf, const char *address)
+{
+    size_t n = put_int(buf, 0x401);
+    n += hy2_put_address(buf + n, address);
+    n += put_int(buf + n, 64);
+    memset(buf + n, 'x', 64);
+    return n + 64;
+}
+
+int hy2_tcp_reply(const uint8_t *buf, size_t len)
+{
+    if (!len)
+        return 0;
+    if (buf[0])
+        return -1;
+    size_t off = 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t n;
+        if (!get_int(buf, len, &off, &n))
+            return 0;
+        if (n > (i ? 4096u : 2048u))
+            return -1;
+        if (n > len - off)
+            return 0;
+        off += (size_t)n;
+    }
+    return (int)off;
+}
+#endif

@@ -57,6 +57,7 @@ void nk_hconn_close(nk_hconn *c)
 {
     if (!c)
         return;
+    nk_h2_free_duplex(c);
     if (c->tls) {
         nk_tls_close(c->tls);
         c->tls = NULL;
@@ -207,6 +208,11 @@ int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen)
 {
     if (c->h2)
         return nk_h2_read_response(c, err, errlen);
+    return nk_http1_response(c, NULL, err, errlen);
+}
+
+int nk_http1_response(nk_hconn *c, FILE *headers, char *err, size_t errlen)
+{
     char line[4096];
     if (get_line(c, line, sizeof(line)) < 0) {
         snprintf(err, errlen, "read status line failed");
@@ -218,17 +224,34 @@ int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen)
         return -1;
     }
     c->status = status;
+    if (headers) {
+        /* Private pipe to Lite: big-endian status, length-prefixed header
+         * lines, then a zero length and the decoded HTTP body. */
+        fputc(status >> 8, headers);
+        fputc(status & 255, headers);
+    }
     c->chunked = 0;
     c->body_left = -1;
     c->chunk_done = 0;
     c->chunk_left = 0;
     c->chunk_need_crlf = 0;
+    /* HTTP/1.0 proxies close by default. Don't reuse their upload socket
+     * for the next chunk of the same VLESS frame. */
+    int http10 = !strncmp(line, "HTTP/1.0 ", 9);
+    int keep_alive = 0;
     c->conn_close = 0;
 
     for (;;) {
-        if (get_line(c, line, sizeof(line)) < 0) {
+        int len = get_line(c, line, sizeof(line));
+        if (len < 0) {
             snprintf(err, errlen, "read headers failed");
             return -1;
+        }
+        if (headers) {
+            fputc(len >> 8, headers);
+            fputc(len & 255, headers);
+            if (fwrite(line, 1, (size_t)len, headers) != (size_t)len)
+                return -1;
         }
         if (!line[0])
             break;
@@ -238,6 +261,8 @@ int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen)
         } else if (!strncasecmp(line, "Content-Length:", 15)) {
             c->body_left = strtoll(line + 15, NULL, 10);
         } else if (!strncasecmp(line, "Connection:", 11)) {
+            if (find_ci(line, "keep-alive"))
+                keep_alive = 1;
             if (find_ci(line, "close"))
                 c->conn_close = 1;
         } else if (!strncasecmp(line, "Location:", 9)) {
@@ -249,6 +274,8 @@ int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen)
     }
     if (status == 204 || status == 304)
         c->body_left = 0;
+    if ((http10 && !keep_alive) || (!c->chunked && c->body_left < 0))
+        c->conn_close = 1;
     NK_LOGD("%s: http %d chunked=%d body_left=%lld close=%d", c->label ? c->label : "http",
             status, c->chunked, c->body_left, c->conn_close);
     return status;

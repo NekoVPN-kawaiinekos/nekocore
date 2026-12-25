@@ -19,11 +19,10 @@ typedef struct {
     int port;
     struct sockaddr_storage client;
     socklen_t clientlen;
-    int have_client;
-    nk_xhttp *xh;
+    nk_link *xh;
     pthread_t down;
     int down_started;
-    volatile int stop;
+    int stop;
     unsigned long used;
     uint8_t hdr[320];
     size_t hlen;
@@ -34,9 +33,6 @@ struct udp_ctx {
     nk_udp_kind kind;
     int tcp_fd;
     int udp_fd;
-    struct sockaddr_storage client;
-    socklen_t clientlen;
-    int have_client;
     char fixed_host[256];
     int fixed_port;
     const nk_outbound *ob;
@@ -44,10 +40,8 @@ struct udp_ctx {
     int h2;
     volatile int *stop;
     udp_sess sess[UDP_MAX_SESS];
-    int nsess;
     unsigned long tick;
     uint8_t *ubuf;
-    int post_size;
 };
 
 static void send_reply(udp_sess *s, const uint8_t *data, size_t len)
@@ -56,12 +50,9 @@ static void send_reply(udp_sess *s, const uint8_t *data, size_t len)
     if (len > UDP_ASSEMBLY)
         return;
     if (c->kind == NK_UDP_DNS) {
-        if (s->have_client)
-            sendto(c->udp_fd, data, len, 0, (struct sockaddr *)&s->client, s->clientlen);
+        sendto(c->udp_fd, data, len, 0, (struct sockaddr *)&s->client, s->clientlen);
         return;
     }
-    if (!c->have_client)
-        return;
     uint8_t out[UDP_ASSEMBLY + 300];
     size_t o = 0;
     out[o++] = 0;
@@ -90,7 +81,7 @@ static void send_reply(udp_sess *s, const uint8_t *data, size_t len)
     out[o++] = (uint8_t)s->port;
     memcpy(out + o, data, len);
     o += len;
-    sendto(c->udp_fd, out, o, 0, (struct sockaddr *)&c->client, c->clientlen);
+    sendto(c->udp_fd, out, o, 0, (struct sockaddr *)&s->client, s->clientlen);
 }
 
 static void *udp_down_main(void *arg)
@@ -102,13 +93,13 @@ static void *udp_down_main(void *arg)
     uint8_t lenbuf[2];
     size_t lenhave = 0, need = 0, phave = 0;
 
-    if (nk_xhttp_begin_down(s->xh, err, sizeof(err)) != 0) {
-        if (!s->stop)
+    if (nk_link_begin_down(s->xh, err, sizeof(err)) != 0) {
+        if (!nk_is_stopped(&s->stop))
             NK_LOGW("udp down: %s", err);
         goto out;
     }
-    while (!s->stop) {
-        ssize_t n = nk_xhttp_read(s->xh, tmp, sizeof(tmp));
+    while (!nk_is_stopped(&s->stop)) {
+        ssize_t n = nk_link_read(s->xh, tmp, sizeof(tmp));
         if (n <= 0)
             break;
         for (ssize_t i = 0; i < n; i++) {
@@ -118,11 +109,11 @@ static void *udp_down_main(void *arg)
                 if (lenhave == 2) {
                     need = ((size_t)lenbuf[0] << 8) | lenbuf[1];
                     lenhave = 0;
-                    if (need == 0 || need > UDP_ASSEMBLY)
-                        need = 0;
                 }
             } else {
-                pkt[phave++] = b;
+                if (need <= sizeof(pkt))
+                    pkt[phave] = b;
+                phave++;
                 if (phave == need) {
                     send_reply(s, pkt, phave);
                     phave = 0;
@@ -132,7 +123,7 @@ static void *udp_down_main(void *arg)
         }
     }
 out:
-    s->stop = 1;
+    nk_set_stopped(&s->stop);
     return NULL;
 }
 
@@ -140,33 +131,30 @@ static void sess_stop(udp_sess *s)
 {
     if (!s || !s->xh)
         return;
-    s->stop = 1;
-    int fd = nk_xhttp_down_fd(s->xh);
+    nk_set_stopped(&s->stop);
+    int fd = nk_link_down_fd(s->xh);
     if (fd >= 0)
         shutdown(fd, SHUT_RDWR);
     if (s->down_started)
         pthread_join(s->down, NULL);
-    nk_xhttp_free(s->xh);
+    nk_link_free(s->xh);
     memset(s, 0, sizeof(*s));
 }
 
-static int sess_start(udp_ctx *c, udp_sess *s, const char *host, int port)
+static int sess_start(udp_ctx *c, udp_sess *s, const char *host, int port,
+                      const struct sockaddr_storage *src, socklen_t srclen)
 {
     memset(s, 0, sizeof(*s));
     s->ctx = c;
+    s->client = *src;
+    s->clientlen = srclen;
     snprintf(s->host, sizeof(s->host), "%s", host);
     s->port = port;
-    s->xh = nk_xhttp_new(c->ob, &c->tls, c->h2);
+    s->xh = nk_link_new(c->ob, &c->tls, c->h2);
     if (!s->xh)
         return -1;
-    uint8_t uuid[16];
-    if (nk_uuid_parse(c->ob->uuid, uuid) != 0)
-        goto fail;
-    s->hlen = nk_vless_build_request(s->hdr, sizeof(s->hdr), uuid, 2, host, port);
-    if (!s->hlen)
-        goto fail;
     char err[256];
-    if (nk_xhttp_open_down(s->xh, err, sizeof(err)) != 0) {
+    if (nk_link_open(s->xh, host, port, 1, s->hdr, &s->hlen, err, sizeof(err))) {
         NK_LOGW("udp: %s", err);
         goto fail;
     }
@@ -179,37 +167,12 @@ static int sess_start(udp_ctx *c, udp_sess *s, const char *host, int port)
         goto fail;
     s->down_started = 1;
     s->used = ++c->tick;
-    c->nsess++;
     return 0;
 
 fail:
-    nk_xhttp_free(s->xh);
+    nk_link_free(s->xh);
     memset(s, 0, sizeof(*s));
     return -1;
-}
-
-static int sess_send(udp_ctx *c, udp_sess *s, const uint8_t *data, size_t len)
-{
-    size_t overhead = 2 + (s->sent_header ? 0 : s->hlen);
-    if (len + overhead > (size_t)c->post_size)
-        return -1;
-    size_t o = 0;
-    uint8_t *p = c->ubuf;
-    if (!s->sent_header) {
-        memcpy(p, s->hdr, s->hlen);
-        o += s->hlen;
-    }
-    p[o++] = (uint8_t)(len >> 8);
-    p[o++] = (uint8_t)len;
-    memcpy(p + o, data, len);
-    o += len;
-    char err[256];
-    if (nk_xhttp_post(s->xh, p, o, err, sizeof(err)) != 0) {
-        NK_LOGW("udp up: %s", err);
-        return -1;
-    }
-    s->sent_header = 1;
-    return 0;
 }
 
 static int same_addr(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
@@ -247,35 +210,24 @@ static int same_ip(const struct sockaddr_storage *a, const struct sockaddr_stora
 }
 
 static udp_sess *sess_get(udp_ctx *c, const char *host, int port,
-                          const struct sockaddr_storage *src)
+                          const struct sockaddr_storage *src, socklen_t srclen)
 {
-    for (int i = 0; i < c->nsess; i++) {
-        udp_sess *s = &c->sess[i];
-        if (!s->xh || s->stop)
-            continue;
-        if (c->kind == NK_UDP_DNS) {
-            if (s->have_client && same_addr(&s->client, src)) {
-                s->used = ++c->tick;
-                return s;
-            }
-        } else if (s->port == port && !strcmp(s->host, host)) {
-            s->used = ++c->tick;
-            return s;
+    udp_sess *s = NULL;
+    for (int i = 0; i < UDP_MAX_SESS; i++) {
+        udp_sess *cur = &c->sess[i];
+        if (!cur->xh || nk_is_stopped(&cur->stop)) {
+            s = cur;
+            s->used = 0;
+        } else if (same_addr(&cur->client, src) && cur->port == port &&
+                   !strcmp(cur->host, host)) {
+            cur->used = ++c->tick;
+            return cur;
+        } else if (!s || cur->used < s->used) {
+            s = cur;
         }
     }
-    if (c->nsess >= UDP_MAX_SESS) {
-        NK_LOGW("udp: too many sessions");
-        return NULL;
-    }
-    udp_sess *s = &c->sess[c->nsess];
-    if (sess_start(c, s, host, port) != 0)
-        return NULL;
-    if (c->kind == NK_UDP_DNS) {
-        s->client = *src;
-        s->clientlen = sizeof(*src);
-        s->have_client = 1;
-    }
-    return s;
+    sess_stop(s);
+    return sess_start(c, s, host, port, src, srclen) == 0 ? s : NULL;
 }
 
 static int parse_udp_packet(const uint8_t *p, size_t n, char host[256], int *port,
@@ -358,7 +310,7 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
                 break;
         }
         if (pf[udp_idx].revents) {
-            struct sockaddr_storage src;
+            struct sockaddr_storage src = {0};
             socklen_t sl = sizeof(src);
             ssize_t n = recvfrom(c->udp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &sl);
             if (n <= 0)
@@ -379,16 +331,17 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
                 }
                 if (parse_udp_packet(pkt, (size_t)n, host, &port, &data, &dlen) != 0)
                     continue;
-                c->client = src;
-                c->clientlen = sl;
-                c->have_client = 1;
             }
-            udp_sess *s = sess_get(c, host, port, &src);
-            if (s)
-                sess_send(c, s, data, dlen);
+            udp_sess *s = sess_get(c, host, port, &src, sl);
+            if (!s)
+                continue;
+            if (nk_link_post_udp(s->xh, c->ubuf, s->hdr, s->sent_header ? 0 : s->hlen, data, dlen))
+                sess_stop(s);
+            else
+                s->sent_header = 1;
         }
     }
-    for (int i = 0; i < c->nsess; i++)
+    for (int i = 0; i < UDP_MAX_SESS; i++)
         sess_stop(&c->sess[i]);
     (void)err;
     (void)errlen;
@@ -451,8 +404,7 @@ int nk_udp_relay(nk_udp_kind kind, int tcp_fd, int udp_fd, const char *fixed_hos
 
     nk_xhttp_opts xo;
     nk_xhttp_resolve(ob, &xo);
-    c.post_size = xo.post_size;
-    c.ubuf = (uint8_t *)malloc((size_t)c.post_size + 320);
+    c.ubuf = (uint8_t *)malloc((size_t)xo.post_size);
     if (!c.ubuf) {
         snprintf(err, errlen, "udp: out of memory");
         if (kind == NK_UDP_SOCKS)

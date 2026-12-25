@@ -1,8 +1,11 @@
 #include "nk_internal.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 
 /* HTTP/2 framing, flow control and a write-only HPACK encoder.
  * We never decode HPACK: response header blocks are skipped, status is not
@@ -24,6 +27,43 @@
 #define H2_FLAG_END_HEADERS 0x4
 #define H2_FLAG_PADDED 0x8
 #define H2_FLAG_PRIORITY 0x20
+
+/* stream-one has one reader and one uploader. Only the reader consumes
+ * frames. Serialize its ACKs and window updates with complete DATA frames,
+ * never holding this lock over a socket read. */
+struct nk_h2_duplex {
+    pthread_mutex_t lock;
+    pthread_cond_t credit;
+    int closed;
+};
+
+int nk_h2_enable_duplex(nk_hconn *c)
+{
+    struct nk_h2_duplex *d = calloc(1, sizeof(*d));
+    if (!d)
+        return -1;
+    if (pthread_mutex_init(&d->lock, NULL)) {
+        free(d);
+        return -1;
+    }
+    if (pthread_cond_init(&d->credit, NULL)) {
+        pthread_mutex_destroy(&d->lock);
+        free(d);
+        return -1;
+    }
+    c->duplex = d;
+    return 0;
+}
+
+void nk_h2_free_duplex(nk_hconn *c)
+{
+    if (c->duplex) {
+        pthread_cond_destroy(&c->duplex->credit);
+        pthread_mutex_destroy(&c->duplex->lock);
+        free(c->duplex);
+        c->duplex = NULL;
+    }
+}
 
 static int raw_write(nk_hconn *c, const void *buf, size_t len)
 {
@@ -140,30 +180,40 @@ static int process_frame(nk_hconn *c, int *have_data)
                 uint16_t id = (uint16_t)((c->h2_frame[i] << 8) | c->h2_frame[i + 1]);
                 uint32_t val = be32(c->h2_frame + i + 2);
                 if (id == 4) { /* INITIAL_WINDOW_SIZE */
+                    if (val > INT32_MAX)
+                        return -1;
                     int32_t delta = (int32_t)val - c->h2_init_window;
+                    if (delta > 0 && c->h2_peer_stream_window > INT32_MAX - delta)
+                        return -1;
                     c->h2_init_window = (int32_t)val;
                     c->h2_peer_stream_window += delta;
                 } else if (id == 5) { /* MAX_FRAME_SIZE */
+                    if (val < 16384 || val > 16777215)
+                        return -1;
                     c->h2_max_frame = val;
                 }
             }
-            send_frame(c, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, NULL, 0);
+            if (send_frame(c, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, NULL, 0))
+                return -1;
             NK_LOGD("h2: settings acked (peer window %d, max frame %u)",
                     c->h2_peer_stream_window, c->h2_max_frame);
         }
         break;
     case H2_FRAME_PING:
-        if (!(c->h2_frame_flags & H2_FLAG_ACK) && c->h2_frame_len >= 8)
-            send_frame(c, H2_FRAME_PING, H2_FLAG_ACK, 0, c->h2_frame, 8);
+        if (!(c->h2_frame_flags & H2_FLAG_ACK) && c->h2_frame_len >= 8 &&
+            send_frame(c, H2_FRAME_PING, H2_FLAG_ACK, 0, c->h2_frame, 8))
+            return -1;
         break;
     case H2_FRAME_WINDOW: {
         if (c->h2_frame_len < 4)
             break;
         int32_t inc = (int32_t)(be32(c->h2_frame) & 0x7FFFFFFF);
-        if (c->h2_frame_sid == 0)
-            c->h2_peer_window += inc;
-        else if (c->h2_frame_sid == c->h2_stream)
-            c->h2_peer_stream_window += inc;
+        if (c->h2_frame_sid == 0 || c->h2_frame_sid == c->h2_stream) {
+            int32_t *window = c->h2_frame_sid ? &c->h2_peer_stream_window : &c->h2_peer_window;
+            if (!inc || *window > INT32_MAX - inc)
+                return -1;
+            *window += inc;
+        }
         break;
     }
     case H2_FRAME_GOAWAY:
@@ -194,11 +244,11 @@ static int process_frame(nk_hconn *c, int *have_data)
                     break;
                 uint32_t pad = c->h2_frame[0];
                 if (pad + 1 > c->h2_frame_len)
-                    pad = 0;
+                    return -1;
                 c->h2_frame_off = 1;
-                c->h2_frame_len -= 1 + pad;
+                c->h2_frame_len -= pad;
             }
-            *have_data = c->h2_frame_len > 0;
+            *have_data = c->h2_frame_len > c->h2_frame_off;
             if (*have_data)
                 return 0;
         }
@@ -212,10 +262,21 @@ static int process_frame(nk_hconn *c, int *have_data)
 static int pump(nk_hconn *c)
 {
     for (;;) {
-        if (read_frame(c) < 0)
-            return -1;
+        int rc = read_frame(c);
         int have_data = 0;
-        if (process_frame(c, &have_data) < 0)
+        struct nk_h2_duplex *d = c->duplex;
+        if (d)
+            pthread_mutex_lock(&d->lock);
+        if (!rc)
+            rc = process_frame(c, &have_data);
+        if (d) {
+            if (rc < 0 || c->h2_stream_done)
+                d->closed = 1;
+            if (d->closed || c->h2_frame_type == H2_FRAME_WINDOW || c->h2_frame_type == H2_FRAME_SETTINGS)
+                pthread_cond_signal(&d->credit);
+            pthread_mutex_unlock(&d->lock);
+        }
+        if (rc < 0)
             return -1;
         if (have_data || c->h2_headers_done || c->h2_stream_done)
             return 0;
@@ -457,19 +518,35 @@ int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, cha
     return 0;
 }
 
-int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen)
+static int send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen)
 {
     const unsigned char *p = (const unsigned char *)data;
     while (len) {
+        if (c->duplex) {
+            struct nk_h2_duplex *d = c->duplex;
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += 5;
+            while (!d->closed && (c->h2_peer_window <= 0 || c->h2_peer_stream_window <= 0)) {
+                if (pthread_cond_timedwait(&d->credit, &d->lock, &deadline)) {
+                    snprintf(err, errlen, "h2: flow control timeout");
+                    return -1;
+                }
+            }
+            if (d->closed) {
+                snprintf(err, errlen, "h2: stream closed");
+                return -1;
+            }
+        }
         int32_t window = c->h2_peer_window < c->h2_peer_stream_window ? c->h2_peer_window
                                                                        : c->h2_peer_stream_window;
         if (window <= 0) {
-            int32_t before = c->h2_peer_window + c->h2_peer_stream_window;
+            int64_t before = (int64_t)c->h2_peer_window + c->h2_peer_stream_window;
             if (pump(c) < 0) {
                 snprintf(err, errlen, "h2: stream reset while sending");
                 return -1;
             }
-            if (c->h2_peer_window + c->h2_peer_stream_window <= before) {
+            if ((int64_t)c->h2_peer_window + c->h2_peer_stream_window <= before) {
                 snprintf(err, errlen, "h2: flow control window exhausted");
                 return -1;
             }
@@ -490,6 +567,16 @@ int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t
         len -= n;
     }
     return 0;
+}
+
+int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen)
+{
+    if (c->duplex)
+        pthread_mutex_lock(&c->duplex->lock);
+    int rc = send_data(c, data, len, err, errlen);
+    if (c->duplex)
+        pthread_mutex_unlock(&c->duplex->lock);
+    return rc;
 }
 
 int nk_h2_end_stream(nk_hconn *c, char *err, size_t errlen)
@@ -530,8 +617,14 @@ ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)
                 inc[1] = (unsigned char)(v >> 16);
                 inc[2] = (unsigned char)(v >> 8);
                 inc[3] = (unsigned char)v;
-                send_frame(c, H2_FRAME_WINDOW, 0, 0, inc, 4);
-                send_frame(c, H2_FRAME_WINDOW, 0, c->h2_stream, inc, 4);
+                if (c->duplex)
+                    pthread_mutex_lock(&c->duplex->lock);
+                int rc = send_frame(c, H2_FRAME_WINDOW, 0, 0, inc, 4) ||
+                         send_frame(c, H2_FRAME_WINDOW, 0, c->h2_stream, inc, 4);
+                if (c->duplex)
+                    pthread_mutex_unlock(&c->duplex->lock);
+                if (rc)
+                    c->h2_stream_done = 1;
             }
             return (ssize_t)n;
         }

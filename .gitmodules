@@ -1,0 +1,9 @@
+[submodule "third_party/quic/ngtcp2"]
+	path = third_party/quic/ngtcp2
+	url = https://github.com/ngtcp2/ngtcp2.git
+[submodule "third_party/quic/nghttp3"]
+	path = third_party/quic/nghttp3
+	url = https://github.com/ngtcp2/nghttp3.git
+[submodule "third_party/quic/picotls"]
+	path = third_party/quic/picotls
+	url = https://github.com/h2o/picotls.git

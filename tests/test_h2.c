@@ -1,0 +1,87 @@
+/* Deterministic duplex flow control with an ordinary socket pair. */
+#include "nk_internal.h"
+
+#include <assert.h>
+#include <pthread.h>
+#include <unistd.h>
+
+typedef struct {
+    nk_hconn stream;
+    int result;
+} session;
+
+static void *upload(void *arg)
+{
+    session *s = arg;
+    char err[128];
+    s->result = nk_h2_send_data(&s->stream, "abcdef", 6, err, sizeof(err));
+    return NULL;
+}
+
+static void check_frame(int fd, int type, int flags, int stream, const char *data, size_t size)
+{
+    unsigned char hdr[9], payload[64];
+    assert(size <= sizeof(payload));
+    assert(nk_read_full(fd, hdr, 9) == 0);
+    assert(!hdr[0] && !hdr[1] && hdr[2] == size && hdr[3] == type && hdr[4] == flags);
+    assert(!hdr[5] && !hdr[6] && !hdr[7] && hdr[8] == stream);
+    assert(!nk_read_full(fd, payload, size) && !memcmp(payload, data, size));
+}
+
+static void duplex(int reset)
+{
+    session s = {0};
+    nk_hconn *c = &s.stream;
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int peer = pair[1];
+    c->fd = pair[0];
+    char err[128], preface[24];
+    assert(!nk_h2_init(c, err, sizeof(err)));
+    assert(!nk_h2_enable_duplex(c));
+    assert(!nk_read_full(peer, preface, sizeof(preface)));
+    check_frame(peer, 4, 0, 0, "", 0);
+    c->h2_stream = 1;
+    c->h2_peer_stream_window = c->h2_peer_window = 3;
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, upload, &s));
+    check_frame(peer, 0, 0, 1, "abc", 3);
+    /* Inbound DATA before credit must be delivered to the reader. A sender
+     * that also pumps frames will either lose this byte or close the stream. */
+    const unsigned char incoming[] = {
+        0,0,8, 6,0, 0,0,0,0, '1','2','3','4','5','6','7','8',
+        0,0,3, 0,8, 0,0,0,1, 1,'x',0
+    };
+    assert(!nk_write_all(peer, incoming, sizeof(incoming)));
+    char buf[10];
+    assert(nk_h2_read_body(c, buf, sizeof(buf)) == 1 && buf[0] == 'x');
+    check_frame(peer, 6, 1, 0, "12345678", 8);
+    check_frame(peer, 8, 0, 0, "\0\0\0\3", 4);
+    check_frame(peer, 8, 0, 1, "\0\0\0\3", 4);
+    if (reset) {
+        const unsigned char rst[] = {0,0,4, 3,0, 0,0,0,1, 0,0,0,8};
+        assert(!nk_write_all(peer, rst, sizeof(rst)));
+        assert(nk_h2_read_body(c, buf, sizeof(buf)) < 0);
+    } else {
+        const unsigned char grant[] = {
+            0,0,4, 8,0, 0,0,0,0, 0,0,0,3,
+            0,0,4, 8,0, 0,0,0,1, 0,0,0,3,
+            0,0,1, 0,0, 0,0,0,1, 'y'
+        };
+        assert(!nk_write_all(peer, grant, sizeof(grant)));
+        assert(nk_h2_read_body(c, buf, sizeof(buf)) == 1 && buf[0] == 'y');
+    }
+    assert(!pthread_join(thread, NULL));
+    assert(reset ? s.result < 0 : s.result == 0);
+    nk_hconn_close(c);
+    close(peer);
+}
+
+int main(void)
+{
+    alarm(12);
+    duplex(0);
+    duplex(1);
+    puts("test_h2 ok");
+    return 0;
+}
