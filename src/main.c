@@ -1,5 +1,6 @@
 #include "nk_internal.h"
 
+#include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
@@ -27,10 +28,11 @@ static void usage(FILE *out)
             "                [--insecure] [--ca <pem>] [--max-conns N] [--http1] [--gid N]\n"
             "                [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
-            "  nekocore probe <loopback-port>  (Android latency check, profile on stdin)\n"
+            "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
             "  nekocore list -c <config>\n"
             "  nekocore sub  <url> [-o <file>] [-A <user-agent>] [--insecure] [--ca <pem>]\n"
-            "  nekocore sub  --android -A <user-agent> --ca <pem> (request on stdin)\n"
+            "  nekocore sub  --android -A <user-agent> --ca <pem> [--connect <ip>] (request on stdin)\n"
+            "  nekocore api  --android (request on stdin)\n"
             "  nekocore version\n"
             "\n"
             "The config may be an Xray JSON subscription/profile dump or a\n"
@@ -87,9 +89,11 @@ static int cmd_sub(int argc, char **argv)
     const char *outfile = NULL;
     const char *ua = NULL;
     const char *ca = NULL;
+    const char *connect_host = NULL;
     int insecure = 0, mobile = 0;
     char input[1536];
     nk_sub_device device;
+    memset(&device, 0, sizeof(device));
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc)
             outfile = argv[++i];
@@ -97,6 +101,8 @@ static int cmd_sub(int argc, char **argv)
             ua = argv[++i];
         else if (!strcmp(argv[i], "--ca") && i + 1 < argc)
             ca = argv[++i];
+        else if (!strcmp(argv[i], "--connect") && i + 1 < argc)
+            connect_host = argv[++i];
         else if (!strcmp(argv[i], "--android"))
             mobile = 1;
         else if (!strcmp(argv[i], "--insecure"))
@@ -113,6 +119,8 @@ static int cmd_sub(int argc, char **argv)
             sub_field(input, sizeof(input)) || sub_field(device.hwid, sizeof(device.hwid)) ||
             sub_field(device.version, sizeof(device.version)) || sub_field(device.model, sizeof(device.model)))
             return 1;
+        if (connect_host && *connect_host)
+            snprintf(device.connect_host, sizeof(device.connect_host), "%s", connect_host);
         url = input;
     }
     if (!url) {
@@ -132,6 +140,41 @@ static int cmd_sub(int argc, char **argv)
     if (out != stdout)
         fclose(out);
     if (rc != 0) {
+        fprintf(stderr, "nekocore: %s\n", err);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_api(int argc, char **argv)
+{
+    if (argc != 1 || strcmp(argv[0], "--android")) {
+        usage(stderr);
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    char path[513], connect_host[256], bearer[1024], method[16];
+    if (sub_field(path, sizeof(path)) || sub_field(connect_host, sizeof(connect_host)) ||
+        sub_field(bearer, sizeof(bearer)) || sub_field(method, sizeof(method)))
+        return 1;
+    unsigned char body[65536];
+    size_t body_len = 0;
+    if (!strcmp(method, "POST")) {
+        for (;;) {
+            size_t space = sizeof(body) - body_len;
+            if (!space)
+                return 1;
+            size_t got = fread(body + body_len, 1, space, stdin);
+            body_len += got;
+            if (got < space)
+                break;
+        }
+        if (ferror(stdin))
+            return 1;
+    }
+    char err[256];
+    if (nk_fetch_api(path, connect_host[0] ? connect_host : NULL, bearer, method, body, body_len,
+                     stdout, err, sizeof(err)) != 0) {
         fprintf(stderr, "nekocore: %s\n", err);
         return 1;
     }
@@ -323,12 +366,77 @@ static int cmd_run(int argc, char **argv)
     return rc == 0 ? 0 : 1;
 }
 
+typedef struct {
+    nk_runtime *rt;
+    int fd;
+} probe_pair_arg;
+
+static void *probe_pair_thread(void *p)
+{
+    probe_pair_arg *a = (probe_pair_arg *)p;
+    nk_probe_tunnel(a->rt, a->fd);
+    close(a->fd);
+    return NULL;
+}
+
+static int probe_https_self(nk_runtime *rt)
+{
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return 1;
+    probe_pair_arg arg = { rt, sv[1] };
+    pthread_t th;
+    if (pthread_create(&th, NULL, probe_pair_thread, &arg) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return 1;
+    }
+    nk_tls_cfg tls;
+    memset(&tls, 0, sizeof(tls));
+    tls.sni = "www.gstatic.com";
+    tls.alpn = "http/1.1";
+    tls.verify = 1;
+    char err[256];
+    int ok = 0;
+    nk_tls *t = nk_tls_connect(sv[0], &tls, err, sizeof(err));
+    if (t) {
+        static const char req[] = "GET /generate_204 HTTP/1.1\r\n"
+                                  "Host: www.gstatic.com\r\n"
+                                  "Connection: close\r\n\r\n";
+        if (nk_tls_write(t, req, sizeof(req) - 1) == (ssize_t)(sizeof(req) - 1)) {
+            char buf[64];
+            size_t got = 0;
+            while (got < sizeof(buf) - 1) {
+                ssize_t n = nk_tls_read(t, buf + got, sizeof(buf) - 1 - got);
+                if (n <= 0)
+                    break;
+                got += (size_t)n;
+                if (memchr(buf, '\n', got))
+                    break;
+            }
+            buf[got] = '\0';
+            if (strncmp(buf, "HTTP/1.1 204 ", 13) == 0)
+                ok = 1;
+        }
+        nk_tls_close(t);
+    }
+    shutdown(sv[0], SHUT_RDWR);
+    close(sv[0]);
+    nk_runtime_stop(rt);
+    pthread_join(th, NULL);
+    return ok ? 0 : 1;
+}
+
 static int cmd_probe(const char *arg)
 {
-    char *end;
-    long port = strtol(arg, &end, 10);
-    if (*end || port < 1 || port > 65535)
-        return 1;
+    int self_https = !strcmp(arg, "--https");
+    long port = 0;
+    if (!self_https) {
+        char *end;
+        port = strtol(arg, &end, 10);
+        if (*end || port < 1 || port > 65535)
+            return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     nk_error err = { 0 };
     char *data = NULL;
@@ -355,16 +463,23 @@ static int cmd_probe(const char *arg)
     if (!cfg)
         return 1;
     nk_runtime *rt = nk_runtime_new(cfg, NULL, &err);
-    char reason[128];
-    int fd = rt ? nk_tcp_connect("127.0.0.1", (int)port, 2000, reason, sizeof(reason)) : -1;
-    if (fd >= 0) {
-        nk_probe_tunnel(rt, fd);
-        close(fd);
-    }
-    if (rt)
+    int rc = 1;
+    if (rt) {
+        if (self_https) {
+            rc = probe_https_self(rt);
+        } else {
+            char reason[128];
+            int fd = nk_tcp_connect("127.0.0.1", (int)port, 2000, reason, sizeof(reason));
+            if (fd >= 0) {
+                nk_probe_tunnel(rt, fd);
+                close(fd);
+                rc = 0;
+            }
+        }
         nk_runtime_free(rt);
+    }
     nk_config_free(cfg);
-    return fd < 0;
+    return rc;
 }
 
 int main(int argc, char **argv)
@@ -380,6 +495,8 @@ int main(int argc, char **argv)
         return cmd_probe(argv[2]);
     if (!strcmp(cmd, "sub"))
         return cmd_sub(argc - 2, argv + 2);
+    if (!strcmp(cmd, "api"))
+        return cmd_api(argc - 2, argv + 2);
     if (!strcmp(cmd, "list")) {
         const char *config = NULL;
         for (int i = 2; i < argc; i++)

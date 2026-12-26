@@ -5,7 +5,7 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
-#if defined(__ANDROID__) && __ANDROID_API__ < 21
+#if (defined(__ANDROID__) && __ANDROID_API__ < 21) || defined(NK_ANDROID_MUSL)
 #include <mbedtls/platform.h>
 #endif
 #if defined(__ANDROID__) && (__ANDROID_API__ < 21 || defined(NK_ANDROID_LEGACY_CA))
@@ -164,21 +164,31 @@ static void load_system_ca(void)
         mbedtls_x509_crt_init(&system_ca);
     }
 #ifdef NK_ANDROID_LEGACY_CA
+#ifdef NK_ANDROID_MUSL
+    /* Static musl builds target pre-KitKat Android (< 25) and lack Bionic's
+     * __system_property_get. Always append the bundled ISRG Root X1 CA. */
+    if (mbedtls_x509_crt_parse_der(&system_ca, legacy_ca, sizeof(legacy_ca)) == 0)
+        system_ca_ready = 1;
+#else
     /* Both the XHTTP transport and the probe use the shared store. The
      * binary can run on a much newer Android version than its NDK target. */
     char version[PROP_VALUE_MAX];
     if (__system_property_get("ro.build.version.sdk", version) > 0) {
         int sdk = atoi(version);
-        if (sdk >= 19 && sdk < 25 &&
+        if (sdk >= 14 && sdk < 25 &&
             mbedtls_x509_crt_parse_der(&system_ca, legacy_ca, sizeof(legacy_ca)) == 0)
             system_ca_ready = 1;
     }
+#endif
 #endif
 }
 
 static void drbg_init(void)
 {
-#if defined(__ANDROID__) && __ANDROID_API__ < 21 && defined(MBEDTLS_PLATFORM_HAVE_DEV_RANDOM)
+#if defined(NK_ANDROID_MUSL) && defined(MBEDTLS_PLATFORM_HAVE_DEV_RANDOM)
+    /* Old Android kernels lack getrandom() and can stall on /dev/random. */
+    mbedtls_platform_dev_random = "/dev/urandom";
+#elif defined(__ANDROID__) && __ANDROID_API__ < 21 && defined(MBEDTLS_PLATFORM_HAVE_DEV_RANDOM)
     /* On old kernels without getrandom(), /dev/random can stall the entire
      * TUN loop during PSA initialization. Keep the library default at boot
      * and select the kernel CSPRNG for interactive use after Android starts. */

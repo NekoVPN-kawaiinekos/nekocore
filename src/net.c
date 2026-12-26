@@ -13,6 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 
+static int protect_outbound(int fd);
+
+
 int nk_set_nonblock(int fd, int on)
 {
     int fl = fcntl(fd, F_GETFL, 0);
@@ -28,30 +31,229 @@ int nk_set_nodelay(int fd)
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
-static int resolve(const char *host, int port, struct addrinfo **res, int socktype, char *err,
+typedef struct {
+    struct addrinfo *list;
+    int custom;
+} resolved_addrs;
+
+static void free_resolved(resolved_addrs *ra)
+{
+    if (!ra->list)
+        return;
+    if (!ra->custom) {
+        freeaddrinfo(ra->list);
+    } else {
+        struct addrinfo *ai = ra->list;
+        while (ai) {
+            struct addrinfo *next = ai->ai_next;
+            free(ai->ai_addr);
+            free(ai);
+            ai = next;
+        }
+    }
+    ra->list = NULL;
+    ra->custom = 0;
+}
+
+#ifdef NK_ANDROID_MUSL
+/* Android has no /etc/resolv.conf, so musl's getaddrinfo() cannot resolve
+ * hostnames on its own. Fall back to a direct UDP A-record query when
+ * getaddrinfo() fails (honoring optional NEKOCORE_DNS before public fallbacks). */
+static int dns_encode_qname(const char *host, uint8_t *out, size_t cap)
+{
+    size_t pos = 0;
+    const char *p = host;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t len = dot ? (size_t)(dot - p) : strlen(p);
+        if (len == 0 || len > 63 || pos + 1 + len >= cap)
+            return -1;
+        out[pos++] = (uint8_t)len;
+        memcpy(out + pos, p, len);
+        pos += len;
+        if (!dot)
+            break;
+        p = dot + 1;
+        if (!*p)
+            break;
+    }
+    if (pos >= cap)
+        return -1;
+    out[pos++] = 0;
+    return (int)pos;
+}
+
+static int dns_skip_name(const uint8_t *pkt, size_t len, size_t *off)
+{
+    size_t i = *off;
+    int jumps = 0;
+    while (i < len) {
+        uint8_t b = pkt[i];
+        if (b == 0) {
+            *off = i + 1;
+            return 0;
+        }
+        if ((b & 0xc0) == 0xc0) {
+            if (i + 1 >= len || ++jumps > 16)
+                return -1;
+            *off = i + 2;
+            return 0;
+        }
+        if ((b & 0xc0) != 0)
+            return -1;
+        i += 1u + b;
+    }
+    return -1;
+}
+
+static int dns_query_server(const char *server_ip, const char *host, int port, int socktype,
+                            resolved_addrs *out)
+{
+    struct sockaddr_in srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.sin_family = AF_INET;
+    srv.sin_port = htons(53);
+    if (inet_pton(AF_INET, server_ip, &srv.sin_addr) != 1)
+        return -1;
+
+    uint8_t req[512];
+    uint16_t txid = (uint16_t)(nk_rand32() & 0xffffu);
+    memset(req, 0, 12);
+    req[0] = (uint8_t)(txid >> 8);
+    req[1] = (uint8_t)(txid & 0xff);
+    req[2] = 0x01; /* RD */
+    req[5] = 1;    /* QDCOUNT = 1 */
+    int qlen = dns_encode_qname(host, req + 12, sizeof(req) - 16);
+    if (qlen < 0)
+        return -1;
+    size_t rlen = 12u + (size_t)qlen;
+    req[rlen++] = 0; req[rlen++] = 1; /* QTYPE = A */
+    req[rlen++] = 0; req[rlen++] = 1; /* QCLASS = IN */
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    if (protect_outbound(fd) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    uint8_t resp[512];
+    ssize_t got = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (sendto(fd, req, rlen, 0, (struct sockaddr *)&srv, sizeof(srv)) != (ssize_t)rlen)
+            continue;
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        if (poll(&pfd, 1, 1500) <= 0)
+            continue;
+        got = recv(fd, resp, sizeof(resp), 0);
+        if (got >= 12 && resp[0] == req[0] && resp[1] == req[1] && (resp[2] & 0x80))
+            break;
+        got = -1;
+    }
+    close(fd);
+    if (got < 12 || (resp[3] & 0x0f) != 0)
+        return -1;
+
+    uint16_t qdcount = (uint16_t)((resp[4] << 8) | resp[5]);
+    uint16_t ancount = (uint16_t)((resp[6] << 8) | resp[7]);
+    size_t off = 12;
+    for (uint16_t i = 0; i < qdcount; i++) {
+        if (dns_skip_name(resp, (size_t)got, &off) != 0 || off + 4 > (size_t)got)
+            return -1;
+        off += 4;
+    }
+    struct addrinfo *head = NULL, *tail = NULL;
+    for (uint16_t i = 0; i < ancount && off < (size_t)got; i++) {
+        if (dns_skip_name(resp, (size_t)got, &off) != 0 || off + 10 > (size_t)got)
+            break;
+        uint16_t rtype = (uint16_t)((resp[off] << 8) | resp[off + 1]);
+        uint16_t rclass = (uint16_t)((resp[off + 2] << 8) | resp[off + 3]);
+        uint16_t rdlen = (uint16_t)((resp[off + 8] << 8) | resp[off + 9]);
+        off += 10;
+        if (off + rdlen > (size_t)got)
+            break;
+        if (rtype == 1 && rclass == 1 && rdlen == 4) {
+            struct addrinfo *ai = (struct addrinfo *)calloc(1, sizeof(*ai));
+            struct sockaddr_in *sin = (struct sockaddr_in *)calloc(1, sizeof(*sin));
+            if (ai && sin) {
+                sin->sin_family = AF_INET;
+                sin->sin_port = htons((uint16_t)port);
+                memcpy(&sin->sin_addr, resp + off, 4);
+                ai->ai_family = AF_INET;
+                ai->ai_socktype = socktype;
+                ai->ai_addr = (struct sockaddr *)sin;
+                ai->ai_addrlen = sizeof(*sin);
+                if (!head)
+                    head = tail = ai;
+                else {
+                    tail->ai_next = ai;
+                    tail = ai;
+                }
+            } else {
+                free(ai);
+                free(sin);
+            }
+        }
+        off += rdlen;
+    }
+    if (!head)
+        return -1;
+    out->list = head;
+    out->custom = 1;
+    return 0;
+}
+
+static int resolve_udp_fallback(const char *host, int port, int socktype, resolved_addrs *out)
+{
+    const char *env = getenv("NEKOCORE_DNS");
+    if (env && *env) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", env);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save)) {
+            if (dns_query_server(tok, host, port, socktype, out) == 0)
+                return 0;
+        }
+    }
+    static const char *defaults[] = { "1.1.1.1", "8.8.8.8" };
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        if (dns_query_server(defaults[i], host, port, socktype, out) == 0)
+            return 0;
+    }
+    return -1;
+}
+#endif
+
+static int resolve(const char *host, int port, resolved_addrs *res, int socktype, char *err,
                    size_t errlen)
 {
+    res->list = NULL;
+    res->custom = 0;
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = socktype;
     char pbuf[16];
     snprintf(pbuf, sizeof(pbuf), "%d", port);
-    int rc = getaddrinfo(host, pbuf, &hints, res);
-    if (rc != 0) {
-        snprintf(err, errlen, "resolve %s: %s", host, gai_strerror(rc));
-        return -1;
-    }
-    return 0;
+    int rc = getaddrinfo(host, pbuf, &hints, &res->list);
+    if (rc == 0)
+        return 0;
+#ifdef NK_ANDROID_MUSL
+    if (resolve_udp_fallback(host, port, socktype, res) == 0)
+        return 0;
+#endif
+    snprintf(err, errlen, "resolve %s: %s", host, gai_strerror(rc));
+    return -1;
 }
 
 int nk_tcp_listen(const char *host, int port, char *err, size_t errlen)
 {
-    struct addrinfo *res = NULL;
+    resolved_addrs res;
     if (resolve(host, port, &res, SOCK_STREAM, err, errlen) != 0)
         return -1;
     int fd = -1;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0)
             continue;
@@ -62,7 +264,7 @@ int nk_tcp_listen(const char *host, int port, char *err, size_t errlen)
         close(fd);
         fd = -1;
     }
-    freeaddrinfo(res);
+    free_resolved(&res);
     if (fd < 0)
         snprintf(err, errlen, "listen %s:%d: %s", host, port, strerror(errno));
     return fd;
@@ -111,12 +313,12 @@ static int protect_outbound(int fd)
 #ifdef NK_HY2
 int nk_udp_connect(const char *host, int port)
 {
-    struct addrinfo *res;
+    resolved_addrs res;
     char err[128];
     if (resolve(host, port, &res, SOCK_DGRAM, err, sizeof(err)))
         return -1;
     int fd = -1;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, SOCK_DGRAM, 0);
         if (fd < 0)
             continue;
@@ -126,7 +328,7 @@ int nk_udp_connect(const char *host, int port)
         close(fd);
         fd = -1;
     }
-    freeaddrinfo(res);
+    free_resolved(&res);
     return fd;
 }
 #endif
@@ -310,12 +512,12 @@ int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t
         dns_cache_invalidate(host, port, SOCK_STREAM);
     }
 
-    struct addrinfo *res = NULL;
+    resolved_addrs res;
     if (resolve(host, port, &res, SOCK_STREAM, err, errlen) != 0)
         return -1;
 
     int fd = -1;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
         fd = tcp_connect_addr(ai->ai_addr, ai->ai_addrlen, timeout_ms, &last_errno);
         if (fd >= 0) {
             dns_cache_store(host, port, SOCK_STREAM, ai->ai_addr, ai->ai_addrlen);
@@ -326,7 +528,7 @@ int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t
             break;
         }
     }
-    freeaddrinfo(res);
+    free_resolved(&res);
     if (fd < 0)
         snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(last_errno));
     else

@@ -63,7 +63,8 @@ int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_f
     tls.alpn = "http/1.1";
     tls.verify = !insecure;
     tls.ca_file = ca_file;
-    if (nk_hconn_open(&c, u.host, u.port, https ? &tls : NULL, 0, err, errlen) < 0)
+    const char *dial = (device && device->connect_host[0]) ? device->connect_host : u.host;
+    if (nk_hconn_open(&c, dial, u.port, https ? &tls : NULL, 0, err, errlen) < 0)
         return -1;
 
     int rc = -1;
@@ -89,6 +90,88 @@ int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_f
     unsigned char buf[8192];
     ssize_t n;
     while ((n = nk_hconn_read_body(&c, buf, sizeof(buf))) > 0) {
+        if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+            snprintf(err, errlen, "write output: %s", strerror(errno));
+            goto out;
+        }
+    }
+    if (n < 0) {
+        snprintf(err, errlen, "read body failed");
+        goto out;
+    }
+    rc = 0;
+out:
+    nk_hconn_close(&c);
+    return rc;
+}
+
+/* First-party JSON API helper for legacy Android devices whose JVM lacks TLS 1.2.
+ * Writes a 2-byte big-endian HTTP status followed by the decoded response body. */
+int nk_fetch_api(const char *path, const char *connect_host, const char *bearer,
+                 const char *method, const void *body, size_t body_len, FILE *out,
+                 char *err, size_t errlen)
+{
+    if (!path || !*path || strlen(path) > 512 || strpbrk(path, " \t\r\n#") ||
+        strstr(path, "..") || path[0] == '/') {
+        snprintf(err, errlen, "invalid API path");
+        return -1;
+    }
+    int is_post = method && !strcmp(method, "POST");
+    if (!is_post && (!method || strcmp(method, "GET"))) {
+        snprintf(err, errlen, "invalid API method");
+        return -1;
+    }
+    if (bearer && strpbrk(bearer, "\r\n")) {
+        snprintf(err, errlen, "invalid bearer token");
+        return -1;
+    }
+    static const char *api_host = "app.kawaiinekos.com";
+    const char *dial = (connect_host && *connect_host) ? connect_host : api_host;
+
+    nk_hconn c;
+    nk_tls_cfg tls;
+    memset(&tls, 0, sizeof(tls));
+    tls.sni = api_host;
+    tls.alpn = "http/1.1";
+    tls.verify = 1;
+    if (nk_hconn_open(&c, dial, 443, &tls, 0, err, errlen) < 0)
+        return -1;
+
+    int rc = -1;
+    if (nk_hconn_printf(&c, err, errlen,
+                        "%s /api/%s HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\n"
+                        "Accept-Encoding: identity\r\nConnection: close\r\n",
+                        is_post ? "POST" : "GET", path, api_host) < 0)
+        goto out;
+    if (bearer && *bearer &&
+        nk_hconn_printf(&c, err, errlen, "Authorization: Bearer %s\r\n", bearer) < 0)
+        goto out;
+    if (is_post &&
+        nk_hconn_printf(&c, err, errlen,
+                        "Content-Type: application/json; charset=utf-8\r\n"
+                        "Content-Length: %zu\r\n",
+                        body_len) < 0)
+        goto out;
+    if (nk_hconn_write(&c, "\r\n", 2, err, errlen) < 0)
+        goto out;
+    if (is_post && body_len > 0 && nk_hconn_write(&c, body, body_len, err, errlen) < 0)
+        goto out;
+
+    int status = nk_http1_response(&c, NULL, err, errlen);
+    if (status < 0)
+        goto out;
+    fputc((status >> 8) & 255, out);
+    fputc(status & 255, out);
+
+    unsigned char buf[4096];
+    size_t total = 0;
+    ssize_t n;
+    while ((n = nk_hconn_read_body(&c, buf, sizeof(buf))) > 0) {
+        total += (size_t)n;
+        if (total > 524288) {
+            snprintf(err, errlen, "API response too large");
+            goto out;
+        }
         if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
             snprintf(err, errlen, "write output: %s", strerror(errno));
             goto out;

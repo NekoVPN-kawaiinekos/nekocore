@@ -430,11 +430,14 @@ int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t
                      const uint8_t *data, size_t len);
 
 typedef struct {
-    char hwid[64], version[128], model[256];
+    char hwid[64], version[128], model[256], connect_host[256];
 } nk_sub_device;
 
 int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_file,
                  const nk_sub_device *device, FILE *out, char *err, size_t errlen);
+int nk_fetch_api(const char *path, const char *connect_host, const char *bearer,
+                 const char *method, const void *body, size_t body_len, FILE *out,
+                 char *err, size_t errlen);
 
 void nk_probe_tunnel(nk_runtime *rt, int fd);
 
