@@ -269,7 +269,8 @@ typedef struct {
     char *value;
 } nk_kv;
 
-typedef struct {
+typedef struct nk_outbound nk_outbound;
+struct nk_outbound {
     char *tag;
     char *addr;
     int port;
@@ -289,15 +290,23 @@ typedef struct {
     char *xp_path;
     char *xp_mode;
     char *up_method;
+    char *down_method;
     char *up_placement;
     char *up_key;
     int up_chunk;
     int sc_max_post;
     int sc_min_ms;
+    int sc_min_ms_to;
     int no_grpc_header;
     int separate_download;
+    nk_outbound *dl_ob;
     char *sess_placement, *sess_key;
     char *seq_placement, *seq_key;
+
+    /* xmux */
+    int xmux_keepalive_sec;
+    int xmux_max_req_from, xmux_max_req_to;
+    int xmux_max_sec_from, xmux_max_sec_to;
 
     /* padding */
     int pad_obfs;
@@ -314,7 +323,7 @@ typedef struct {
     char *r_pubkey;
     char *r_shortid;
     char *r_spiderx;
-} nk_outbound;
+};
 
 enum {
     NK_IN_SOCKS = 0,
@@ -360,11 +369,14 @@ typedef struct {
     const char *path;
     const char *host;
     const char *method;
+    const char *down_method;
     int data_in_header;
     int data_in_cookie;
+    int data_in_query;
     const char *data_key;
     int post_size;
     int min_interval_ms;
+    int min_interval_to;
     int pad_obfs;
     const char *pad_placement;
     const char *pad_key;

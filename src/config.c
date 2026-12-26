@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <strings.h>
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -77,7 +78,118 @@ static char *json_join_alpn(nk_arena *a, const nk_json *arr)
 /* XHTTP settings                                                      */
 /* ------------------------------------------------------------------ */
 
-static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x)
+static int http_method_valid(const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    size_t n = 0;
+    for (; s[n]; n++) {
+        unsigned char c = (unsigned char)s[n];
+        if (n >= 16)
+            return 0;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                 c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '+';
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+static void merge_headers(nk_outbound *ob, nk_arena *a, const nk_json *h)
+{
+    if (!h || h->type != NK_JSON_OBJECT || !h->u.object.count)
+        return;
+    size_t cap = ob->nheaders + h->u.object.count;
+    nk_kv *next = (nk_kv *)nk_arena_calloc(a, cap * sizeof(nk_kv));
+    if (!next)
+        return;
+    size_t n = 0;
+    for (size_t i = 0; i < ob->nheaders; i++)
+        next[n++] = ob->headers[i];
+    for (size_t i = 0; i < h->u.object.count; i++) {
+        const char *k = nk_json_string(h->u.object.keys[i], NULL);
+        const char *val = nk_json_string(h->u.object.values[i], NULL);
+        if (!k || !*k || !val || strpbrk(k, "\r\n:") || strpbrk(val, "\r\n"))
+            continue;
+        size_t j;
+        for (j = 0; j < n; j++) {
+            if (!strcasecmp(next[j].key, k)) {
+                next[j].value = nk_arena_strdup(a, val);
+                break;
+            }
+        }
+        if (j == n) {
+            next[n].key = nk_arena_strdup(a, k);
+            next[n].value = nk_arena_strdup(a, val);
+            n++;
+        }
+    }
+    ob->headers = next;
+    ob->nheaders = n;
+}
+
+static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err);
+
+static void parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json *ds, nk_error *err)
+{
+    if (!ds || ds->type != NK_JSON_OBJECT)
+        return;
+    nk_outbound *dl = (nk_outbound *)nk_arena_calloc(a, sizeof(*dl));
+    if (!dl)
+        return;
+    dl->tag = nk_arena_strdup(a, "download");
+    dl->addr = jstr_dup(a, ds, "address");
+    if (!dl->addr || !*dl->addr)
+        dl->addr = ob->addr;
+    dl->port = nk_json_int(nk_json_get(ds, "port"), ob->port > 0 ? ob->port : 443);
+    dl->uuid = ob->uuid;
+    dl->network = NK_NET_XHTTP;
+
+    const char *sec = jstr(ds, "security");
+    if (sec && !strcmp(sec, "tls"))
+        dl->security = NK_SEC_TLS;
+    else if (sec && !strcmp(sec, "reality"))
+        dl->security = NK_SEC_REALITY;
+    else if (sec && !strcmp(sec, "none"))
+        dl->security = NK_SEC_NONE;
+    else
+        dl->security = ob->security;
+
+    const nk_json *ts = nk_json_get(ds, "tlsSettings");
+    if (ts && ts->type == NK_JSON_OBJECT) {
+        dl->sni = jstr_dup(a, ts, "serverName");
+        dl->alpn = json_join_alpn(a, nk_json_get(ts, "alpn"));
+        dl->allow_insecure = nk_json_bool(nk_json_get(ts, "allowInsecure"), 0);
+        dl->fingerprint = jstr_dup(a, ts, "fingerprint");
+    }
+    const nk_json *rs = nk_json_get(ds, "realitySettings");
+    if (rs && rs->type == NK_JSON_OBJECT) {
+        dl->sni = jstr_dup(a, rs, "serverName");
+        dl->r_pubkey = jstr_dup(a, rs, "publicKey");
+        if (!dl->r_pubkey || !*dl->r_pubkey)
+            dl->r_pubkey = jstr_dup(a, rs, "password");
+        dl->r_shortid = jstr_dup(a, rs, "shortId");
+        dl->r_spiderx = jstr_dup(a, rs, "spiderX");
+        dl->fingerprint = jstr_dup(a, rs, "fingerprint");
+        dl->alpn = json_join_alpn(a, nk_json_get(rs, "alpn"));
+    }
+
+    const nk_json *dxs = nk_json_get(ds, "xhttpSettings");
+    if (dxs && dxs->type == NK_JSON_OBJECT)
+        parse_xhttp(dl, a, dxs, err);
+    if (!dl->xp_path)
+        dl->xp_path = ob->xp_path ? ob->xp_path : (char *)"/";
+    if (!dl->xp_host)
+        dl->xp_host = ob->xp_host;
+    if (!dl->sess_placement)
+        dl->sess_placement = ob->sess_placement;
+    if (!dl->sess_key)
+        dl->sess_key = ob->sess_key;
+    ob->dl_ob = dl;
+    ob->separate_download = 1;
+}
+
+static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x, nk_error *err)
 {
     if (!x || x->type != NK_JSON_OBJECT)
         return;
@@ -89,15 +201,17 @@ static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x)
         ob->xp_host = nk_arena_strdup(a, s);
     if ((s = jstr(x, "path")))
         ob->xp_path = nk_arena_strdup(a, s);
-    if ((s = jstr(x, "uplinkHTTPMethod")))
+    if ((s = jstr(x, "uplinkHTTPMethod")) && http_method_valid(s))
         ob->up_method = nk_arena_strdup(a, s);
+    if ((s = jstr(x, "downlinkHTTPMethod")) && http_method_valid(s))
+        ob->down_method = nk_arena_strdup(a, s);
     if ((s = jstr(x, "uplinkDataPlacement")))
         ob->up_placement = nk_arena_strdup(a, s);
     if ((s = jstr(x, "uplinkDataKey")))
         ob->up_key = nk_arena_strdup(a, s);
-    if ((s = jstr(x, "sessionIDPlacement")))
+    if ((s = jstr(x, "sessionIDPlacement")) || (s = jstr(x, "sessionPlacement")))
         ob->sess_placement = nk_arena_strdup(a, s);
-    if ((s = jstr(x, "sessionIDKey")))
+    if ((s = jstr(x, "sessionIDKey")) || (s = jstr(x, "sessionKey")))
         ob->sess_key = nk_arena_strdup(a, s);
     if ((s = jstr(x, "seqPlacement")))
         ob->seq_placement = nk_arena_strdup(a, s);
@@ -118,10 +232,11 @@ static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x)
     if ((v = nk_json_get(x, "noGRPCHeader")))
         ob->no_grpc_header = nk_json_bool(v, 0);
     if ((v = nk_json_get(x, "downloadSettings")) && v->type == NK_JSON_OBJECT)
-        ob->separate_download = 1;
+        parse_download_settings(ob, a, v, err);
 
     int from = 0, to = 0;
     if ((v = nk_json_get(x, "xPaddingBytes"))) {
+        from = to = 0;
         jrange(v, &from, &to);
         if (to > 0) {
             ob->pad_from = from;
@@ -129,41 +244,57 @@ static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x)
         }
     }
     if ((v = nk_json_get(x, "scMaxEachPostBytes"))) {
+        from = to = 0;
         jrange(v, &from, &to);
         if (to > 0)
             ob->sc_max_post = to;
     }
     if ((v = nk_json_get(x, "scMinPostsIntervalMs"))) {
+        from = to = 0;
         jrange(v, &from, &to);
-        if (from > 0)
-            ob->sc_min_ms = from;
+        if (from > 0 || to > 0) {
+            ob->sc_min_ms = from > 0 ? from : to;
+            ob->sc_min_ms_to = to >= ob->sc_min_ms ? to : ob->sc_min_ms;
+        }
     }
     if ((v = nk_json_get(x, "uplinkChunkSize"))) {
+        from = to = 0;
         jrange(v, &from, &to);
         if (to > 0)
             ob->up_chunk = to;
     }
 
-    const nk_json *h = nk_json_get(x, "headers");
-    if (h && h->type == NK_JSON_OBJECT) {
-        ob->headers = (nk_kv *)nk_arena_calloc(a, h->u.object.count * sizeof(nk_kv));
-        ob->nheaders = 0;
-        for (size_t i = 0; ob->headers && i < h->u.object.count; i++) {
-            const char *k = nk_json_string(h->u.object.keys[i], NULL);
-            const char *val = nk_json_string(h->u.object.values[i], NULL);
-            if (!k || !val)
-                continue;
-            ob->headers[ob->nheaders].key = nk_arena_strdup(a, k);
-            ob->headers[ob->nheaders].value = nk_arena_strdup(a, val);
-            ob->nheaders++;
+    const nk_json *xm = nk_json_get(x, "xmux");
+    if (xm && xm->type == NK_JSON_OBJECT) {
+        int ka = nk_json_int(nk_json_get(xm, "hKeepAlivePeriod"), 0);
+        if (ka > 0)
+            ob->xmux_keepalive_sec = ka;
+        if ((v = nk_json_get(xm, "hMaxRequestTimes"))) {
+            from = to = 0;
+            jrange(v, &from, &to);
+            if (to > 0) {
+                ob->xmux_max_req_from = from > 0 ? from : to;
+                ob->xmux_max_req_to = to >= ob->xmux_max_req_from ? to : ob->xmux_max_req_from;
+            }
+        }
+        if ((v = nk_json_get(xm, "hMaxReusableSecs"))) {
+            from = to = 0;
+            jrange(v, &from, &to);
+            if (to > 0) {
+                ob->xmux_max_sec_from = from > 0 ? from : to;
+                ob->xmux_max_sec_to = to >= ob->xmux_max_sec_from ? to : ob->xmux_max_sec_from;
+            }
         }
     }
+
+    merge_headers(ob, a, nk_json_get(x, "headers"));
 }
 
 static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err)
 {
     if (!xs || xs->type != NK_JSON_OBJECT)
         return;
+    xhttp_apply(ob, a, xs, err);
     const nk_json *extra = nk_json_get(xs, "extra");
     if (extra) {
         const nk_json *ex = extra;
@@ -173,16 +304,15 @@ static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_erro
             ex = nk_json_parse(a, s, len, NULL, err);
         }
         if (ex && ex->type == NK_JSON_OBJECT)
-            xhttp_apply(ob, a, ex);
-        /* Xray keeps host/path/mode from the outer object. */
-        if ((ex = nk_json_get(xs, "host")))
-            ob->xp_host = nk_arena_strdup(a, nk_json_string(ex, NULL));
-        if ((ex = nk_json_get(xs, "path")))
-            ob->xp_path = nk_arena_strdup(a, nk_json_string(ex, NULL));
-        if ((ex = nk_json_get(xs, "mode")))
-            ob->xp_mode = nk_arena_strdup(a, nk_json_string(ex, NULL));
-    } else {
-        xhttp_apply(ob, a, xs);
+            xhttp_apply(ob, a, ex, err);
+        /* Xray keeps host/path/mode from the outer object when present. */
+        const char *s;
+        if ((s = jstr(xs, "host")) && *s)
+            ob->xp_host = nk_arena_strdup(a, s);
+        if ((s = jstr(xs, "path")) && *s)
+            ob->xp_path = nk_arena_strdup(a, s);
+        if ((s = jstr(xs, "mode")) && *s)
+            ob->xp_mode = nk_arena_strdup(a, s);
     }
 }
 
@@ -470,7 +600,7 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
         memset(&err, 0, sizeof(err));
         nk_json *ex = nk_json_parse(a, extra, strlen(extra), NULL, &err);
         if (ex && ex->type == NK_JSON_OBJECT)
-            xhttp_apply(ob, a, ex);
+            xhttp_apply(ob, a, ex, &err);
     }
     if (!ob->xp_host)
         ob->xp_host = ob->sni;

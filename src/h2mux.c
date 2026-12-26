@@ -78,7 +78,12 @@ struct h2mux_conn {
     nk_h2mux_stream *buckets[H2MUX_BUCKETS];
     int refcnt;
     uint32_t active_streams;
+    uint32_t streams_opened;
+    uint32_t max_requests;
+    uint64_t created_ms;
     uint64_t last_active_ms;
+    uint64_t last_ping_ms;
+    uint64_t max_reusable_ms;
 
     int32_t peer_conn_window;
     int32_t peer_init_window;
@@ -607,17 +612,25 @@ static void *reader_main(void *arg)
                 break;
             }
             if (r == 0) {
-                /* Check idle reap or completed GOAWAY drain atomically. */
+                /* Check idle reap, completed GOAWAY drain, or xmux PING keepalive. */
                 h2mux_conn *drop_cur = NULL;
                 int should_exit = 0;
+                int send_ping = 0;
+                uint64_t now = monotonic_ms();
+                uint64_t keepalive_ms = m->ob && m->ob->xmux_keepalive_sec > 0
+                                            ? (uint64_t)m->ob->xmux_keepalive_sec * 1000u
+                                            : 0u;
                 pthread_mutex_lock(&m->lock);
                 pthread_mutex_lock(&c->state_lock);
                 if (m->stopped || c->dead) {
                     should_exit = 1;
                 } else if (c->active_streams == 0 &&
-                           (c->goaway_recv || monotonic_ms() - c->last_active_ms >= H2MUX_IDLE_MS)) {
+                           (c->goaway_recv || now - c->last_active_ms >= H2MUX_IDLE_MS)) {
                     c->dead = 1;
                     should_exit = 1;
+                } else if (keepalive_ms && !c->goaway_recv && now - c->last_ping_ms >= keepalive_ms) {
+                    c->last_ping_ms = now;
+                    send_ping = 1;
                 }
                 if (should_exit && m->current == c) {
                     drop_cur = m->current;
@@ -628,6 +641,15 @@ static void *reader_main(void *arg)
                 conn_unref(drop_cur);
                 if (should_exit)
                     break;
+                if (send_ping) {
+                    unsigned char opaque[8];
+                    nk_rand_bytes(opaque, sizeof(opaque));
+                    pthread_mutex_lock(&c->write_lock);
+                    int prc = send_frame_locked(c, H2_FRAME_PING, 0, 0, opaque, sizeof(opaque));
+                    pthread_mutex_unlock(&c->write_lock);
+                    if (prc < 0)
+                        break;
+                }
                 continue;
             }
         }
@@ -740,7 +762,19 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
     c->peer_init_window = 65535;
     c->peer_max_frame = 16384;
     c->peer_max_streams = 100;
-    c->last_active_ms = monotonic_ms();
+    c->created_ms = monotonic_ms();
+    c->last_active_ms = c->created_ms;
+    c->last_ping_ms = c->created_ms;
+    if (m->ob && m->ob->xmux_max_req_to > 0) {
+        int lim = nk_range_rand(m->ob->xmux_max_req_from, m->ob->xmux_max_req_to);
+        if (lim > 0)
+            c->max_requests = (uint32_t)lim;
+    }
+    if (m->ob && m->ob->xmux_max_sec_to > 0) {
+        int secs = nk_range_rand(m->ob->xmux_max_sec_from, m->ob->xmux_max_sec_to);
+        if (secs > 0)
+            c->max_reusable_ms = (uint64_t)secs * 1000u;
+    }
     c->refcnt = 2; /* 1 for caller, 1 for reader_main */
     pthread_mutex_init(&c->write_lock, NULL);
     pthread_mutex_init(&c->state_lock, NULL);
@@ -813,8 +847,12 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
         }
         if (m->current) {
             h2mux_conn *c = m->current;
+            uint64_t now = monotonic_ms();
             pthread_mutex_lock(&c->state_lock);
-            int usable = !c->dead && !c->goaway_recv && c->active_streams < c->peer_max_streams &&
+            int rotated = (c->max_requests && c->streams_opened >= c->max_requests) ||
+                          (c->max_reusable_ms && now - c->created_ms >= c->max_reusable_ms);
+            int usable = !c->dead && !c->goaway_recv && !rotated &&
+                         c->active_streams < c->peer_max_streams &&
                          c->next_stream_id < 0x7FFFFFF0u;
             if (usable)
                 c->refcnt++;
@@ -892,6 +930,7 @@ static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t
     }
     uint32_t sid = c->next_stream_id;
     c->next_stream_id += 2;
+    c->streams_opened++;
     s->sid = sid;
     s->peer_stream_window = c->peer_init_window;
     size_t b = bucket_for(sid);

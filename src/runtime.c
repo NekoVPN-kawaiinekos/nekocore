@@ -112,8 +112,11 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
         p->tls.reality_shortid = p->sid;
         p->tls.reality_shortid_len = p->sid_len;
     }
+    nk_xhttp_opts xo;
+    nk_xhttp_resolve(ob, &xo);
     p->h2 = ob->security == NK_SEC_REALITY ||
-           (!rt->http1 && ob->security != NK_SEC_NONE && ob->alpn && strstr(ob->alpn, "h2"));
+            (!rt->http1 && ob->security != NK_SEC_NONE &&
+             (xo.mode == NK_MODE_STREAM_ONE || (ob->alpn && strstr(ob->alpn, "h2"))));
     p->tls.alpn = p->h2 ? "h2" : "http/1.1";
     p->tls.verify = !(rt->insecure || ob->allow_insecure);
     p->tls.ca_file = rt->ca_file;
@@ -736,9 +739,9 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     }
     nk_xhttp_opts xo;
     nk_xhttp_resolve(pick, &xo);
-    if (pick->separate_download || xo.mode == NK_MODE_STREAM_UP ||
-        (xo.mode == NK_MODE_STREAM_ONE && pick->security != NK_SEC_REALITY)) {
-        nk_err_set(err, "unsupported XHTTP mode or separate download settings");
+    if (xo.mode == NK_MODE_STREAM_ONE &&
+        (pick->security == NK_SEC_NONE || opts->http1)) {
+        nk_err_set(err, "stream-one requires TLS or REALITY with HTTP/2");
         return NULL;
     }
 
@@ -769,7 +772,7 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     }
 #endif
     if (pick->network == NK_NET_XHTTP && xo.mode == NK_MODE_STREAM_ONE &&
-        pick->security == NK_SEC_REALITY) {
+        pick->security != NK_SEC_NONE && !pick->dl_ob) {
         tls_plan plan;
         char perr[128];
         if (tls_plan_make(rt, &plan, perr, sizeof(perr)) == 0 && plan.h2)

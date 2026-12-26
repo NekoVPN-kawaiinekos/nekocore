@@ -13,14 +13,28 @@ static uint64_t monotonic_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+typedef struct {
+    nk_tls_cfg tls;
+    uint8_t pub[32];
+    uint8_t sid[8];
+    size_t sid_len;
+    int h2;
+} dl_tls_plan;
+
 struct nk_xhttp {
     const nk_outbound *ob;
+    const nk_outbound *dl_ob;
     nk_xhttp_opts o;
+    nk_xhttp_opts dl_o;
     nk_tls_cfg tls;
+    dl_tls_plan dl_tls;
+    int has_dl_tls;
     char session[64];
     char host[256];
+    char dl_host[256];
     nk_hconn up;
     int up_open;
+    int up_streaming;
     nk_hconn down;
     int down_open;
     int seq;
@@ -38,18 +52,26 @@ static const char *or_default(const char *v, const char *def)
     return v && *v ? v : def;
 }
 
+static int method_prefers_no_body(const char *method)
+{
+    return method && (!strcasecmp(method, "GET") || !strcasecmp(method, "HEAD") ||
+                      !strcasecmp(method, "DELETE"));
+}
+
 void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *o)
 {
     memset(o, 0, sizeof(*o));
 
     const char *mode = ob->xp_mode;
     if (!mode || !*mode || !strcmp(mode, "auto")) {
-        if (ob->security == NK_SEC_REALITY)
+        if (ob->dl_ob || ob->separate_download)
+            o->mode = NK_MODE_STREAM_UP;
+        else if (ob->security == NK_SEC_REALITY)
             o->mode = NK_MODE_STREAM_ONE;
         else
             o->mode = NK_MODE_PACKET_UP;
     } else if (!strcmp(mode, "stream-one")) {
-        o->mode = NK_MODE_STREAM_ONE;
+        o->mode = (ob->dl_ob || ob->separate_download) ? NK_MODE_STREAM_UP : NK_MODE_STREAM_ONE;
     } else if (!strcmp(mode, "stream-up")) {
         o->mode = NK_MODE_STREAM_UP;
     } else {
@@ -61,19 +83,29 @@ void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *o)
              : ob->sni && *ob->sni   ? ob->sni
                                     : ob->addr;
     o->method = or_default(ob->up_method, "POST");
+    o->down_method = or_default(ob->down_method, "GET");
 
     const char *placement = or_default(ob->up_placement, "auto");
-    if (!strcasecmp(placement, "header"))
+    if (!strcasecmp(placement, "header")) {
         o->data_in_header = 1;
-    else if (!strcasecmp(placement, "cookie"))
+    } else if (!strcasecmp(placement, "cookie")) {
         o->data_in_cookie = 1;
-    o->data_key = or_default(ob->up_key, o->data_in_cookie ? "x_data" : "X-Data");
+    } else if (!strcasecmp(placement, "query")) {
+        o->data_in_query = 1;
+    } else if (!strcasecmp(placement, "auto") && o->mode == NK_MODE_PACKET_UP &&
+               method_prefers_no_body(o->method)) {
+        o->data_in_header = 1;
+    }
+    if (o->data_in_cookie || o->data_in_query)
+        o->data_key = or_default(ob->up_key, "x_data");
+    else
+        o->data_key = or_default(ob->up_key, "X-Data");
 
     int max_post = ob->sc_max_post > 0 ? ob->sc_max_post : 1000000;
-    if (o->data_in_header || o->data_in_cookie) {
-        int chunk = ob->up_chunk > 0 ? ob->up_chunk : 4096;
+    if (o->data_in_header || o->data_in_cookie || o->data_in_query) {
+        int chunk = ob->up_chunk > 0 ? ob->up_chunk : (o->data_in_query ? 2048 : 4096);
         o->post_size = max_post < chunk ? max_post : chunk;
-    } else if (o->mode == NK_MODE_STREAM_ONE) {
+    } else if (o->mode == NK_MODE_STREAM_ONE || o->mode == NK_MODE_STREAM_UP) {
         o->post_size = max_post < 16384 ? max_post : 16384;
     } else {
         o->post_size = max_post < 131072 ? max_post : 131072;
@@ -82,6 +114,7 @@ void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *o)
         o->post_size = 512;
 
     o->min_interval_ms = ob->sc_min_ms > 0 ? ob->sc_min_ms : 30;
+    o->min_interval_to = ob->sc_min_ms_to >= o->min_interval_ms ? ob->sc_min_ms_to : o->min_interval_ms;
 
     o->pad_obfs = ob->pad_obfs;
     o->pad_placement = or_default(ob->pad_placement, "queryInHeader");
@@ -144,6 +177,15 @@ static void b64url(const uint8_t *in, size_t len, char *out)
     out[o] = '\0';
 }
 
+static void format_host_header(const char *host, char *out, size_t cap)
+{
+    struct in6_addr literal;
+    const char *h = host ? host : "";
+    if (inet_pton(AF_INET6, h, &literal) == 1)
+        snprintf(out, cap, "[%s]", h);
+    else
+        snprintf(out, cap, "%s", h);
+}
 
 static void head_reset(nk_hconn *c)
 {
@@ -166,6 +208,37 @@ static void head_add(nk_hconn *c, const char *fmt, ...)
     c->head_len += (size_t)n;
 }
 
+/* Accumulates Cookie pairs into one RFC 6265 Cookie header. */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    int overflow;
+} cookie_jar;
+
+static void cookie_add(cookie_jar *j, const char *fmt, ...)
+{
+    if (j->overflow)
+        return;
+    if (j->len > 0) {
+        if (j->len + 2 >= j->cap) {
+            j->overflow = 1;
+            return;
+        }
+        j->buf[j->len++] = ';';
+        j->buf[j->len++] = ' ';
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(j->buf + j->len, j->cap - j->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= j->cap - j->len) {
+        j->overflow = 1;
+        return;
+    }
+    j->len += (size_t)n;
+}
+
 static void make_padding_opts(const nk_xhttp_opts *o, char *out, size_t cap)
 {
     int n = nk_range_rand(o->pad_from, o->pad_to);
@@ -173,17 +246,43 @@ static void make_padding_opts(const nk_xhttp_opts *o, char *out, size_t cap)
         n = 0;
     if ((size_t)n + 1 > cap)
         n = (int)cap - 1;
-    memset(out, 'X', (size_t)n);
+    if (o->pad_method && (!strcasecmp(o->pad_method, "tokenish") ||
+                          !strcasecmp(o->pad_method, "random"))) {
+        static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+        unsigned char rnd[256];
+        size_t pos = 0;
+        while (pos < (size_t)n) {
+            size_t chunk = (size_t)n - pos;
+            if (chunk > sizeof(rnd))
+                chunk = sizeof(rnd);
+            nk_rand_bytes(rnd, chunk);
+            for (size_t i = 0; i < chunk; i++)
+                out[pos++] = alpha[rnd[i] % 36u];
+        }
+    } else {
+        memset(out, 'X', (size_t)n);
+    }
     out[n] = '\0';
 }
 
-static void add_padding_opts(const nk_xhttp_opts *o, const char *host, nk_hconn *c, char *path,
-                             size_t pathcap, const char *scheme)
+static void add_query_padding_opts(const nk_xhttp_opts *o, char *path, size_t pathcap)
 {
+    if (!o->pad_obfs || strcmp(o->pad_placement, "query"))
+        return;
+    char pad[2048];
+    make_padding_opts(o, pad, sizeof(pad));
+    size_t n = strlen(path);
+    snprintf(path + n, pathcap - n, "%s%s=%s", strchr(path, '?') ? "&" : "?", o->pad_key, pad);
+}
+
+static void add_header_padding_opts(const nk_xhttp_opts *o, const char *host, nk_hconn *c,
+                                    const char *path, const char *scheme, cookie_jar *cookies)
+{
+    if (o->pad_obfs && !strcmp(o->pad_placement, "query"))
+        return;
     char pad[2048];
     make_padding_opts(o, pad, sizeof(pad));
     if (!o->pad_obfs) {
-        /* default: x_padding in the Referer query */
         const char *base = o->path && *o->path ? o->path : "/";
         head_add(c, "Referer: %s://%s%s%sx_padding=%s\r\n", scheme, host, base,
                  strchr(base, '?') ? "&" : "?", pad);
@@ -195,72 +294,112 @@ static void add_padding_opts(const nk_xhttp_opts *o, const char *host, nk_hconn 
     } else if (!strcmp(place, "queryInHeader")) {
         head_add(c, "%s: %s://%s%s%s%s=%s\r\n", o->pad_header, scheme, host, path,
                  strchr(path, '?') ? "&" : "?", o->pad_key, pad);
-    } else if (!strcmp(place, "query")) {
-        size_t n = strlen(path);
-        snprintf(path + n, pathcap - n, "%s%s=%s", strchr(path, '?') ? "&" : "?", o->pad_key,
-                 pad);
     } else if (!strcmp(place, "cookie")) {
-        head_add(c, "Cookie: %s=%s\r\n", o->pad_key, pad);
+        if (cookies)
+            cookie_add(cookies, "%s=%s", o->pad_key, pad);
+        else
+            head_add(c, "Cookie: %s=%s\r\n", o->pad_key, pad);
     }
 }
 
 /* Builds the request path with session/seq in path or query. */
-static void build_path(nk_xhttp *x, int with_seq, char *out, size_t cap)
+static void build_path_opts(const nk_xhttp_opts *o, const char *session, int seq, int with_seq,
+                            char *out, size_t cap)
 {
-    const char *base = x->o.path && *x->o.path ? x->o.path : "/";
+    const char *base = o->path && *o->path ? o->path : "/";
     const char *q = strchr(base, '?');
     size_t plen = q ? (size_t)(q - base) : strlen(base);
-    size_t o = 0;
+    size_t pos = 0;
 
-    o += (size_t)snprintf(out + o, cap - o, "%.*s", (int)plen, base);
-    int need_path = !strcmp(x->o.sess_placement, "path") ||
-                    (with_seq && !strcmp(x->o.seq_placement, "path"));
-    if (need_path && o && out[o - 1] != '/')
-        o += (size_t)snprintf(out + o, cap - o, "/");
-    if (!strcmp(x->o.sess_placement, "path"))
-        o += (size_t)snprintf(out + o, cap - o, "%s", x->session);
-    if (with_seq && !strcmp(x->o.seq_placement, "path")) {
-        if (o && out[o - 1] != '/')
-            o += (size_t)snprintf(out + o, cap - o, "/");
-        o += (size_t)snprintf(out + o, cap - o, "%d", x->seq);
+    pos += (size_t)snprintf(out + pos, cap - pos, "%s%.*s", *base == '/' ? "" : "/", (int)plen, base);
+    int need_path = !strcmp(o->sess_placement, "path") ||
+                    (with_seq && !strcmp(o->seq_placement, "path"));
+    if (need_path && pos && out[pos - 1] != '/')
+        pos += (size_t)snprintf(out + pos, cap - pos, "/");
+    if (!strcmp(o->sess_placement, "path"))
+        pos += (size_t)snprintf(out + pos, cap - pos, "%s", session);
+    if (with_seq && !strcmp(o->seq_placement, "path")) {
+        if (pos && out[pos - 1] != '/')
+            pos += (size_t)snprintf(out + pos, cap - pos, "/");
+        pos += (size_t)snprintf(out + pos, cap - pos, "%d", seq);
     }
 
     if (q)
-        o += (size_t)snprintf(out + o, cap - o, "?%s", q + 1);
+        pos += (size_t)snprintf(out + pos, cap - pos, "?%s", q + 1);
     const char *sep = strchr(out, '?') ? "&" : "?";
-    if (!strcmp(x->o.sess_placement, "query")) {
-        o += (size_t)snprintf(out + o, cap - o, "%s%s=%s", sep, x->o.sess_key, x->session);
+    if (!strcmp(o->sess_placement, "query")) {
+        pos += (size_t)snprintf(out + pos, cap - pos, "%s%s=%s", sep, o->sess_key, session);
         sep = "&";
     }
-    if (with_seq && !strcmp(x->o.seq_placement, "query"))
-        o += (size_t)snprintf(out + o, cap - o, "%s%s=%d", sep, x->o.seq_key, x->seq);
+    if (with_seq && !strcmp(o->seq_placement, "query"))
+        pos += (size_t)snprintf(out + pos, cap - pos, "%s%s=%d", sep, o->seq_key, seq);
 }
 
-static void add_padding(nk_xhttp *x, nk_hconn *c, char *path, size_t pathcap, const char *scheme)
+static void add_common_headers_opts(const nk_outbound *ob, const nk_xhttp_opts *o, const char *host,
+                                    const char *session, int seq, nk_hconn *c, const char *scheme,
+                                    const char *path, int with_seq, cookie_jar *cookies)
 {
-    add_padding_opts(&x->o, x->host, c, path, pathcap, scheme);
-}
-
-static void add_common_headers(nk_xhttp *x, nk_hconn *c, const char *scheme, char *path,
-                               size_t pathcap, int with_seq)
-{
-    head_add(c, "Host: %s\r\n", x->host);
-    if (x->ob->nheaders) {
-        for (size_t i = 0; i < x->ob->nheaders; i++)
-            head_add(c, "%s: %s\r\n", x->ob->headers[i].key, x->ob->headers[i].value);
+    head_add(c, "Host: %s\r\n", host);
+    for (size_t i = 0; i < ob->nheaders; i++) {
+        if (!strcasecmp(ob->headers[i].key, "Host"))
+            continue;
+        if (cookies && !strcasecmp(ob->headers[i].key, "Cookie"))
+            cookie_add(cookies, "%s", ob->headers[i].value);
+        else
+            head_add(c, "%s: %s\r\n", ob->headers[i].key, ob->headers[i].value);
     }
-    add_padding(x, c, path, pathcap, scheme);
+    add_header_padding_opts(o, host, c, path, scheme, cookies);
 
-    if (!strcmp(x->o.sess_placement, "header"))
-        head_add(c, "%s: %s\r\n", x->o.sess_key, x->session);
-    else if (!strcmp(x->o.sess_placement, "cookie"))
-        head_add(c, "Cookie: %s=%s\r\n", x->o.sess_key, x->session);
+    if (!strcmp(o->sess_placement, "header"))
+        head_add(c, "%s: %s\r\n", o->sess_key, session);
+    else if (!strcmp(o->sess_placement, "cookie"))
+        cookie_add(cookies, "%s=%s", o->sess_key, session);
     if (with_seq) {
-        if (!strcmp(x->o.seq_placement, "header"))
-            head_add(c, "%s: %d\r\n", x->o.seq_key, x->seq);
-        else if (!strcmp(x->o.seq_placement, "cookie"))
-            head_add(c, "Cookie: %s=%d\r\n", x->o.seq_key, x->seq);
+        if (!strcmp(o->seq_placement, "header"))
+            head_add(c, "%s: %d\r\n", o->seq_key, seq);
+        else if (!strcmp(o->seq_placement, "cookie"))
+            cookie_add(cookies, "%s=%d", o->seq_key, seq);
     }
+}
+
+static int build_dl_tls_plan(const nk_outbound *dl, const nk_tls_cfg *base_tls, int base_h2,
+                             dl_tls_plan *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->tls.sni = dl->sni && *dl->sni ? dl->sni
+                 : dl->xp_host && *dl->xp_host ? dl->xp_host
+                                               : dl->addr;
+    if (dl->security == NK_SEC_REALITY) {
+        size_t plen = 0;
+        if (!dl->r_pubkey ||
+            strspn(dl->r_pubkey, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != 43 ||
+            (dl->r_pubkey[43] && strcmp(dl->r_pubkey + 43, "=")) ||
+            nk_base64_url_decode(dl->r_pubkey, strlen(dl->r_pubkey), p->pub, 32, &plen) != 0 ||
+            plen != 32)
+            return -1;
+        if (dl->r_shortid) {
+            const char *h = dl->r_shortid;
+            size_t n = strlen(h);
+            if (n > 16 || (n & 1) || strspn(h, "0123456789abcdefABCDEF") != n)
+                return -1;
+            while (h[0] && h[1] && p->sid_len < 8) {
+                int hi = h[0] <= '9' ? h[0] - '0' : (h[0] | 32) - 'a' + 10;
+                int lo = h[1] <= '9' ? h[1] - '0' : (h[1] | 32) - 'a' + 10;
+                p->sid[p->sid_len++] = (uint8_t)((hi << 4) | lo);
+                h += 2;
+            }
+        }
+        p->tls.reality_pubkey = p->pub;
+        p->tls.reality_shortid = p->sid;
+        p->tls.reality_shortid_len = p->sid_len;
+    }
+    p->h2 = dl->security == NK_SEC_REALITY ||
+            (dl->security != NK_SEC_NONE && dl->alpn && strstr(dl->alpn, "h2")) ||
+            (dl->security != NK_SEC_NONE && !dl->alpn && base_h2);
+    p->tls.alpn = p->h2 ? "h2" : "http/1.1";
+    p->tls.verify = base_tls->verify && !dl->allow_insecure;
+    p->tls.ca_file = base_tls->ca_file;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -273,21 +412,30 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     if (!x)
         return NULL;
     x->ob = ob;
+    x->dl_ob = ob->dl_ob;
     x->tls = *tls;
     x->h2 = h2;
     x->up.fd = -1;
     x->down.fd = -1;
     nk_xhttp_resolve(ob, &x->o);
-    struct in6_addr literal;
-    const char *host = x->o.host ? x->o.host : "";
-    if (inet_pton(AF_INET6, host, &literal) == 1)
-        snprintf(x->host, sizeof(x->host), "[%s]", host);
-    else
-        snprintf(x->host, sizeof(x->host), "%s", host);
-    if (x->o.mode == NK_MODE_PACKET_UP)
+    format_host_header(x->o.host, x->host, sizeof(x->host));
+
+    if (x->dl_ob) {
+        nk_xhttp_resolve(x->dl_ob, &x->dl_o);
+        format_host_header(x->dl_o.host, x->dl_host, sizeof(x->dl_host));
+        if (x->dl_ob->security != NK_SEC_NONE) {
+            if (build_dl_tls_plan(x->dl_ob, tls, h2, &x->dl_tls) != 0) {
+                free(x);
+                return NULL;
+            }
+            x->has_dl_tls = 1;
+        }
+    }
+
+    if (x->o.mode == NK_MODE_PACKET_UP || x->o.mode == NK_MODE_STREAM_UP)
         nk_uuid_generate(x->session);
 
-    x->head_cap = (x->o.data_in_header || x->o.data_in_cookie)
+    x->head_cap = (x->o.data_in_header || x->o.data_in_cookie || x->o.data_in_query)
                       ? (size_t)x->o.post_size * 4 / 3 + 8192
                       : 8192;
     return x;
@@ -297,6 +445,13 @@ void nk_xhttp_free(nk_xhttp *x)
 {
     if (!x)
         return;
+    if (x->up_open && x->up_streaming) {
+        char err[64];
+        if (x->h2)
+            (void)nk_hconn_end_request(&x->up, err, sizeof(err));
+        else
+            (void)nk_hconn_write(&x->up, "0\r\n\r\n", 5, err, sizeof(err));
+    }
     nk_hconn_close(&x->up);
     nk_hconn_close(&x->down);
     free(x);
@@ -307,9 +462,9 @@ int nk_xhttp_packet_size(const nk_xhttp *x)
     return x->o.post_size;
 }
 
-static const char *scheme_for(const nk_xhttp *x)
+static const char *scheme_for_ob(const nk_outbound *ob)
 {
-    return x->ob->security == NK_SEC_NONE ? "http" : "https";
+    return ob->security == NK_SEC_NONE ? "http" : "https";
 }
 
 int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o, const char *host,
@@ -325,23 +480,36 @@ int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o
     size_t plen = strcspn(base, "?");
     int slash = (!strcmp(o->sess_placement, "path") || !strcmp(o->seq_placement, "path")) &&
                 plen && base[plen - 1] != '/';
-    char path[2048];
+    char path[4096];
     if (strlen(base) + 2 >= sizeof(path)) {
         snprintf(err, errlen, "stream path too long");
         return -1;
     }
     snprintf(path, sizeof(path), "%s%.*s%s%s", *base == '/' ? "" : "/", (int)plen, base,
              slash ? "/" : "", base + plen);
+
+    char cookie_buf[4096];
+    cookie_jar cookies = { cookie_buf, 0, sizeof(cookie_buf), 0 };
+
     head_reset(&tmp);
-    int query_padding = o->pad_obfs && !strcmp(o->pad_placement, "query");
-    if (query_padding)
-        add_padding_opts(o, host, &tmp, path, sizeof(path), "https");
+    add_query_padding_opts(o, path, sizeof(path));
     head_add(&tmp, "%s %s HTTP/1.1\r\n", o->method, path);
     head_add(&tmp, "Host: %s\r\n", host);
-    for (size_t i = 0; i < ob->nheaders; i++)
-        head_add(&tmp, "%s: %s\r\n", ob->headers[i].key, ob->headers[i].value);
-    if (!query_padding)
-        add_padding_opts(o, host, &tmp, path, sizeof(path), "https");
+    for (size_t i = 0; i < ob->nheaders; i++) {
+        if (!strcasecmp(ob->headers[i].key, "Host"))
+            continue;
+        if (!strcasecmp(ob->headers[i].key, "Cookie"))
+            cookie_add(&cookies, "%s", ob->headers[i].value);
+        else
+            head_add(&tmp, "%s: %s\r\n", ob->headers[i].key, ob->headers[i].value);
+    }
+    add_header_padding_opts(o, host, &tmp, path, scheme_for_ob(ob), &cookies);
+    if (cookies.overflow) {
+        snprintf(err, errlen, "stream request cookies too large");
+        return -1;
+    }
+    if (cookies.len > 0)
+        head_add(&tmp, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
     if (!ob->no_grpc_header)
         head_add(&tmp, "Content-Type: application/grpc\r\n");
     head_add(&tmp, "\r\n");
@@ -358,8 +526,8 @@ int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o
 static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
 {
     nk_hconn *c = &x->down;
-    if (!x->h2 || x->ob->security != NK_SEC_REALITY || nk_h2_enable_duplex(c)) {
-        snprintf(err, errlen, "cannot start duplex REALITY stream");
+    if (!x->h2 || x->ob->security == NK_SEC_NONE || nk_h2_enable_duplex(c)) {
+        snprintf(err, errlen, "cannot start duplex HTTP/2 stream");
         return -1;
     }
     if (nk_xhttp_build_stream_one_head(x->ob, &x->o, x->host, c->head, c->head_cap, &c->head_len,
@@ -377,8 +545,14 @@ static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
 
 int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
 {
-    if (nk_hconn_open(&x->down, x->ob->addr, x->ob->port,
-                      x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err, errlen) < 0)
+    const nk_outbound *dob = x->dl_ob ? x->dl_ob : x->ob;
+    const nk_xhttp_opts *do_ = x->dl_ob ? &x->dl_o : &x->o;
+    const char *dhost = x->dl_ob ? x->dl_host : x->host;
+    const nk_tls_cfg *dtls = x->dl_ob ? (x->has_dl_tls ? &x->dl_tls.tls : NULL)
+                                      : (x->ob->security == NK_SEC_NONE ? NULL : &x->tls);
+    int dh2 = x->dl_ob ? (x->has_dl_tls ? x->dl_tls.h2 : 0) : x->h2;
+
+    if (nk_hconn_open(&x->down, dob->addr, dob->port, dtls, dh2, err, errlen) < 0)
         return -1;
     x->down_open = 1;
     x->down.label = "down";
@@ -393,12 +567,25 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
 
     if (x->o.mode == NK_MODE_STREAM_ONE)
         return open_stream_one(x, err, errlen);
-    char path[2048];
-    build_path(x, 0, path, sizeof(path));
+
+    char path[4096];
+    build_path_opts(do_, x->session, 0, 0, path, sizeof(path));
+    add_query_padding_opts(do_, path, sizeof(path));
+
+    char cookie_buf[4096];
+    cookie_jar cookies = { cookie_buf, 0, sizeof(cookie_buf), 0 };
+
     head_reset(&x->down);
-    NK_LOGD("down> GET %s", path);
-    head_add(&x->down, "GET %s HTTP/1.1\r\n", path);
-    add_common_headers(x, &x->down, scheme_for(x), path, sizeof(path), 0);
+    NK_LOGD("down> %s %s", do_->down_method, path);
+    head_add(&x->down, "%s %s HTTP/1.1\r\n", do_->down_method, path);
+    add_common_headers_opts(dob, do_, dhost, x->session, 0, &x->down, scheme_for_ob(dob), path, 0,
+                            &cookies);
+    if (cookies.overflow) {
+        snprintf(err, errlen, "download request cookies too large");
+        return -1;
+    }
+    if (cookies.len > 0)
+        head_add(&x->down, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
     head_add(&x->down, "Connection: keep-alive\r\n\r\n");
     if (x->down.head_overflow) {
         snprintf(err, errlen, "download request headers too large");
@@ -414,7 +601,7 @@ int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
     int status = nk_hconn_read_response(&x->down, err, errlen);
     if (status < 0)
         return -1;
-    if (status != 200) {
+    if (status < 200 || status >= 300) {
         snprintf(err, errlen, "download request: HTTP %d", status);
         return -1;
     }
@@ -433,10 +620,85 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len)
     return nk_hconn_read_body(&x->down, buf, len);
 }
 
+static int post_stream_up(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen)
+{
+    if (!x->up_streaming) {
+        if (!x->up_open) {
+            if (nk_hconn_open(&x->up, x->ob->addr, x->ob->port,
+                              x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err,
+                              errlen) < 0)
+                return -1;
+            x->up_open = 1;
+            x->up.label = "up";
+        }
+        if (!x->up.head) {
+            x->up.head = (char *)malloc(x->head_cap);
+            if (!x->up.head) {
+                snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+            x->up.head_cap = x->head_cap;
+        }
+        char path[4096];
+        build_path_opts(&x->o, x->session, 0, 0, path, sizeof(path));
+        add_query_padding_opts(&x->o, path, sizeof(path));
+
+        char cookie_buf[4096];
+        cookie_jar cookies = { cookie_buf, 0, sizeof(cookie_buf), 0 };
+
+        head_reset(&x->up);
+        NK_LOGD("up(stream)> %s %s", x->o.method, path);
+        head_add(&x->up, "%s %s HTTP/1.1\r\n", x->o.method, path);
+        add_common_headers_opts(x->ob, &x->o, x->host, x->session, 0, &x->up, scheme_for_ob(x->ob),
+                                path, 0, &cookies);
+        if (cookies.overflow) {
+            snprintf(err, errlen, "upload stream cookies too large");
+            goto fail;
+        }
+        if (cookies.len > 0)
+            head_add(&x->up, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
+        if (!x->ob->no_grpc_header)
+            head_add(&x->up, "Content-Type: application/grpc\r\n");
+        if (!x->h2)
+            head_add(&x->up, "Transfer-Encoding: chunked\r\n");
+        head_add(&x->up, "Connection: keep-alive\r\n\r\n");
+        if (x->up.head_overflow) {
+            snprintf(err, errlen, "upload stream headers too large");
+            goto fail;
+        }
+        if (nk_hconn_send_head(&x->up, x->up.head, x->up.head_len, 1, err, errlen) < 0)
+            goto fail;
+        x->up_streaming = 1;
+    }
+
+    if (!len)
+        return 0;
+    if (x->h2) {
+        if (nk_hconn_write(&x->up, data, len, err, errlen) < 0)
+            goto fail;
+    } else {
+        char prefix[32];
+        int plen = snprintf(prefix, sizeof(prefix), "%zx\r\n", len);
+        if (nk_hconn_write(&x->up, prefix, (size_t)plen, err, errlen) < 0 ||
+            nk_hconn_write(&x->up, data, len, err, errlen) < 0 ||
+            nk_hconn_write(&x->up, "\r\n", 2, err, errlen) < 0)
+            goto fail;
+    }
+    return 0;
+
+fail:
+    nk_hconn_close(&x->up);
+    x->up_open = 0;
+    x->up_streaming = 0;
+    return -1;
+}
+
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen)
 {
     if (x->o.mode == NK_MODE_STREAM_ONE)
         return nk_hconn_write(&x->down, data, len, err, errlen);
+    if (x->o.mode == NK_MODE_STREAM_UP)
+        return post_stream_up(x, data, len, err, errlen);
     const uint8_t *p = (const uint8_t *)data;
 
     if (!x->up_open) {
@@ -455,22 +717,56 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         x->up.head_cap = x->head_cap;
     }
 
-    char path[2048];
-    build_path(x, 1, path, sizeof(path));
+    int non_body = x->o.data_in_header || x->o.data_in_cookie || x->o.data_in_query;
+    size_t path_cap = x->o.data_in_query ? len * 4 / 3 + 4096 : 4096;
+    char *path = (char *)malloc(path_cap);
+    if (!path) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    build_path_opts(&x->o, x->session, x->seq, 1, path, path_cap);
+    add_query_padding_opts(&x->o, path, path_cap);
 
-    head_reset(&x->up);
-    int body_len = (!x->o.data_in_header && !x->o.data_in_cookie) ? (int)len : -1;
-    NK_LOGD("up> %s %s (%zu bytes)", x->o.method, path, len);
-    head_add(&x->up, "%s %s HTTP/1.1\r\n", x->o.method, path);
-    add_common_headers(x, &x->up, scheme_for(x), path, sizeof(path), 1);
-
-    if (x->o.data_in_header || x->o.data_in_cookie) {
-        char *enc = (char *)malloc(len * 4 / 3 + 8);
+    char *enc = NULL;
+    if (non_body) {
+        enc = (char *)malloc(len * 4 / 3 + 8);
         if (!enc) {
+            free(path);
             snprintf(err, errlen, "out of memory");
             return -1;
         }
         b64url(p, len, enc);
+        if (x->o.data_in_query) {
+            size_t n = strlen(path);
+            int wrote = snprintf(path + n, path_cap - n, "%s%s=%s",
+                                 strchr(path, '?') ? "&" : "?", x->o.data_key, enc);
+            if (wrote < 0 || (size_t)wrote >= path_cap - n) {
+                free(enc);
+                free(path);
+                snprintf(err, errlen, "upload query too large");
+                return -1;
+            }
+        }
+    }
+
+    size_t cookie_cap = x->o.data_in_cookie ? len * 4 / 3 + 4096 : 4096;
+    char *cookie_buf = (char *)malloc(cookie_cap);
+    if (!cookie_buf) {
+        free(enc);
+        free(path);
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    cookie_jar cookies = { cookie_buf, 0, cookie_cap, 0 };
+
+    head_reset(&x->up);
+    int body_len = !non_body ? (int)len : -1;
+    NK_LOGD("up> %s %s (%zu bytes)", x->o.method, path, len);
+    head_add(&x->up, "%s %s HTTP/1.1\r\n", x->o.method, path);
+    add_common_headers_opts(x->ob, &x->o, x->host, x->session, x->seq, &x->up, scheme_for_ob(x->ob),
+                            path, 1, &cookies);
+
+    if (enc && (x->o.data_in_header || x->o.data_in_cookie)) {
         size_t elen = strlen(enc);
         size_t chunk = (size_t)(x->ob->up_chunk > 0 ? x->ob->up_chunk : 4096);
         for (size_t i = 0, idx = 0; i < elen; i += chunk, idx++) {
@@ -478,10 +774,21 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
             if (x->o.data_in_header)
                 head_add(&x->up, "%s-%zu: %.*s\r\n", x->o.data_key, idx, (int)n, enc + i);
             else
-                head_add(&x->up, "Cookie: %s_%zu=%.*s\r\n", x->o.data_key, idx, (int)n, enc + i);
+                cookie_add(&cookies, "%s_%zu=%.*s", x->o.data_key, idx, (int)n, enc + i);
         }
-        free(enc);
     }
+    free(enc);
+    free(path);
+
+    if (cookies.overflow) {
+        free(cookie_buf);
+        snprintf(err, errlen, "upload request cookies too large");
+        return -1;
+    }
+    if (cookies.len > 0)
+        head_add(&x->up, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
+    free(cookie_buf);
+
     if (body_len >= 0)
         head_add(&x->up, "Content-Length: %d\r\n", body_len);
     head_add(&x->up, "Connection: keep-alive\r\n\r\n");
@@ -491,10 +798,11 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         return -1;
     }
     if (x->seq > 0 && x->o.min_interval_ms > 0) {
+        int wait_ms = nk_range_rand(x->o.min_interval_ms, x->o.min_interval_to);
         uint64_t now = monotonic_ms();
         uint64_t elapsed = now >= x->last_post_ms ? now - x->last_post_ms : 0;
-        if (elapsed < (uint64_t)x->o.min_interval_ms)
-            usleep((useconds_t)((uint64_t)x->o.min_interval_ms - elapsed) * 1000u);
+        if (wait_ms > 0 && elapsed < (uint64_t)wait_ms)
+            usleep((useconds_t)((uint64_t)wait_ms - elapsed) * 1000u);
     }
     x->last_post_ms = monotonic_ms();
 
@@ -512,7 +820,7 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
     if (status < 0)
         goto fail;
     nk_hconn_drain(&x->up);
-    if (status != 200) {
+    if (status < 200 || status >= 300) {
         snprintf(err, errlen, "upload request: HTTP %d", status);
         goto fail;
     }
