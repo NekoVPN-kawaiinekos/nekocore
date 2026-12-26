@@ -1,0 +1,247 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef NK_SERVER_H
+#define NK_SERVER_H
+
+#include "nk_internal.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+
+/* ------------------------------------------------------------------ */
+/* Configuration model (parsed from Xray-compatible server JSON)       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint8_t uuid[16];
+    char *email;
+} nk_srv_client;
+
+typedef struct {
+    uint8_t bytes[8];
+    size_t len;
+} nk_srv_shortid;
+
+typedef struct nk_srv_tls_ctx nk_srv_tls_ctx;
+typedef struct nk_srv_reality_ctx nk_srv_reality_ctx;
+typedef struct nk_srv_xhttp_hub nk_srv_xhttp_hub;
+
+typedef struct {
+    char *tag;
+    char *listen;
+    int port;
+
+    int network;  /* NK_NET_TCP | NK_NET_XHTTP | NK_NET_WS | NK_NET_HTTPUPGRADE | NK_NET_GRPC */
+    int security; /* NK_SEC_NONE | NK_SEC_TLS | NK_SEC_REALITY */
+
+    nk_srv_client *clients;
+    size_t nclients;
+
+    /* Transport settings */
+    char *path;
+    char *host;
+    char *grpc_service;
+
+    /* Standard TLS settings */
+    char *cert_file;
+    char *key_file;
+    char *alpn;
+
+    /* REALITY settings */
+    char *dest_host;
+    int dest_port;
+    int xver; /* PROXY protocol version: 0, 1, or 2 */
+    char **server_names;
+    size_t nserver_names;
+    uint8_t reality_priv[32];
+    int has_reality_priv;
+    nk_srv_shortid *short_ids;
+    size_t nshort_ids;
+    int64_t max_time_diff_ms; /* 0 = disabled */
+
+    /* Runtime state (initialized on server start) */
+    int listen_fd;
+    nk_srv_tls_ctx *tls_ctx;
+    nk_srv_reality_ctx *reality_ctx;
+    nk_srv_xhttp_hub *xhttp_hub;
+} nk_srv_inbound;
+
+typedef struct {
+    nk_arena *arena;
+    nk_srv_inbound *inbounds;
+    size_t ninbounds;
+
+    /* Optional routing rules (reuses src/geo.c via nk_profile fields) */
+    nk_profile route_prof;
+    nk_router *router;
+
+    int max_conns;
+    int idle_timeout_ms;
+    int handshake_timeout_ms;
+} nk_srv_cfg;
+
+/* ------------------------------------------------------------------ */
+/* Encrypted / plain transport stream (socket + optional TLS/REALITY)  */
+/* ------------------------------------------------------------------ */
+
+enum {
+    NK_SRV_STREAM_PLAIN = 0,
+    NK_SRV_STREAM_TLS,
+    NK_SRV_STREAM_REALITY
+};
+
+typedef struct nk_srv_stream nk_srv_stream;
+
+struct nk_srv_stream {
+    int fd;
+    int kind;
+    char alpn[32];
+    void *impl;
+    pthread_mutex_t wlock;
+    int wlock_init;
+    /* Optional unread prefix bytes (e.g. from protocol peeking) */
+    uint8_t *peek;
+    size_t peek_pos;
+    size_t peek_len;
+};
+
+ssize_t nk_srv_stream_read(nk_srv_stream *s, void *buf, size_t len);
+int nk_srv_stream_write_all(nk_srv_stream *s, const void *buf, size_t len);
+int nk_srv_stream_pending(const nk_srv_stream *s);
+void nk_srv_stream_shutdown(nk_srv_stream *s);
+void nk_srv_stream_close(nk_srv_stream *s);
+
+/* ------------------------------------------------------------------ */
+/* Abstract byte stream for VLESS over any transport                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct nk_srv_vstream nk_srv_vstream;
+
+struct nk_srv_vstream {
+    void *ctx;
+    ssize_t (*read)(void *ctx, void *buf, size_t len);
+    int (*write)(void *ctx, const void *buf, size_t len);
+    void (*close)(void *ctx);
+    int (*fd_hint)(void *ctx); /* optional raw fd for fast poll, or -1 */
+};
+
+/* ------------------------------------------------------------------ */
+/* Ed25519 + X.509 certificate (server_ed25519.c)                      */
+/* ------------------------------------------------------------------ */
+
+int nk_srv_sha512(const void *data, size_t len, uint8_t out[64]);
+void nk_srv_ed25519_pubkey(uint8_t pub[32], const uint8_t seed[32]);
+void nk_srv_ed25519_sign(uint8_t sig[64], const uint8_t *msg, size_t msglen,
+                         const uint8_t seed[32], const uint8_t pub[32]);
+
+/* Builds a minimal valid DER X.509 v3 Ed25519 certificate whose SignatureValue
+ * is set to sig64 (for REALITY: HMAC-SHA512(authKey, pub)). Returns DER length
+ * or 0 on error. */
+size_t nk_srv_build_reality_cert(uint8_t *out, size_t cap, const uint8_t pub[32],
+                                 const uint8_t sig64[64], const char *cn);
+
+/* ------------------------------------------------------------------ */
+/* TLS server backend (server_tls.c)                                   */
+/* ------------------------------------------------------------------ */
+
+nk_srv_tls_ctx *nk_srv_tls_ctx_new(const nk_srv_inbound *inb, char *err, size_t errlen);
+void nk_srv_tls_ctx_free(nk_srv_tls_ctx *ctx);
+nk_srv_stream *nk_srv_tls_accept(nk_srv_tls_ctx *ctx, int fd, int timeout_ms,
+                                 char *err, size_t errlen);
+nk_srv_stream *nk_srv_plain_wrap(int fd);
+
+/* ------------------------------------------------------------------ */
+/* REALITY TLS 1.3 server (server_reality.c)                           */
+/* ------------------------------------------------------------------ */
+
+nk_srv_reality_ctx *nk_srv_reality_ctx_new(const nk_srv_inbound *inb, char *err, size_t errlen);
+void nk_srv_reality_ctx_free(nk_srv_reality_ctx *ctx);
+
+/* Accepts a TLS 1.3 REALITY connection.
+ * Returns:
+ *   1  authenticated REALITY stream stored in *out_stream
+ *   0  unauthenticated probe handled via transparent fallback to dest (fd closed)
+ *  -1  fatal I/O or protocol error (fd closed)
+ */
+int nk_srv_reality_accept(nk_srv_reality_ctx *ctx, int fd, int timeout_ms,
+                          nk_srv_stream **out_stream, char *err, size_t errlen);
+
+/* Low-level helpers exposed for unit testing. */
+int nk_srv_reality_open_session_id(const uint8_t priv[32], const uint8_t client_pub[32],
+                                   const uint8_t client_random[32],
+                                   const uint8_t *client_hello, size_t ch_len,
+                                   uint8_t auth_key[32], uint8_t plain_out[16]);
+
+/* ------------------------------------------------------------------ */
+/* Server-side HTTP/2 engine (server_h2.c)                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char key[64];
+    char val[2048];
+} nk_srv_hdr;
+
+typedef struct {
+    char method[16];
+    char path[4096];
+    char authority[256];
+    char scheme[16];
+    nk_srv_hdr *headers;
+    size_t nheaders;
+} nk_srv_http_req;
+
+typedef struct nk_srv_h2_stream nk_srv_h2_stream;
+
+typedef void (*nk_srv_h2_handler)(nk_srv_h2_stream *st, const nk_srv_http_req *req, void *user);
+
+int nk_srv_h2_serve(nk_srv_stream *s, nk_srv_h2_handler handler, void *user,
+                    volatile int *stop);
+int nk_srv_h2_send_response(nk_srv_h2_stream *st, int status, const char *content_type,
+                            int end_stream);
+ssize_t nk_srv_h2_read(nk_srv_h2_stream *st, void *buf, size_t len);
+int nk_srv_h2_write(nk_srv_h2_stream *st, const void *buf, size_t len);
+void nk_srv_h2_finish(nk_srv_h2_stream *st, int send_grpc_trailers);
+
+/* Exposed for unit tests. */
+int nk_srv_hpack_decode_block(const uint8_t *buf, size_t len, nk_srv_http_req *req);
+
+/* ------------------------------------------------------------------ */
+/* Transport dispatch & XHTTP session hub (server_transport.c)         */
+/* ------------------------------------------------------------------ */
+
+nk_srv_xhttp_hub *nk_srv_xhttp_hub_new(void);
+void nk_srv_xhttp_hub_free(nk_srv_xhttp_hub *hub);
+void nk_srv_xhttp_hub_reap(nk_srv_xhttp_hub *hub, int max_idle_ms);
+
+void nk_srv_handle_stream(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
+                          nk_srv_stream *s, volatile int *stop);
+
+/* ------------------------------------------------------------------ */
+/* VLESS protocol & relay (server_vless.c)                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int cmd; /* 1=TCP, 2=UDP */
+    char host[256];
+    int port;
+    const nk_srv_client *client;
+} nk_srv_vless_req;
+
+int nk_srv_vless_auth_uuid(const nk_srv_inbound *inb, const uint8_t uuid[16],
+                           const nk_srv_client **out_client);
+int nk_srv_vless_parse_header(const nk_srv_inbound *inb, const uint8_t *buf, size_t len,
+                              nk_srv_vless_req *req, size_t *consumed, char *err, size_t errlen);
+void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
+                        nk_srv_vstream *vs, volatile int *stop);
+
+/* ------------------------------------------------------------------ */
+/* Config parser (server_config.c)                                     */
+/* ------------------------------------------------------------------ */
+
+nk_srv_cfg *nk_srv_config_load_file(const char *path, const char *asset_dir,
+                                    nk_error *err);
+nk_srv_cfg *nk_srv_config_parse(const char *json, size_t len, const char *config_dir,
+                                const char *asset_dir, nk_error *err);
+void nk_srv_config_free(nk_srv_cfg *cfg);
+
+#endif /* NK_SERVER_H */

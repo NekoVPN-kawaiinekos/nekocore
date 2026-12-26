@@ -1,5 +1,7 @@
 build/
 android-build/
+router-build/
+server-build/
 *.o
 *.a
 *.su

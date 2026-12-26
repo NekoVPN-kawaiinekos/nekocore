@@ -86,6 +86,37 @@ install: $(BIN)
 
 .PHONY: all test clean install
 
+# Separate opt-in server executable (never compiled or linked into nekocore / libnekocore.a).
+# Only shares low-level core primitives (crypto, mlkem, json, arena, net, geo) — no client lwIP/TUN/SOCKS/HY2/DNSTT.
+COMMON_SRC := src/arena.c src/log.c src/util.c src/json.c src/net.c src/crypto.c \
+              src/x25519.c src/mlkem.c src/inflate.c src/geo.c third_party/mlkem/mlkem_native.c
+COMMON_OBJ := $(patsubst %.c,$(OUT)/%.o,$(COMMON_SRC))
+
+SERVER_SRC := $(filter-out server/main.c server/test_%.c,$(wildcard server/*.c))
+SERVER_OBJ := $(patsubst %.c,$(OUT)/%.o,$(SERVER_SRC))
+SERVER_BIN := $(OUT)/nekoserver
+SERVER_TEST_BIN := $(OUT)/test_server
+
+.PHONY: server server-test install-server
+server: $(SERVER_BIN)
+
+$(SERVER_BIN): $(COMMON_OBJ) $(SERVER_OBJ) $(OUT)/server/main.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(OUT)/server/main.o $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(TLS_LIBS) -o $@
+
+$(SERVER_TEST_BIN): server/test_server.c $(COMMON_OBJ) $(SERVER_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(TLS_LIBS) -o $@
+
+server-test: $(BIN) $(SERVER_BIN) $(SERVER_TEST_BIN)
+	@echo "== $(SERVER_TEST_BIN)"
+	$(SERVER_TEST_BIN)
+	@echo "== tests/server_integration.py"
+	python3 tests/server_integration.py $(BIN) $(SERVER_BIN)
+
+install-server: $(SERVER_BIN)
+	install -Dm755 $(SERVER_BIN) $(DESTDIR)$(PREFIX)/bin/nekoserver
+
 # Separate opt-in executable. Do not link server-side TLS into the VPN client.
 .PHONY: bridge bridge-test
 ifeq ($(TLS),mbedtls)

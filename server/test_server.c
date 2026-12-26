@@ -1,0 +1,224 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "server.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void hex_to_bytes(const char *hex, uint8_t *out, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        int hi = hex[i * 2] <= '9' ? hex[i * 2] - '0' : (hex[i * 2] | 32) - 'a' + 10;
+        int lo = hex[i * 2 + 1] <= '9' ? hex[i * 2 + 1] - '0' : (hex[i * 2 + 1] | 32) - 'a' + 10;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+}
+
+static void test_ed25519_rfc8032(void)
+{
+    /* RFC 8032 Section 7.1 Test Vector 1 (empty message) */
+    uint8_t seed1[32], want_pub1[32], want_sig1[64], pub1[32], sig1[64];
+    hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed1, 32);
+    hex_to_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", want_pub1, 32);
+    hex_to_bytes("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                 "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+                 want_sig1, 64);
+
+    nk_srv_ed25519_pubkey(pub1, seed1);
+    assert(memcmp(pub1, want_pub1, 32) == 0);
+    nk_srv_ed25519_sign(sig1, (const uint8_t *)"", 0, seed1, pub1);
+    assert(memcmp(sig1, want_sig1, 64) == 0);
+
+    /* RFC 8032 Section 7.1 Test Vector 2 (1-byte message 0x72) */
+    uint8_t seed2[32], want_pub2[32], want_sig2[64], pub2[32], sig2[64];
+    hex_to_bytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", seed2, 32);
+    hex_to_bytes("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", want_pub2, 32);
+    hex_to_bytes("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+                 "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+                 want_sig2, 64);
+
+    uint8_t msg2[1] = { 0x72 };
+    nk_srv_ed25519_pubkey(pub2, seed2);
+    assert(memcmp(pub2, want_pub2, 32) == 0);
+    nk_srv_ed25519_sign(sig2, msg2, 1, seed2, pub2);
+    assert(memcmp(sig2, want_sig2, 64) == 0);
+
+    printf("  ed25519 RFC 8032 vectors: OK\n");
+}
+
+static void test_reality_cert_and_session(void)
+{
+    uint8_t srv_pub[32], srv_priv[32], cli_pub[32], cli_priv[32];
+    assert(nk_x25519_keypair(srv_pub, srv_priv) == 0);
+    assert(nk_x25519_keypair(cli_pub, cli_priv) == 0);
+
+    uint8_t ch[128];
+    memset(ch, 0, sizeof(ch));
+    ch[0] = 1;
+    ch[3] = 124;
+    ch[4] = 0x03;
+    ch[5] = 0x03;
+    nk_rand_bytes(ch + 6, 32); /* client_random */
+    ch[38] = 32;               /* session_id len */
+    /* session_id [39..70] starts zeroed for AAD */
+
+    uint8_t shared[32], prk[32], auth_key[32];
+    assert(nk_x25519_shared(shared, cli_priv, srv_pub) == 0);
+    assert(nk_hkdf_extract_sha256(ch + 6, 20, shared, 32, prk) == 0);
+    assert(nk_hkdf_expand_sha256(prk, (const uint8_t *)"REALITY", 7, auth_key, 32) == 0);
+
+    uint8_t plain[16] = { 26, 7, 28, 0, 0x67, 0x01, 0x02, 0x03, 0xab, 0xcd, 0, 0, 0, 0, 0, 0 };
+    uint8_t sealed[32];
+    size_t slen = 0;
+    assert(nk_aead_seal(NK_AEAD_AES256GCM, auth_key, ch + 6 + 20, ch, sizeof(ch), plain, 16,
+                        sealed, &slen) == 0 &&
+           slen == 32);
+    memcpy(ch + 39, sealed, 32);
+
+    uint8_t srv_auth[32], got_plain[16];
+    assert(nk_srv_reality_open_session_id(srv_priv, cli_pub, ch + 6, ch, sizeof(ch), srv_auth,
+                                          got_plain) == 0);
+    assert(memcmp(srv_auth, auth_key, 32) == 0);
+    assert(memcmp(got_plain, plain, 16) == 0);
+
+    /* Tampering with AAD must fail */
+    ch[100] ^= 0x01;
+    assert(nk_srv_reality_open_session_id(srv_priv, cli_pub, ch + 6, ch, sizeof(ch), srv_auth,
+                                          got_plain) != 0);
+
+    /* Certificate builder sanity check */
+    uint8_t ed_seed[32], ed_pub[32], cert_sig[64], der[512];
+    nk_rand_bytes(ed_seed, 32);
+    nk_srv_ed25519_pubkey(ed_pub, ed_seed);
+    assert(nk_hmac_sha512(srv_auth, 32, ed_pub, 32, cert_sig) == 0);
+    size_t dlen = nk_srv_build_reality_cert(der, sizeof(der), ed_pub, cert_sig, "example.com");
+    assert(dlen > 150 && dlen < sizeof(der));
+    /* Last 64 bytes of DER cert must be the HMAC signature */
+    assert(memcmp(der + dlen - 64, cert_sig, 64) == 0);
+
+    printf("  reality session_id & DER cert: OK\n");
+}
+
+static void test_vless_parse(void)
+{
+    nk_srv_client cli[1];
+    memset(cli, 0, sizeof(cli));
+    assert(nk_uuid_parse("11111111-2222-3333-4444-555555555555", cli[0].uuid) == 0);
+    cli[0].email = "alice@test";
+
+    nk_srv_inbound inb;
+    memset(&inb, 0, sizeof(inb));
+    inb.clients = cli;
+    inb.nclients = 1;
+
+    uint8_t pkt[128];
+    size_t o = 0;
+    pkt[o++] = 0;
+    memcpy(pkt + o, cli[0].uuid, 16);
+    o += 16;
+    pkt[o++] = 0; /* addons */
+    pkt[o++] = 1; /* TCP */
+    pkt[o++] = 0x01;
+    pkt[o++] = 0xbb; /* 443 */
+    pkt[o++] = 2;    /* domain */
+    pkt[o++] = 11;
+    memcpy(pkt + o, "example.com", 11);
+    o += 11;
+
+    nk_srv_vless_req req;
+    size_t consumed = 0;
+    char err[128];
+    assert(nk_srv_vless_parse_header(&inb, pkt, o, &req, &consumed, err, sizeof(err)) == 0);
+    assert(consumed == o);
+    assert(req.cmd == 1 && req.port == 443 && strcmp(req.host, "example.com") == 0);
+    assert(req.client == &cli[0]);
+
+    /* Wrong UUID must fail */
+    pkt[1] ^= 0xff;
+    assert(nk_srv_vless_parse_header(&inb, pkt, o, &req, &consumed, err, sizeof(err)) != 0);
+
+    printf("  vless header parse & auth: OK\n");
+}
+
+static void test_hpack_decode(void)
+{
+    /* :method POST (0x83), :scheme https (0x87), :path /xhttp (literal 0x04),
+     * :authority Huffman("www.example.com" = f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff) */
+    uint8_t blk[] = {
+        0x83, 0x87,
+        0x04, 0x06, '/', 'x', 'h', 't', 't', 'p',
+        0x01, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff
+    };
+    nk_srv_http_req req;
+    assert(nk_srv_hpack_decode_block(blk, sizeof(blk), &req) == 0);
+    assert(strcmp(req.method, "POST") == 0);
+    assert(strcmp(req.scheme, "https") == 0);
+    assert(strcmp(req.path, "/xhttp") == 0);
+    assert(strcmp(req.authority, "www.example.com") == 0);
+    free(req.headers);
+
+    printf("  hpack static + huffman decode: OK\n");
+}
+
+static void test_config_parse(void)
+{
+    uint8_t priv[32], pub[32];
+    assert(nk_x25519_keypair(pub, priv) == 0);
+    nk_arena *a = nk_arena_new(512);
+    char *priv_b64 = nk_base64_url_encode(a, priv, 32);
+
+    char json[1024];
+    snprintf(json, sizeof(json),
+             "{"
+             "  \"inbounds\": [{"
+             "    \"tag\": \"vless-reality\","
+             "    \"listen\": \"127.0.0.1\","
+             "    \"port\": 8443,"
+             "    \"protocol\": \"vless\","
+             "    \"settings\": { \"clients\": [{ \"id\": \"11111111-2222-3333-4444-555555555555\", \"email\": \"u1\" }] },"
+             "    \"streamSettings\": {"
+             "      \"network\": \"xhttp\","
+             "      \"security\": \"reality\","
+             "      \"xhttpSettings\": { \"path\": \"/secret\" },"
+             "      \"realitySettings\": {"
+             "        \"dest\": \"127.0.0.1:9443\","
+             "        \"serverNames\": [\"example.com\"],"
+             "        \"privateKey\": \"%s\","
+             "        \"shortIds\": [\"01020304\"]"
+             "      }"
+             "    }"
+             "  }],"
+             "  \"routing\": {"
+             "    \"rules\": [{ \"domain\": [\"full:blocked.test\"], \"outboundTag\": \"block\" }]"
+             "  }"
+             "}",
+             priv_b64);
+    nk_arena_free(a);
+
+    nk_error err;
+    memset(&err, 0, sizeof(err));
+    nk_srv_cfg *cfg = nk_srv_config_parse(json, strlen(json), NULL, NULL, &err);
+    assert(cfg != NULL);
+    assert(cfg->ninbounds == 1);
+    assert(cfg->inbounds[0].network == NK_NET_XHTTP);
+    assert(cfg->inbounds[0].security == NK_SEC_REALITY);
+    assert(cfg->inbounds[0].dest_port == 9443);
+    assert(cfg->inbounds[0].nshort_ids == 1 && cfg->inbounds[0].short_ids[0].len == 4);
+    assert(cfg->router != NULL);
+    assert(nk_router_match(cfg->router, "vless-reality", 0, "blocked.test", NULL, 443) == NK_ROUTE_BLOCK);
+    assert(nk_router_match(cfg->router, "vless-reality", 0, "allowed.test", NULL, 443) == NK_ROUTE_DIRECT);
+    nk_srv_config_free(cfg);
+
+    printf("  server config + routing parse: OK\n");
+}
+
+int main(void)
+{
+    test_ed25519_rfc8032();
+    test_reality_cert_and_session();
+    test_vless_parse();
+    test_hpack_decode();
+    test_config_parse();
+    printf("All server unit tests passed!\n");
+    return 0;
+}

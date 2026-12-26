@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""End-to-end loopback integration test: nekocore (client) <-> nekoserver (server)."""
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+def free_port(udp=False):
+    st = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
+    with socket.socket(socket.AF_INET, st) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_port(port, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"port {port} did not open in time")
+
+
+class TcpEchoServer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(32)
+        self.port = self.sock.getsockname()[1]
+        self.running = True
+
+    def run(self):
+        self.sock.settimeout(0.2)
+        while self.running:
+            try:
+                c, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._serve_conn, args=(c,), daemon=True).start()
+
+    def _serve_conn(self, c):
+        with c:
+            while True:
+                data = c.recv(16384)
+                if not data:
+                    break
+                c.sendall(data)
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+
+class UdpEchoServer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.running = True
+
+    def run(self):
+        self.sock.settimeout(0.2)
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(65535)
+                self.sock.sendto(data, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+
+class MockFallbackDest(threading.Thread):
+    """Receives unauthenticated REALITY probes and echoes a known marker."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.running = True
+        self.seen = []
+
+    def run(self):
+        self.sock.settimeout(0.2)
+        while self.running:
+            try:
+                c, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._serve_conn, args=(c,), daemon=True).start()
+
+    def _serve_conn(self, c):
+        with c:
+            data = c.recv(4096)
+            self.seen.append(data)
+            c.sendall(b"FALLBACK-OK:" + data[:16])
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+
+def socks5_tcp_echo(socks_port, target_host, target_port, payload):
+    with socket.create_connection(("127.0.0.1", socks_port), timeout=5.0) as s:
+        s.settimeout(5.0)
+        s.sendall(b"\x05\x01\x00")
+        assert s.recv(2) == b"\x05\x00"
+        if all(c in "0123456789." for c in target_host):
+            addr = b"\x01" + socket.inet_aton(target_host)
+        else:
+            hb = target_host.encode()
+            addr = b"\x03" + bytes([len(hb)]) + hb
+        s.sendall(b"\x05\x01\x00" + addr + struct.pack("!H", target_port))
+        hdr = s.recv(4)
+        assert len(hdr) == 4 and hdr[1] == 0, f"socks5 connect failed: {hdr!r}"
+        if hdr[3] == 1:
+            s.recv(6)
+        elif hdr[3] == 4:
+            s.recv(18)
+        elif hdr[3] == 3:
+            ln = s.recv(1)[0]
+            s.recv(ln + 2)
+        s.sendall(payload)
+        got = b""
+        while len(got) < len(payload):
+            chunk = s.recv(len(payload) - len(got))
+            if not chunk:
+                break
+            got += chunk
+        return got
+
+
+def socks5_udp_echo(socks_port, target_port, payload):
+    with socket.create_connection(("127.0.0.1", socks_port), timeout=5.0) as ctrl:
+        ctrl.settimeout(5.0)
+        ctrl.sendall(b"\x05\x01\x00")
+        assert ctrl.recv(2) == b"\x05\x00"
+        ctrl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+        rep = ctrl.recv(10)
+        assert len(rep) == 10 and rep[1] == 0, f"socks5 udp assoc failed: {rep!r}"
+        relay_port = struct.unpack("!H", rep[8:10])[0]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.settimeout(5.0)
+            pkt = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", target_port) + payload
+            u.sendto(pkt, ("127.0.0.1", relay_port))
+            resp, _ = u.recvfrom(65535)
+            return resp[10:]
+
+
+def read_rss_kib(pid):
+    try:
+        with open(f"/proc/{pid}/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def main():
+    if len(sys.argv) != 3:
+        print(f"usage: {sys.argv[0]} <nekocore> <nekoserver>", file=sys.stderr)
+        sys.exit(2)
+    client_bin, server_bin = sys.argv[1], sys.argv[2]
+
+    # 1. Test keygen
+    kg = subprocess.check_output([server_bin, "keygen"], text=True)
+    kv = dict(line.split(":", 1) for line in kg.strip().splitlines())
+    priv = kv["PrivateKey"].strip()
+    pub = kv["PublicKey"].strip()
+    uuid = kv["UUID"].strip()
+    short_id = kv["ShortId"].strip()
+    assert len(priv) == 43 and len(pub) == 43 and len(uuid) == 36 and len(short_id) == 16
+    print(f"  keygen: OK (pub={pub[:10]}... sid={short_id})")
+
+    tcp_echo = TcpEchoServer()
+    udp_echo = UdpEchoServer()
+    fb_dest = MockFallbackDest()
+    tcp_echo.start()
+    udp_echo.start()
+    fb_dest.start()
+
+    p_reality = free_port()
+    p_tls_xhttp = free_port()
+    p_xhttp_h1 = free_port()
+    p_ws = free_port()
+    p_hu = free_port()
+    p_grpc = free_port()
+
+    with tempfile.TemporaryDirectory() as td:
+        cert_path = os.path.join(td, "server.crt")
+        key_path = os.path.join(td, "server.key")
+        subprocess.check_call(
+            [
+                "openssl", "req", "-x509", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-days", "1",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-keyout", key_path, "-out", cert_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        srv_cfg = {
+            "inbounds": [
+                {
+                    "tag": "reality-xhttp",
+                    "listen": "127.0.0.1",
+                    "port": p_reality,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": uuid, "email": "alice"}]},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x"},
+                        "realitySettings": {
+                            "dest": f"127.0.0.1:{fb_dest.port}",
+                            "serverNames": ["example.com"],
+                            "privateKey": priv,
+                            "shortIds": [short_id],
+                            "maxTimeDiff": 60000,
+                        },
+                    },
+                },
+                {
+                    "tag": "tls-xhttp",
+                    "listen": "127.0.0.1",
+                    "port": p_tls_xhttp,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "tls",
+                        "xhttpSettings": {"path": "/tls"},
+                        "tlsSettings": {
+                            "certificates": [
+                                {"certificateFile": cert_path, "keyFile": key_path}
+                            ]
+                        },
+                    },
+                },
+                {
+                    "tag": "xhttp-plain",
+                    "listen": "127.0.0.1",
+                    "port": p_xhttp_h1,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "none",
+                        "xhttpSettings": {"path": "/pk"},
+                    },
+                },
+                {
+                    "tag": "ws-in",
+                    "listen": "127.0.0.1",
+                    "port": p_ws,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "none",
+                        "wsSettings": {"path": "/ws"},
+                    },
+                },
+                {
+                    "tag": "hu-in",
+                    "listen": "127.0.0.1",
+                    "port": p_hu,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "httpupgrade",
+                        "security": "none",
+                        "httpupgradeSettings": {"path": "/hu"},
+                    },
+                },
+                {
+                    "tag": "grpc-in",
+                    "listen": "127.0.0.1",
+                    "port": p_grpc,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "grpc",
+                        "security": "none",
+                        "grpcSettings": {"serviceName": "NekoSvc"},
+                    },
+                },
+            ],
+            "routing": {
+                "rules": [
+                    {"domain": ["full:blocked.local"], "outboundTag": "block"},
+                ]
+            },
+        }
+        srv_cfg_path = os.path.join(td, "server.json")
+        with open(srv_cfg_path, "w") as f:
+            json.dump(srv_cfg, f)
+
+        # 2. Validate -test mode
+        subprocess.check_call([server_bin, "-test", "-c", srv_cfg_path], stdout=subprocess.DEVNULL)
+        print("  server -test: OK")
+
+        srv = subprocess.Popen([server_bin, "-c", srv_cfg_path])
+        try:
+            for p in (p_reality, p_tls_xhttp, p_xhttp_h1, p_ws, p_hu, p_grpc):
+                wait_port(p)
+            idle_rss = read_rss_kib(srv.pid)
+
+            # 3. Test REALITY active-probe fallback (raw non-REALITY bytes -> mock dest!)
+            with socket.create_connection(("127.0.0.1", p_reality), timeout=5.0) as probe:
+                probe.settimeout(5.0)
+                probe.sendall(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                resp = probe.recv(128)
+                assert resp.startswith(b"FALLBACK-OK:GET / HTTP/1.1"), f"fallback failed: {resp!r}"
+            print("  REALITY active-probe fallback: OK")
+
+            def run_client_case(name, outbound, check_udp=True, check_block=False,
+                                extra_args=None, parallel=1, expect_reject=False):
+                sp = free_port()
+                ccfg = {
+                    "inbounds": [
+                        {
+                            "listen": "127.0.0.1",
+                            "port": sp,
+                            "protocol": "socks",
+                            "settings": {"udp": True},
+                        }
+                    ],
+                    "outbounds": [outbound],
+                }
+                cpath = os.path.join(td, f"client_{name}.json")
+                with open(cpath, "w") as f:
+                    json.dump(ccfg, f)
+                cmd = [client_bin, "run", "-c", cpath, "-q"] + (extra_args or [])
+                cli = subprocess.Popen(cmd)
+                try:
+                    wait_port(sp)
+                    if expect_reject:
+                        got = socks5_tcp_echo(sp, "127.0.0.1", tcp_echo.port, b"denied")
+                        assert got == b"", f"expected reject for {name}, got {got!r}"
+                        print(f"  {name} (rejected): OK")
+                        return
+                    if parallel > 1:
+                        errs = []
+                        def worker(idx):
+                            try:
+                                msg = (f"mux-{idx}-" * 256).encode()
+                                got = socks5_tcp_echo(sp, "127.0.0.1", tcp_echo.port, msg)
+                                assert got == msg, f"mux {idx} mismatch"
+                            except Exception as exc:
+                                errs.append(exc)
+                        threads = [threading.Thread(target=worker, args=(i,)) for i in range(parallel)]
+                        for t in threads:
+                            t.start()
+                        for t in threads:
+                            t.join()
+                        assert not errs, f"{name} parallel errors: {errs}"
+                    else:
+                        msg = (f"hello-{name}-" * 512).encode()
+                        got = socks5_tcp_echo(sp, "127.0.0.1", tcp_echo.port, msg)
+                        assert got == msg, f"{name} TCP mismatch ({len(got)} vs {len(msg)})"
+                    if check_udp:
+                        umsg = f"udp-{name}-payload-12345".encode()
+                        ugot = socks5_udp_echo(sp, udp_echo.port, umsg)
+                        assert ugot == umsg, f"{name} UDP mismatch: {ugot!r}"
+                    if check_block:
+                        got_blk = socks5_tcp_echo(sp, "blocked.local", tcp_echo.port, b"ping")
+                        assert got_blk == b"", f"expected blocked.local to close, got {got_blk!r}"
+                    extra = f"x{parallel} mux" if parallel > 1 else "TCP"
+                    print(f"  {name} ({extra}{'+UDP' if check_udp else ''}{'+block' if check_block else ''}): OK")
+                finally:
+                    cli.terminate()
+                    cli.wait(timeout=5)
+
+            # 4. REALITY + XHTTP stream-one (20 concurrent muxed streams + UDP + server block rule)
+            run_client_case(
+                "reality-xhttp-stream-one",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_reality, "users": [{"id": uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x", "mode": "stream-one"},
+                        "realitySettings": {
+                            "serverName": "example.com",
+                            "publicKey": pub,
+                            "shortId": short_id,
+                        },
+                    },
+                },
+                check_udp=True,
+                check_block=True,
+                parallel=20,
+            )
+
+            # 5. Unauthorized UUID rejected cleanly
+            run_client_case(
+                "wrong-uuid",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {
+                                "address": "127.0.0.1",
+                                "port": p_reality,
+                                "users": [{"id": "00000000-0000-0000-0000-000000000000"}],
+                            }
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x", "mode": "stream-one"},
+                        "realitySettings": {
+                            "serverName": "example.com",
+                            "publicKey": pub,
+                            "shortId": short_id,
+                        },
+                    },
+                },
+                expect_reject=True,
+            )
+
+            # 6. Standard TLS (with --ca verification!) + XHTTP stream-one & stream-up
+            run_client_case(
+                "tls-xhttp-stream-one",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_tls_xhttp, "users": [{"id": uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "tls",
+                        "xhttpSettings": {"path": "/tls", "mode": "stream-one"},
+                        "tlsSettings": {"serverName": "localhost", "alpn": ["h2"]},
+                    },
+                },
+                check_udp=True,
+                extra_args=["--ca", cert_path],
+            )
+
+            run_client_case(
+                "reality-xhttp-stream-up",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_reality, "users": [{"id": uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x", "mode": "stream-up"},
+                        "realitySettings": {
+                            "serverName": "example.com",
+                            "publicKey": pub,
+                            "shortId": short_id,
+                        },
+                    },
+                },
+                check_udp=True,
+            )
+
+            # 7. REALITY + XHTTP packet-up (H2)
+            run_client_case(
+                "reality-xhttp-packet-up-h2",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_reality, "users": [{"id": uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x", "mode": "packet-up"},
+                        "realitySettings": {
+                            "serverName": "example.com",
+                            "publicKey": pub,
+                            "shortId": short_id,
+                        },
+                    },
+                },
+                check_udp=True,
+            )
+
+            # 6. Plain XHTTP packet-up (HTTP/1.1)
+            run_client_case(
+                "xhttp-packet-up-h1",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_xhttp_h1, "users": [{"id": uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "none",
+                        "xhttpSettings": {"path": "/pk", "mode": "packet-up"},
+                    },
+                },
+                check_udp=True,
+            )
+
+            # 7. WebSocket
+            run_client_case(
+                "ws",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{"address": "127.0.0.1", "port": p_ws, "users": [{"id": uuid}]}]
+                    },
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "none",
+                        "wsSettings": {"path": "/ws"},
+                    },
+                },
+                check_udp=True,
+            )
+
+            # 8. HTTPUpgrade
+            run_client_case(
+                "httpupgrade",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{"address": "127.0.0.1", "port": p_hu, "users": [{"id": uuid}]}]
+                    },
+                    "streamSettings": {
+                        "network": "httpupgrade",
+                        "security": "none",
+                        "httpupgradeSettings": {"path": "/hu"},
+                    },
+                },
+                check_udp=True,
+            )
+
+            # 9. gRPC
+            run_client_case(
+                "grpc",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{"address": "127.0.0.1", "port": p_grpc, "users": [{"id": uuid}]}]
+                    },
+                    "streamSettings": {
+                        "network": "grpc",
+                        "security": "none",
+                        "grpcSettings": {"serviceName": "NekoSvc"},
+                    },
+                },
+                check_udp=True,
+            )
+
+            peak_rss = read_rss_kib(srv.pid)
+            print(f"  nekoserver RSS: idle={idle_rss/1024:.2f} MiB, post-test={peak_rss/1024:.2f} MiB")
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+            tcp_echo.stop()
+            udp_echo.stop()
+            fb_dest.stop()
+
+    print("All nekocore <-> nekoserver integration tests passed!")
+
+
+if __name__ == "__main__":
+    main()

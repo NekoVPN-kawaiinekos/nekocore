@@ -1,0 +1,40 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless-reality",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "REPLACE-WITH-UUID-FROM-nekoserver-keygen",
+            "email": "user@example.com"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "xhttpSettings": {
+          "path": "/xhttp"
+        },
+        "realitySettings": {
+          "target": "www.example.com:443",
+          "serverNames": ["www.example.com"],
+          "privateKey": "REPLACE-WITH-PRIVATEKEY-FROM-nekoserver-keygen",
+          "shortIds": ["REPLACE-WITH-SHORTID"],
+          "maxTimeDiff": 60000
+        }
+      }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "ip_is_private": true,
+        "outboundTag": "block"
+      }
+    ]
+  }
+}

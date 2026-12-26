@@ -47,12 +47,23 @@ Fetch and inspect a subscription:
 ./build/mbedtls-hy2/nekocore run -c sub.json -p 0 -l 127.0.0.1:10808
 ```
 
+## Server (`nekoserver`)
+
+An opt-in, standalone VLESS server lives under `server/` for low-RAM VPS nodes (~1–2 MiB RSS, ~860 KB static musl). It is never compiled into `nekocore` or `libnekocore.a`, and skips client-only pieces (lwIP, TUN, SOCKS5, QUIC, DNSTT).
+
+```sh
+make server                       # or: make TLS=mbedtls server
+./build/openssl/nekoserver keygen # generates REALITY keys, UUID, ShortId
+./build/openssl/nekoserver -c examples/server-reality-xhttp.json
+```
+
 ## Documentation
 
 Full docs live on the [Wiki](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki):
 
 - [Building](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Building) — Linux, static musl router builds (`mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`), and Android NDK
 - [Configuration & Routing](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Configuration-and-Routing) — CLI flags, inbounds, outbounds, and Xray / sing-box geofiles
+- [Server](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Server) — `nekoserver` setup, REALITY fallback, XHTTP/WS/HTTPUpgrade/gRPC, and static musl VPS builds
 - [Architecture & Memory](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Architecture-and-Memory) — code layout, protocol notes, and measured RAM usage
 - [nekobridge](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/nekobridge) — optional loopback TLS 1.2 → TLS 1.3 proxy for legacy browsers
 
