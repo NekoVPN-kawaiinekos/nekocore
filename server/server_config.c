@@ -4,7 +4,7 @@
 #include <errno.h>
 #include <strings.h>
 
-/* Parses Xray-compatible server JSON into nk_srv_cfg. */
+/* Parses Xray-compatible server JSON (inbounds, outbounds, routing) into nk_srv_cfg. */
 
 static const char *jstr(const nk_json *obj, const char *key)
 {
@@ -84,12 +84,14 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
     inb->listen_fd = -1;
 
     const char *proto = jstr(ji, "protocol");
-    if (!proto || strcasecmp(proto, "vless") != 0)
-        return 1; /* skip non-vless inbounds (e.g. api/dokodemo) */
+    const char *tag = jstr(ji, "tag");
+    if (!proto || strcasecmp(proto, "vless") != 0) {
+        if (proto && strcasecmp(proto, "dokodemo-door") != 0 && strcasecmp(proto, "api") != 0)
+            NK_LOGW("skipping unsupported inbound '%s' (protocol=%s)", tag ? tag : "-", proto);
+        return 1;
+    }
 
-    inb->tag = jstr_dup(a, ji, "tag");
-    if (!inb->tag)
-        inb->tag = nk_arena_strdup(a, "vless-in");
+    inb->tag = tag && *tag ? nk_arena_strdup(a, tag) : nk_arena_strdup(a, "vless-in");
     inb->listen = jstr_dup(a, ji, "listen");
     if (!inb->listen)
         inb->listen = nk_arena_strdup(a, "0.0.0.0");
@@ -99,37 +101,43 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
         return -1;
     }
 
+    pthread_rwlock_init(&inb->clients_lock, NULL);
+    inb->clients_lock_init = 1;
+
+    /* Clients may initially be empty when managed dynamically via Remnawave API */
     const nk_json *settings = nk_json_get(ji, "settings");
     const nk_json *clients = nk_json_get(settings, "clients");
-    if (!clients || clients->type != NK_JSON_ARRAY || clients->u.array.count == 0) {
-        nk_err_set(err, "inbound '%s': settings.clients is empty", inb->tag);
-        return -1;
-    }
-    inb->clients = (nk_srv_client *)nk_arena_calloc(a, clients->u.array.count * sizeof(nk_srv_client));
-    if (!inb->clients) {
-        nk_err_set(err, "out of memory");
-        return -1;
-    }
-    for (size_t i = 0; i < clients->u.array.count; i++) {
-        const nk_json *jc = nk_json_at(clients, i);
-        const char *id = jstr(jc, "id");
-        if (!id || nk_uuid_parse(id, inb->clients[inb->nclients].uuid) != 0) {
-            nk_err_set(err, "inbound '%s': invalid client uuid #%zu", inb->tag, i);
-            return -1;
+    if (clients && clients->type == NK_JSON_ARRAY) {
+        for (size_t i = 0; i < clients->u.array.count; i++) {
+            const nk_json *jc = nk_json_at(clients, i);
+            const char *id = jstr(jc, "id");
+            uint8_t uuid[16];
+            if (!id || nk_uuid_parse(id, uuid) != 0) {
+                nk_err_set(err, "inbound '%s': invalid client uuid #%zu", inb->tag, i);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+            const char *email = jstr(jc, "email");
+            if (nk_srv_inbound_add_client(inb, uuid, email) != 0) {
+                nk_err_set(err, "out of memory");
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
         }
-        inb->clients[inb->nclients].email = jstr_dup(a, jc, "email");
-        inb->nclients++;
     }
 
     const nk_json *ss = nk_json_get(ji, "streamSettings");
     const char *net = jstr(ss, "network");
     inb->network = parse_network(net);
     if (inb->network < 0) {
-        nk_err_set(err, "inbound '%s': unsupported network '%s'", inb->tag, net ? net : "");
-        return -1;
+        NK_LOGW("skipping inbound '%s' with unsupported network '%s'", inb->tag, net ? net : "");
+        nk_srv_inbound_free_clients(inb);
+        return 1;
     }
 
-    /* Transport settings */
+    const nk_json *sockopt = nk_json_get(ss, "sockopt");
+    inb->accept_proxy_protocol = nk_json_bool(nk_json_get(sockopt, "acceptProxyProtocol"), 0);
+
     const nk_json *xs = nk_json_get(ss, "xhttpSettings");
     if (!xs)
         xs = nk_json_get(ss, "splithttpSettings");
@@ -152,7 +160,6 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
     if (!inb->path)
         inb->path = nk_arena_strdup(a, "/");
 
-    /* Security settings */
     const char *sec = jstr(ss, "security");
     if (!sec || !*sec || !strcasecmp(sec, "none")) {
         inb->security = NK_SEC_NONE;
@@ -165,6 +172,7 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
         inb->key_file = jstr_dup(a, c0 ? c0 : ts, "keyFile");
         if (!inb->cert_file || !inb->key_file) {
             nk_err_set(err, "inbound '%s': tls requires certificateFile and keyFile", inb->tag);
+            nk_srv_inbound_free_clients(inb);
             return -1;
         }
     } else if (!strcasecmp(sec, "reality")) {
@@ -172,6 +180,7 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
         const nk_json *rs = nk_json_get(ss, "realitySettings");
         if (!rs) {
             nk_err_set(err, "inbound '%s': missing realitySettings", inb->tag);
+            nk_srv_inbound_free_clients(inb);
             return -1;
         }
         const char *dest = jstr(rs, "target");
@@ -182,6 +191,7 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
             int dp = 443;
             if (nk_parse_hostport(dest, dh, &dp, 443) != 0) {
                 nk_err_set(err, "inbound '%s': invalid reality dest '%s'", inb->tag, dest);
+                nk_srv_inbound_free_clients(inb);
                 return -1;
             }
             inb->dest_host = nk_arena_strdup(a, dh);
@@ -196,6 +206,7 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
             plen != 32) {
             nk_err_set(err, "inbound '%s': invalid reality privateKey (expected 32-byte base64url)",
                        inb->tag);
+            nk_srv_inbound_free_clients(inb);
             return -1;
         }
         inb->has_reality_priv = 1;
@@ -208,6 +219,7 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
                 a, sids->u.array.count * sizeof(nk_srv_shortid));
             if (!inb->short_ids) {
                 nk_err_set(err, "out of memory");
+                nk_srv_inbound_free_clients(inb);
                 return -1;
             }
             for (size_t i = 0; i < sids->u.array.count; i++) {
@@ -215,6 +227,7 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
                 if (parse_hex_shortid(sh, &inb->short_ids[inb->nshort_ids]) != 0) {
                     nk_err_set(err, "inbound '%s': invalid reality shortId '%s'", inb->tag,
                                sh ? sh : "");
+                    nk_srv_inbound_free_clients(inb);
                     return -1;
                 }
                 inb->nshort_ids++;
@@ -222,15 +235,81 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
         }
     } else {
         nk_err_set(err, "inbound '%s': unsupported security '%s'", inb->tag, sec);
+        nk_srv_inbound_free_clients(inb);
         return -1;
     }
 
     return 0;
 }
 
-static void parse_server_routing(nk_arena *a, const nk_json *root, nk_profile *p)
+static void parse_server_outbounds(nk_arena *a, const nk_json *root, nk_srv_cfg *cfg)
 {
-    p->default_action = NK_ROUTE_DIRECT;
+    const nk_json *obs = nk_json_get(root, "outbounds");
+    size_t cnt = (obs && obs->type == NK_JSON_ARRAY) ? obs->u.array.count : 0;
+    cfg->outbounds = (nk_srv_outbound *)nk_arena_calloc(a, (cnt + 2) * sizeof(nk_srv_outbound));
+    if (!cfg->outbounds)
+        return;
+
+    cfg->default_ob_idx = -1;
+    for (size_t i = 0; i < cnt; i++) {
+        const nk_json *jo = nk_json_at(obs, i);
+        if (!jo || jo->type != NK_JSON_OBJECT)
+            continue;
+        const char *proto = jstr(jo, "protocol");
+        const char *tag = jstr(jo, "tag");
+        if (!proto)
+            continue;
+        int is_block = !strcasecmp(proto, "blackhole") || !strcasecmp(proto, "block");
+        int is_freedom = !strcasecmp(proto, "freedom") || !strcasecmp(proto, "direct");
+        if (!is_block && !is_freedom) {
+            NK_LOGW("outbound '%s' (protocol=%s) not supported natively, falling back to direct",
+                    tag ? tag : "-", proto);
+            continue;
+        }
+        nk_srv_outbound *ob = &cfg->outbounds[cfg->noutbounds];
+        ob->tag = tag && *tag ? nk_arena_strdup(a, tag)
+                              : nk_arena_strdup(a, is_block ? "block" : "direct");
+        ob->is_block = is_block;
+        const char *st = jstr(jo, "sendThrough");
+        if (st && *st && strcmp(st, "0.0.0.0") != 0 && strcmp(st, "::") != 0)
+            snprintf(ob->send_through, sizeof(ob->send_through), "%s", st);
+        const nk_json *ss = nk_json_get(jo, "streamSettings");
+        const nk_json *so = nk_json_get(ss, "sockopt");
+        const char *iface = jstr(so, "interface");
+        if (iface && *iface)
+            snprintf(ob->bind_iface, sizeof(ob->bind_iface), "%s", iface);
+        int mark = nk_json_int(nk_json_get(so, "mark"), 0);
+        if (mark > 0)
+            ob->fwmark = (uint32_t)mark;
+        if (!is_block && cfg->default_ob_idx < 0)
+            cfg->default_ob_idx = (int)cfg->noutbounds;
+        cfg->noutbounds++;
+    }
+
+    if (cfg->default_ob_idx < 0) {
+        nk_srv_outbound *def = &cfg->outbounds[cfg->noutbounds];
+        def->tag = nk_arena_strdup(a, "direct");
+        def->is_block = 0;
+        cfg->default_ob_idx = (int)cfg->noutbounds;
+        cfg->noutbounds++;
+    }
+}
+
+static int find_outbound_idx(const nk_srv_cfg *cfg, const char *tag)
+{
+    if (!tag || !*tag)
+        return -1;
+    for (size_t i = 0; i < cfg->noutbounds; i++) {
+        if (cfg->outbounds[i].tag && !strcasecmp(cfg->outbounds[i].tag, tag))
+            return (int)i;
+    }
+    return -1;
+}
+
+static void parse_server_routing(nk_arena *a, const nk_json *root, nk_srv_cfg *cfg)
+{
+    nk_profile *p = &cfg->route_prof;
+    p->default_action = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
     const nk_json *route = nk_json_get(root, "route");
     const nk_json *routing = nk_json_get(root, "routing");
 
@@ -252,8 +331,14 @@ static void parse_server_routing(nk_arena *a, const nk_json *root, nk_profile *p
             }
         }
         const char *fin = jstr(route, "final");
-        if (fin && (!strcasecmp(fin, "block") || !strcasecmp(fin, "reject")))
+        if (fin && (!strcasecmp(fin, "block") || !strcasecmp(fin, "reject"))) {
             p->default_action = NK_ROUTE_BLOCK;
+        } else if (fin) {
+            int oi = find_outbound_idx(cfg, fin);
+            if (oi >= 0)
+                p->default_action = cfg->outbounds[oi].is_block ? NK_ROUTE_BLOCK
+                                                                : NK_SRV_ACT_OB_BASE + oi;
+        }
     }
 
     const nk_json *lists[2] = { nk_json_get(routing, "rules"), nk_json_get(route, "rules") };
@@ -275,18 +360,28 @@ static void parse_server_routing(nk_arena *a, const nk_json *root, nk_profile *p
             const nk_json *jr = nk_json_at(lists[li], i);
             if (!jr || jr->type != NK_JSON_OBJECT)
                 continue;
-            nk_route_rule_spec sp;
-            memset(&sp, 0, sizeof(sp));
-            sp.action = NK_ROUTE_DIRECT;
-            const char *act = jstr(jr, "action");
             const char *ob = jstr(jr, "outboundTag");
             if (!ob)
                 ob = jstr(jr, "outbound");
-            if (act && (!strcasecmp(act, "reject") || !strcasecmp(act, "block")))
+            /* Skip Remnawave's internal REMNAWAVE_API routing rule */
+            if (ob && !strcmp(ob, "REMNAWAVE_API"))
+                continue;
+
+            nk_route_rule_spec sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.action = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
+            const char *act = jstr(jr, "action");
+            if (act && (!strcasecmp(act, "reject") || !strcasecmp(act, "block"))) {
                 sp.action = NK_ROUTE_BLOCK;
-            else if (ob && (!strcasecmp(ob, "block") || !strcasecmp(ob, "blackhole") ||
-                            !strcasecmp(ob, "reject")))
-                sp.action = NK_ROUTE_BLOCK;
+            } else if (ob) {
+                int oi = find_outbound_idx(cfg, ob);
+                if (oi >= 0)
+                    sp.action = cfg->outbounds[oi].is_block ? NK_ROUTE_BLOCK
+                                                            : NK_SRV_ACT_OB_BASE + oi;
+                else if (!strcasecmp(ob, "block") || !strcasecmp(ob, "blackhole") ||
+                         !strcasecmp(ob, "reject") || !strcasecmp(ob, "TORRENT_BLOCKER"))
+                    sp.action = NK_ROUTE_BLOCK;
+            }
 
             copy_str_list(a, nk_json_get(jr, "domain"), &sp.domains, &sp.ndomains);
             if (sp.ndomains == 0)
@@ -322,6 +417,13 @@ static void parse_server_routing(nk_arena *a, const nk_json *root, nk_profile *p
                 }
             }
 
+            /* Skip rules that only match protocols we don't inspect (e.g. bittorrent) so they
+             * don't accidentally turn into catch-all rules */
+            if (sp.ndomains == 0 && sp.ndomain_suffix == 0 && sp.ndomain_keyword == 0 &&
+                sp.ndomain_regex == 0 && sp.nips == 0 && sp.nrule_sets == 0 &&
+                sp.ninbound_tags == 0 && !sp.port_spec && !sp.proto_mask && !sp.ip_is_private)
+                continue;
+
             p->route_rules[p->nroute_rules++] = sp;
         }
     }
@@ -350,59 +452,96 @@ nk_srv_cfg *nk_srv_config_parse(const char *json, size_t len, const char *config
         return NULL;
     }
     cfg->arena = a;
+    cfg->stats = nk_srv_stats_new();
+    cfg->start_time_s = (int64_t)time(NULL);
     cfg->max_conns = 1024;
     cfg->idle_timeout_ms = 60000;
     cfg->handshake_timeout_ms = 10000;
 
     const nk_json *inbounds = nk_json_get(root, "inbounds");
-    if (!inbounds || inbounds->type != NK_JSON_ARRAY || inbounds->u.array.count == 0) {
-        nk_err_set(err, "config has no inbounds");
-        nk_srv_config_free(cfg);
-        return NULL;
-    }
-    cfg->inbounds = (nk_srv_inbound *)nk_arena_calloc(
-        a, inbounds->u.array.count * sizeof(nk_srv_inbound));
-    if (!cfg->inbounds) {
-        nk_err_set(err, "out of memory");
-        nk_srv_config_free(cfg);
-        return NULL;
-    }
-    for (size_t i = 0; i < inbounds->u.array.count; i++) {
-        const nk_json *ji = nk_json_at(inbounds, i);
-        if (!ji || ji->type != NK_JSON_OBJECT)
-            continue;
-        int rc = parse_inbound(a, ji, &cfg->inbounds[cfg->ninbounds], err);
-        if (rc < 0) {
+    if (inbounds && inbounds->type == NK_JSON_ARRAY && inbounds->u.array.count > 0) {
+        cfg->inbounds = (nk_srv_inbound *)nk_arena_calloc(
+            a, inbounds->u.array.count * sizeof(nk_srv_inbound));
+        if (!cfg->inbounds) {
+            nk_err_set(err, "out of memory");
             nk_srv_config_free(cfg);
             return NULL;
         }
-        if (rc == 0)
-            cfg->ninbounds++;
+        for (size_t i = 0; i < inbounds->u.array.count; i++) {
+            const nk_json *ji = nk_json_at(inbounds, i);
+            if (!ji || ji->type != NK_JSON_OBJECT)
+                continue;
+            int rc = parse_inbound(a, ji, &cfg->inbounds[cfg->ninbounds], err);
+            if (rc < 0) {
+                nk_srv_config_free(cfg);
+                return NULL;
+            }
+            if (rc == 0)
+                cfg->ninbounds++;
+        }
     }
-    if (cfg->ninbounds == 0) {
-        nk_err_set(err, "config has no supported VLESS inbounds");
-        nk_srv_config_free(cfg);
-        return NULL;
-    }
+
+    parse_server_outbounds(a, root, cfg);
 
     if (config_dir && *config_dir)
         cfg->route_prof.config_dir = nk_arena_strdup(a, config_dir);
-    parse_server_routing(a, root, &cfg->route_prof);
+    parse_server_routing(a, root, cfg);
     if (cfg->route_prof.nroute_rules > 0) {
         char rerr[256] = { 0 };
         cfg->router = nk_router_build(&cfg->route_prof, asset_dir, rerr, sizeof(rerr));
         if (!cfg->router) {
-            nk_err_set(err, "routing: %s", rerr);
-            nk_srv_config_free(cfg);
-            return NULL;
+            NK_LOGW("routing disabled (%s)", rerr);
         }
     }
 
     return cfg;
 }
 
+static char *read_all_stdin(size_t *out_len)
+{
+    size_t cap = 16384, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf)
+        return NULL;
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            if (cap >= 32u * 1024u * 1024u) {
+                free(buf);
+                return NULL;
+            }
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+        }
+        size_t n = fread(buf + len, 1, 4096, stdin);
+        len += n;
+        if (n < 4096)
+            break;
+    }
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
 nk_srv_cfg *nk_srv_config_load_file(const char *path, const char *asset_dir, nk_error *err)
 {
+    if (!strcmp(path, "stdin") || !strcmp(path, "-")) {
+        size_t got = 0;
+        char *buf = read_all_stdin(&got);
+        if (!buf || got == 0) {
+            free(buf);
+            nk_err_set(err, "empty config on stdin");
+            return NULL;
+        }
+        nk_srv_cfg *cfg = nk_srv_config_parse(buf, got, NULL, asset_dir, err);
+        free(buf);
+        return cfg;
+    }
+
     FILE *f = fopen(path, "rb");
     if (!f) {
         nk_err_set(err, "open %s: %s", path, strerror(errno));
@@ -414,7 +553,7 @@ nk_srv_cfg *nk_srv_config_load_file(const char *path, const char *asset_dir, nk_
         return NULL;
     }
     long sz = ftell(f);
-    if (sz < 0 || sz > 4 * 1024 * 1024) {
+    if (sz < 0 || sz > 32 * 1024 * 1024) {
         fclose(f);
         nk_err_set(err, "config %s too large or unreadable", path);
         return NULL;
@@ -450,7 +589,9 @@ void nk_srv_config_free(nk_srv_cfg *cfg)
         nk_srv_tls_ctx_free(cfg->inbounds[i].tls_ctx);
         nk_srv_reality_ctx_free(cfg->inbounds[i].reality_ctx);
         nk_srv_xhttp_hub_free(cfg->inbounds[i].xhttp_hub);
+        nk_srv_inbound_free_clients(&cfg->inbounds[i]);
     }
+    nk_srv_stats_free(cfg->stats);
     nk_router_free(cfg->router);
     nk_arena_free(cfg->arena);
     free(cfg);

@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "server.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* nekoserver - compact low-RAM VLESS server (REALITY, TLS, XHTTP, WS, HTTPUpgrade, gRPC) */
@@ -65,6 +67,75 @@ static int cmd_keygen(void)
     return 0;
 }
 
+static void get_peer_ip(int fd, char out[48])
+{
+    out[0] = '\0';
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0)
+        return;
+    if (ss.ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((struct sockaddr_in *)&ss)->sin_addr, out, 48);
+    } else if (ss.ss_family == AF_INET6) {
+        struct in6_addr *a6 = &((struct sockaddr_in6 *)&ss)->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+            struct in_addr a4;
+            memcpy(&a4, a6->s6_addr + 12, 4);
+            inet_ntop(AF_INET, &a4, out, 48);
+        } else {
+            inet_ntop(AF_INET6, a6, out, 48);
+        }
+    }
+}
+
+/* Consumes optional PROXY protocol v1 or v2 header when acceptProxyProtocol is enabled. */
+static int consume_proxy_protocol(int fd, char client_ip[48])
+{
+    static const uint8_t v2_sig[12] = { 0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d,
+                                        0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a };
+    uint8_t peek[16];
+    ssize_t n = recv(fd, peek, sizeof(peek), MSG_PEEK);
+    if (n < 6)
+        return 0;
+    if (n >= 16 && memcmp(peek, v2_sig, 12) == 0) {
+        uint8_t hdr[16];
+        if (nk_read_full(fd, hdr, 16) != 0)
+            return -1;
+        uint16_t alen = (uint16_t)((hdr[14] << 8) | hdr[15]);
+        if (alen > 512)
+            return -1;
+        uint8_t abuf[512];
+        if (alen > 0 && nk_read_full(fd, abuf, alen) != 0)
+            return -1;
+        uint8_t fam = hdr[13] & 0xf0u;
+        if (fam == 0x10 && alen >= 12)
+            inet_ntop(AF_INET, abuf, client_ip, 48);
+        else if (fam == 0x20 && alen >= 36)
+            inet_ntop(AF_INET6, abuf, client_ip, 48);
+        return 0;
+    }
+    if (memcmp(peek, "PROXY ", 6) == 0) {
+        char line[128];
+        size_t o = 0;
+        while (o + 1 < sizeof(line)) {
+            uint8_t c;
+            if (nk_read_full(fd, &c, 1) != 0)
+                return -1;
+            line[o++] = (char)c;
+            if (o >= 2 && line[o - 2] == '\r' && line[o - 1] == '\n') {
+                line[o - 2] = '\0';
+                char proto[16], src[48];
+                if (sscanf(line, "PROXY %15s %47s", proto, src) == 2 &&
+                    strcmp(proto, "UNKNOWN") != 0)
+                    snprintf(client_ip, 48, "%s", src);
+                return 0;
+            }
+        }
+        return -1;
+    }
+    return 0;
+}
+
 typedef struct {
     nk_srv_cfg *cfg;
     nk_srv_inbound *inb;
@@ -82,6 +153,14 @@ static void *conn_worker(void *arg)
     free(job);
 
     nk_set_nodelay(fd);
+
+    char cip[48] = { 0 };
+    get_peer_ip(fd, cip);
+    if (inb->accept_proxy_protocol && consume_proxy_protocol(fd, cip) != 0) {
+        close(fd);
+        __atomic_sub_fetch(active, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
 
     nk_srv_stream *s = NULL;
     char err[256] = { 0 };
@@ -109,6 +188,7 @@ static void *conn_worker(void *arg)
         }
     }
 
+    snprintf(s->client_ip, sizeof(s->client_ip), "%s", cip);
     nk_srv_handle_stream(cfg, inb, s, &g_stop);
     nk_srv_stream_close(s);
     __atomic_sub_fetch(active, 1, __ATOMIC_RELEASE);
@@ -184,7 +264,8 @@ static void usage(void)
 {
     fprintf(stderr,
             "Usage:\n"
-            "  nekoserver [run] -c <config.json> [-test] [--asset-dir <dir>] [--max-conns N] [-v|-q]\n"
+            "  nekoserver [run] -c <config.json|stdin> [-test] [--api-socket <unix-path>]\n"
+            "             [--asset-dir <dir>] [--max-conns N] [-v|-q]\n"
             "  nekoserver keygen | x25519\n"
             "  nekoserver version\n");
 }
@@ -195,7 +276,8 @@ int main(int argc, char **argv)
     nk_log_set_level(NK_LOG_INFO);
 
     const char *config_path = NULL;
-    const char *asset_dir = NULL;
+    const char *asset_dir = getenv("XRAY_LOCATION_ASSET");
+    const char *api_socket = getenv("NK_API_SOCKET");
     int test_only = 0;
     int max_conns = 0;
 
@@ -203,7 +285,8 @@ int main(int argc, char **argv)
     if (i < argc) {
         if (!strcmp(argv[i], "keygen") || !strcmp(argv[i], "x25519"))
             return cmd_keygen();
-        if (!strcmp(argv[i], "version") || !strcmp(argv[i], "-version") || !strcmp(argv[i], "--version")) {
+        if (!strcmp(argv[i], "version") || !strcmp(argv[i], "-version") ||
+            !strcmp(argv[i], "--version")) {
             printf("nekoserver %s\n", NK_VERSION);
             return 0;
         }
@@ -212,12 +295,19 @@ int main(int argc, char **argv)
     }
 
     for (; i < argc; i++) {
-        if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "--config")) && i + 1 < argc) {
+        if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "-config") ||
+             !strcmp(argv[i], "--config")) && i + 1 < argc) {
             config_path = argv[++i];
-        } else if ((!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test"))) {
+        } else if ((!strcmp(argv[i], "-format") || !strcmp(argv[i], "--format")) && i + 1 < argc) {
+            i++; /* ignore -format json for Xray CLI compatibility */
+        } else if (!strcmp(argv[i], "--disable-color")) {
+            /* ignore */
+        } else if (!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test")) {
             test_only = 1;
         } else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc) {
             asset_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--api-socket") && i + 1 < argc) {
+            api_socket = argv[++i];
         } else if (!strcmp(argv[i], "--max-conns") && i + 1 < argc) {
             max_conns = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "-v")) {
@@ -239,6 +329,12 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if (!asset_dir || !*asset_dir) {
+        struct stat st;
+        if (stat("/usr/local/share/xray", &st) == 0 && S_ISDIR(st.st_mode))
+            asset_dir = "/usr/local/share/xray";
+    }
+
     nk_error err;
     memset(&err, 0, sizeof(err));
     nk_srv_cfg *cfg = nk_srv_config_load_file(config_path, asset_dir, &err);
@@ -246,10 +342,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "nekoserver: %s\n", err.message[0] ? err.message : "config error");
         return 1;
     }
+    if (cfg->ninbounds == 0 && (!api_socket || !*api_socket)) {
+        fprintf(stderr, "nekoserver: config has no supported VLESS inbounds\n");
+        nk_srv_config_free(cfg);
+        return 1;
+    }
     if (max_conns > 0)
         cfg->max_conns = max_conns;
 
-    /* Initialize TLS / REALITY contexts & XHTTP session hubs */
     char ierr[256] = { 0 };
     for (size_t k = 0; k < cfg->ninbounds; k++) {
         nk_srv_inbound *inb = &cfg->inbounds[k];
@@ -279,13 +379,13 @@ int main(int argc, char **argv)
     }
 
     if (test_only) {
-        printf("Configuration OK (%zu inbound%s)\n", cfg->ninbounds,
-               cfg->ninbounds == 1 ? "" : "s");
+        printf("Configuration OK (%zu inbound%s, %zu outbound%s)\n",
+               cfg->ninbounds, cfg->ninbounds == 1 ? "" : "s",
+               cfg->noutbounds, cfg->noutbounds == 1 ? "" : "s");
         nk_srv_config_free(cfg);
         return 0;
     }
 
-    /* Bind listeners */
     for (size_t k = 0; k < cfg->ninbounds; k++) {
         nk_srv_inbound *inb = &cfg->inbounds[k];
         inb->listen_fd = nk_tcp_listen(inb->listen, inb->port, ierr, sizeof(ierr));
@@ -306,16 +406,23 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
 
     int active_conns = 0;
-    pthread_t *threads = (pthread_t *)calloc(cfg->ninbounds, sizeof(pthread_t));
-    accept_arg *args = (accept_arg *)calloc(cfg->ninbounds, sizeof(accept_arg));
-    if (!threads || !args) {
-        free(threads);
-        free(args);
-        for (size_t k = 0; k < cfg->ninbounds; k++)
-            close(cfg->inbounds[k].listen_fd);
-        nk_srv_config_free(cfg);
-        return 1;
+    cfg->active_conns_ptr = &active_conns;
+
+    pthread_t api_tid;
+    int has_api = 0;
+    if (api_socket && *api_socket) {
+        if (nk_srv_api_start(cfg, api_socket, &g_stop, &api_tid, ierr, sizeof(ierr)) != 0) {
+            fprintf(stderr, "nekoserver: %s\n", ierr);
+            for (size_t k = 0; k < cfg->ninbounds; k++)
+                close(cfg->inbounds[k].listen_fd);
+            nk_srv_config_free(cfg);
+            return 1;
+        }
+        has_api = 1;
     }
+
+    pthread_t *threads = cfg->ninbounds ? (pthread_t *)calloc(cfg->ninbounds, sizeof(pthread_t)) : NULL;
+    accept_arg *args = cfg->ninbounds ? (accept_arg *)calloc(cfg->ninbounds, sizeof(accept_arg)) : NULL;
 
     for (size_t k = 0; k < cfg->ninbounds; k++) {
         args[k].cfg = cfg;
@@ -323,8 +430,16 @@ int main(int argc, char **argv)
         args[k].active_conns = &active_conns;
         pthread_create(&threads[k], NULL, accept_loop, &args[k]);
     }
-    for (size_t k = 0; k < cfg->ninbounds; k++)
-        pthread_join(threads[k], NULL);
+    if (cfg->ninbounds == 0) {
+        while (!nk_is_stopped((const int *)&g_stop))
+            usleep(200000);
+    } else {
+        for (size_t k = 0; k < cfg->ninbounds; k++)
+            pthread_join(threads[k], NULL);
+    }
+
+    if (has_api)
+        pthread_join(api_tid, NULL);
 
     for (size_t k = 0; k < cfg->ninbounds; k++)
         close(cfg->inbounds[k].listen_fd);

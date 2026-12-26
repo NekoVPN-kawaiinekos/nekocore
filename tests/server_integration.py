@@ -180,6 +180,30 @@ def read_rss_kib(pid):
     return 0
 
 
+def unix_api_call(sock_path, method, path, body=None):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        addr = ("\0" + sock_path[1:]).encode() if sock_path.startswith("@") else sock_path
+        s.connect(addr)
+        payload = json.dumps(body).encode() if body is not None else b""
+        req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode() + payload
+        s.sendall(req)
+        raw = b""
+        while True:
+            chunk = s.recv(16384)
+            if not chunk:
+                break
+            raw += chunk
+    head, _, rbody = raw.partition(b"\r\n\r\n")
+    status = int(head.split(b"\r\n", 1)[0].split()[1])
+    return status, json.loads(rbody.decode())
+
+
 def main():
     if len(sys.argv) != 3:
         print(f"usage: {sys.argv[0]} <nekocore> <nekoserver>", file=sys.stderr)
@@ -327,11 +351,22 @@ def main():
         subprocess.check_call([server_bin, "-test", "-c", srv_cfg_path], stdout=subprocess.DEVNULL)
         print("  server -test: OK")
 
-        srv = subprocess.Popen([server_bin, "-c", srv_cfg_path])
+        api_sock = os.path.join(td, "nekoserver-api.sock")
+        srv = subprocess.Popen(
+            [server_bin, "run", "-c", "stdin", "--api-socket", api_sock],
+            stdin=subprocess.PIPE,
+        )
+        srv.stdin.write(json.dumps(srv_cfg).encode())
+        srv.stdin.close()
         try:
             for p in (p_reality, p_tls_xhttp, p_xhttp_h1, p_ws, p_hu, p_grpc):
                 wait_port(p)
             idle_rss = read_rss_kib(srv.pid)
+
+            # 2b. Verify Unix-socket Control API: sys/stats, dynamic addUser, removeUser
+            st, sys_stats = unix_api_call(api_sock, "GET", "/sys/stats")
+            assert st == 200 and sys_stats["alloc"] > 0 and sys_stats["numGoroutine"] >= 1
+            print(f"  control API /sys/stats: OK (alloc={sys_stats['alloc']/1024/1024:.2f} MiB)")
 
             # 3. Test REALITY active-probe fallback (raw non-REALITY bytes -> mock dest!)
             with socket.create_connection(("127.0.0.1", p_reality), timeout=5.0) as probe:
@@ -590,6 +625,82 @@ def main():
                 },
                 check_udp=True,
             )
+
+            # 10. Dynamic user add/remove + per-user / inbound / outbound stats via Control API
+            dyn_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            st, res = unix_api_call(
+                api_sock,
+                "POST",
+                "/handler/users/add",
+                {"users": [{"tag": "reality-xhttp", "username": "bob", "uuid": dyn_uuid}]},
+            )
+            assert st == 200 and res["added"] == 1
+            run_client_case(
+                "dynamic-user-bob",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_reality, "users": [{"id": dyn_uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x", "mode": "stream-one"},
+                        "realitySettings": {
+                            "serverName": "example.com",
+                            "publicKey": pub,
+                            "shortId": short_id,
+                        },
+                    },
+                },
+                check_udp=False,
+            )
+            st, ustats = unix_api_call(api_sock, "GET", "/stats/users?reset=true")
+            assert st == 200
+            by_user = {u["username"]: u for u in ustats["users"]}
+            assert "alice" in by_user and by_user["alice"]["uplink"] > 0 and by_user["alice"]["downlink"] > 0
+            assert "bob" in by_user and by_user["bob"]["uplink"] > 0 and by_user["bob"]["downlink"] > 0
+
+            st, istats = unix_api_call(api_sock, "GET", "/stats/inbounds")
+            assert st == 200 and any(i["inbound"] == "reality-xhttp" and i["uplink"] > 0 for i in istats["inbounds"])
+            st, ostats = unix_api_call(api_sock, "GET", "/stats/outbounds")
+            assert st == 200 and any(o["outbound"] == "direct" and o["downlink"] > 0 for o in ostats["outbounds"])
+            st, bob_ip = unix_api_call(api_sock, "GET", "/stats/online/bob")
+            assert st == 200 and "127.0.0.1" in bob_ip["ips"]
+
+            # Remove bob dynamically and verify rejection
+            st, rem = unix_api_call(
+                api_sock,
+                "POST",
+                "/handler/users/remove",
+                {"users": [{"tag": "reality-xhttp", "username": "bob"}]},
+            )
+            assert st == 200 and rem["removed"] == 1
+            run_client_case(
+                "dynamic-user-bob-removed",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [
+                            {"address": "127.0.0.1", "port": p_reality, "users": [{"id": dyn_uuid}]}
+                        ]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "xhttpSettings": {"path": "/x", "mode": "stream-one"},
+                        "realitySettings": {
+                            "serverName": "example.com",
+                            "publicKey": pub,
+                            "shortId": short_id,
+                        },
+                    },
+                },
+                expect_reject=True,
+            )
+            print("  control API (dynamic add/remove + user/inbound/outbound/online stats): OK")
 
             peak_rss = read_rss_kib(srv.pid)
             print(f"  nekoserver RSS: idle={idle_rss/1024:.2f} MiB, post-test={peak_rss/1024:.2f} MiB")

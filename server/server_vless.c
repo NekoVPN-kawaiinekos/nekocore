@@ -3,13 +3,16 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Server-side VLESS v0 request parsing, constant-time UUID authentication,
- * geo/routing policy check, and TCP/UDP direct relay. */
+/* Server-side VLESS v0 request parsing, constant-time dynamic UUID auth,
+ * multi-outbound geo/routing (freedom + SO_BINDTODEVICE/SO_MARK/sendThrough,
+ * blackhole), active connection tracking, and per-user/inbound/outbound stats. */
 
 #define VLESS_CMD_TCP 1
 #define VLESS_CMD_UDP 2
@@ -22,23 +25,27 @@ static int ct_eq16(const uint8_t a[16], const uint8_t b[16])
     return diff == 0;
 }
 
-int nk_srv_vless_auth_uuid(const nk_srv_inbound *inb, const uint8_t uuid[16],
-                           const nk_srv_client **out_client)
+int nk_srv_vless_auth_uuid(nk_srv_inbound *inb, const uint8_t uuid[16],
+                           char email_out[128])
 {
+    if (email_out)
+        email_out[0] = '\0';
     int found = 0;
-    const nk_srv_client *hit = NULL;
+    if (inb->clients_lock_init)
+        pthread_rwlock_rdlock(&inb->clients_lock);
     for (size_t i = 0; i < inb->nclients; i++) {
         if (ct_eq16(inb->clients[i].uuid, uuid)) {
             found = 1;
-            hit = &inb->clients[i];
+            if (email_out && inb->clients[i].email)
+                snprintf(email_out, 128, "%s", inb->clients[i].email);
         }
     }
-    if (out_client)
-        *out_client = hit;
+    if (inb->clients_lock_init)
+        pthread_rwlock_unlock(&inb->clients_lock);
     return found;
 }
 
-int nk_srv_vless_parse_header(const nk_srv_inbound *inb, const uint8_t *buf, size_t len,
+int nk_srv_vless_parse_header(nk_srv_inbound *inb, const uint8_t *buf, size_t len,
                               nk_srv_vless_req *req, size_t *consumed, char *err, size_t errlen)
 {
     memset(req, 0, sizeof(*req));
@@ -50,7 +57,7 @@ int nk_srv_vless_parse_header(const nk_srv_inbound *inb, const uint8_t *buf, siz
         snprintf(err, errlen, "vless: unsupported version %u", buf[0]);
         return -1;
     }
-    if (!nk_srv_vless_auth_uuid(inb, buf + 1, &req->client)) {
+    if (!nk_srv_vless_auth_uuid(inb, buf + 1, req->email)) {
         snprintf(err, errlen, "vless: unauthorized uuid");
         return -1;
     }
@@ -115,7 +122,7 @@ static int vs_read_exact(nk_srv_vstream *vs, uint8_t *buf, size_t n)
     return 0;
 }
 
-static int read_vless_header_stream(const nk_srv_inbound *inb, nk_srv_vstream *vs,
+static int read_vless_header_stream(nk_srv_inbound *inb, nk_srv_vstream *vs,
                                     nk_srv_vless_req *req, char *err, size_t errlen)
 {
     uint8_t fixed[18];
@@ -127,7 +134,7 @@ static int read_vless_header_stream(const nk_srv_inbound *inb, nk_srv_vstream *v
         snprintf(err, errlen, "vless: unsupported version %u", fixed[0]);
         return -1;
     }
-    if (!nk_srv_vless_auth_uuid(inb, fixed + 1, &req->client)) {
+    if (!nk_srv_vless_auth_uuid(inb, fixed + 1, req->email)) {
         snprintf(err, errlen, "vless: unauthorized uuid");
         return -1;
     }
@@ -173,7 +180,110 @@ static int read_vless_header_stream(const nk_srv_inbound *inb, nk_srv_vstream *v
     return 0;
 }
 
+/* Dials an upstream TCP or UDP socket honoring freedom outbound bind_iface,
+ * send_through, and fwmark. */
+static int dial_outbound(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
+                         int timeout_ms, char *err, size_t errlen)
+{
+    if (!ob || (!ob->bind_iface[0] && !ob->send_through[0] && ob->fwmark == 0)) {
+        if (is_udp)
+            return nk_udp_connect(host, port);
+        int fd = nk_tcp_connect(host, port, timeout_ms, err, errlen);
+        if (fd >= 0)
+            nk_set_nodelay(fd);
+        return fd;
+    }
+
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = is_udp ? SOCK_DGRAM : SOCK_STREAM;
+    if (getaddrinfo(host, port_s, &hints, &res) != 0 || !res) {
+        snprintf(err, errlen, "resolve %s failed", host);
+        return -1;
+    }
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0)
+            continue;
+#ifdef SO_BINDTODEVICE
+        if (ob->bind_iface[0]) {
+            if (setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, ob->bind_iface,
+                           (socklen_t)(strlen(ob->bind_iface) + 1)) != 0) {
+                NK_LOGW("outbound '%s': SO_BINDTODEVICE(%s): %s", ob->tag, ob->bind_iface,
+                        strerror(errno));
+            }
+        }
+#endif
+#ifdef SO_MARK
+        if (ob->fwmark != 0) {
+            uint32_t m = ob->fwmark;
+            (void)setsockopt(s, SOL_SOCKET, SO_MARK, &m, sizeof(m));
+        }
+#endif
+        if (ob->send_through[0]) {
+            if (ai->ai_family == AF_INET) {
+                struct sockaddr_in b4;
+                memset(&b4, 0, sizeof(b4));
+                b4.sin_family = AF_INET;
+                if (inet_pton(AF_INET, ob->send_through, &b4.sin_addr) == 1)
+                    (void)bind(s, (struct sockaddr *)&b4, sizeof(b4));
+            } else if (ai->ai_family == AF_INET6) {
+                struct sockaddr_in6 b6;
+                memset(&b6, 0, sizeof(b6));
+                b6.sin6_family = AF_INET6;
+                if (inet_pton(AF_INET6, ob->send_through, &b6.sin6_addr) == 1)
+                    (void)bind(s, (struct sockaddr *)&b6, sizeof(b6));
+            }
+        }
+
+        if (is_udp) {
+            if (connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+                fd = s;
+                break;
+            }
+            close(s);
+            continue;
+        }
+
+        nk_set_nonblock(s, 1);
+        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            nk_set_nonblock(s, 0);
+            nk_set_nodelay(s);
+            fd = s;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            struct pollfd pf = { s, POLLOUT, 0 };
+            if (poll(&pf, 1, timeout_ms > 0 ? timeout_ms : 10000) > 0) {
+                int soerr = 0;
+                socklen_t sl = sizeof(soerr);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) {
+                    nk_set_nonblock(s, 0);
+                    nk_set_nodelay(s);
+                    fd = s;
+                    break;
+                }
+            }
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (fd < 0 && !err[0])
+        snprintf(err, errlen, "connect %s:%d via %s failed", host, port, ob->tag);
+    return fd;
+}
+
 typedef struct {
+    nk_srv_cfg *cfg;
+    nk_srv_inbound *inb;
+    nk_srv_outbound *ob;
+    const char *email;
     nk_srv_vstream *vs;
     int remote_fd;
     int is_udp;
@@ -200,18 +310,40 @@ static void *relay_down_thread(void *arg)
             buf[1] = (uint8_t)((size_t)n & 0xff);
             if (rc->vs->write(rc->vs->ctx, buf, (size_t)n + 2) != 0)
                 break;
+            nk_srv_stats_add_traffic(rc->cfg->stats, rc->inb, rc->ob, rc->email, 0, (uint64_t)n);
         } else {
             ssize_t n = recv(rc->remote_fd, buf, sizeof(buf), 0);
             if (n <= 0)
                 break;
             if (rc->vs->write(rc->vs->ctx, buf, (size_t)n) != 0)
                 break;
+            nk_srv_stats_add_traffic(rc->cfg->stats, rc->inb, rc->ob, rc->email, 0, (uint64_t)n);
         }
     }
     return NULL;
 }
 
-void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
+static nk_srv_outbound *resolve_outbound(nk_srv_cfg *cfg, int act, int *is_block)
+{
+    *is_block = 0;
+    if (act == NK_ROUTE_BLOCK) {
+        *is_block = 1;
+        return NULL;
+    }
+    int idx = cfg->default_ob_idx;
+    if (act >= NK_SRV_ACT_OB_BASE && (size_t)(act - NK_SRV_ACT_OB_BASE) < cfg->noutbounds)
+        idx = act - NK_SRV_ACT_OB_BASE;
+    if (idx < 0 || (size_t)idx >= cfg->noutbounds)
+        return NULL;
+    nk_srv_outbound *ob = &cfg->outbounds[idx];
+    if (ob->is_block || ob->disabled) {
+        *is_block = 1;
+        return NULL;
+    }
+    return ob;
+}
+
+void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop)
 {
     nk_srv_vless_req req;
@@ -225,32 +357,26 @@ void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
     int is_udp = req.cmd == VLESS_CMD_UDP;
     const char *ip_str = nk_ip_is_literal(req.host) ? req.host : NULL;
 
-    /* Evaluate server-side routing rules (e.g. geoip:private -> block) */
-    if (cfg->router && nk_router_has_rules(cfg->router)) {
-        int act = nk_router_match(cfg->router, inb->tag, is_udp, req.host, ip_str, req.port);
-        if (act == NK_ROUTE_BLOCK) {
-            NK_LOGD("[%s] blocked %s %s:%d (user=%s)", inb->tag ? inb->tag : "in",
-                    is_udp ? "udp" : "tcp", req.host, req.port,
-                    req.client && req.client->email ? req.client->email : "-");
-            return;
-        }
+    int act = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
+    if (cfg->router && nk_router_has_rules(cfg->router))
+        act = nk_router_match(cfg->router, inb->tag, is_udp, req.host, ip_str, req.port);
+
+    int blocked = 0;
+    nk_srv_outbound *ob = resolve_outbound(cfg, act, &blocked);
+    if (blocked) {
+        NK_LOGD("[%s] blocked %s %s:%d (user=%s)", inb->tag ? inb->tag : "in",
+                is_udp ? "udp" : "tcp", req.host, req.port, req.email[0] ? req.email : "-");
+        return;
     }
 
-    int remote_fd;
-    if (is_udp) {
-        remote_fd = nk_udp_connect(req.host, req.port);
-    } else {
-        remote_fd = nk_tcp_connect(req.host, req.port, 10000, err, sizeof(err));
-        if (remote_fd >= 0)
-            nk_set_nodelay(remote_fd);
-    }
+    int remote_fd = dial_outbound(ob, req.host, req.port, is_udp, 10000, err, sizeof(err));
     if (remote_fd < 0) {
         NK_LOGD("[%s] dial %s %s:%d failed: %s", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, err);
         return;
     }
 
-    /* Also check resolved peer IP against routing rules (SSRF protection when client sent a domain) */
+    /* Post-resolve routing check (catches domain -> private IP SSRF) */
     if (!ip_str && cfg->router && nk_router_has_rules(cfg->router)) {
         struct sockaddr_storage peer;
         socklen_t plen = sizeof(peer);
@@ -270,18 +396,25 @@ void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
         }
     }
 
-    /* Send VLESS v0 response header (version=0, addons_len=0) */
     static const uint8_t vless_ok[2] = { 0, 0 };
     if (vs->write(vs->ctx, vless_ok, 2) != 0) {
         close(remote_fd);
         return;
     }
 
-    NK_LOGD("[%s] %s -> %s:%d (user=%s)", inb->tag ? inb->tag : "in",
-            is_udp ? "udp" : "tcp", req.host, req.port,
-            req.client && req.client->email ? req.client->email : "-");
+    NK_LOGD("[%s] %s -> %s:%d via %s (user=%s ip=%s)", inb->tag ? inb->tag : "in",
+            is_udp ? "udp" : "tcp", req.host, req.port, ob ? ob->tag : "direct",
+            req.email[0] ? req.email : "-", vs->client_ip[0] ? vs->client_ip : "-");
+
+    nk_srv_active_conn conn_node;
+    int cfd = vs->fd_hint ? vs->fd_hint(vs->ctx) : -1;
+    nk_srv_conn_register(cfg->stats, &conn_node, req.email, vs->client_ip, cfd, remote_fd);
 
     relay_down_ctx dctx;
+    dctx.cfg = cfg;
+    dctx.inb = inb;
+    dctx.ob = ob;
+    dctx.email = req.email;
     dctx.vs = vs;
     dctx.remote_fd = remote_fd;
     dctx.is_udp = is_udp;
@@ -295,11 +428,11 @@ void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
     int started = pthread_create(&dtid, &attr, relay_down_thread, &dctx) == 0;
     pthread_attr_destroy(&attr);
     if (!started) {
+        nk_srv_conn_unregister(cfg->stats, &conn_node);
         close(remote_fd);
         return;
     }
 
-    /* Pump uplink (client -> remote) on current thread */
     uint8_t buf[16384];
     if (is_udp) {
         while (!nk_is_stopped((const int *)stop)) {
@@ -315,6 +448,7 @@ void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
                 break;
             if (send(remote_fd, buf, dlen, NK_MSG_NOSIGNAL) < 0)
                 break;
+            nk_srv_stats_add_traffic(cfg->stats, inb, ob, req.email, (uint64_t)dlen, 0);
         }
     } else {
         while (!nk_is_stopped((const int *)stop)) {
@@ -323,6 +457,7 @@ void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
                 break;
             if (nk_write_all(remote_fd, buf, (size_t)n) != 0)
                 break;
+            nk_srv_stats_add_traffic(cfg->stats, inb, ob, req.email, (uint64_t)n, 0);
         }
     }
 
@@ -330,5 +465,6 @@ void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
     if (is_udp)
         shutdown(remote_fd, SHUT_RDWR);
     pthread_join(dtid, NULL);
+    nk_srv_conn_unregister(cfg->stats, &conn_node);
     close(remote_fd);
 }

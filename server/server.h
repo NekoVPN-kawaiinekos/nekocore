@@ -8,13 +8,16 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Routing action base for named server outbounds (returned verbatim by nk_router_match). */
+#define NK_SRV_ACT_OB_BASE 100
+
 /* ------------------------------------------------------------------ */
 /* Configuration model (parsed from Xray-compatible server JSON)       */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
     uint8_t uuid[16];
-    char *email;
+    char *email; /* heap-allocated, owned by inbound client table */
 } nk_srv_client;
 
 typedef struct {
@@ -25,6 +28,18 @@ typedef struct {
 typedef struct nk_srv_tls_ctx nk_srv_tls_ctx;
 typedef struct nk_srv_reality_ctx nk_srv_reality_ctx;
 typedef struct nk_srv_xhttp_hub nk_srv_xhttp_hub;
+typedef struct nk_srv_stats nk_srv_stats;
+
+typedef struct {
+    char *tag;
+    int is_block;
+    int disabled; /* removed dynamically via API */
+    char bind_iface[32];
+    char send_through[64];
+    uint32_t fwmark;
+    uint64_t uplink;
+    uint64_t downlink;
+} nk_srv_outbound;
 
 typedef struct {
     char *tag;
@@ -33,9 +48,18 @@ typedef struct {
 
     int network;  /* NK_NET_TCP | NK_NET_XHTTP | NK_NET_WS | NK_NET_HTTPUPGRADE | NK_NET_GRPC */
     int security; /* NK_SEC_NONE | NK_SEC_TLS | NK_SEC_REALITY */
+    int accept_proxy_protocol;
 
+    /* Dynamic client table (protected by clients_lock for live add/remove) */
+    pthread_rwlock_t clients_lock;
+    int clients_lock_init;
     nk_srv_client *clients;
     size_t nclients;
+    size_t clients_cap;
+
+    /* Per-inbound traffic counters (atomic) */
+    uint64_t uplink;
+    uint64_t downlink;
 
     /* Transport settings */
     char *path;
@@ -71,14 +95,36 @@ typedef struct {
     nk_srv_inbound *inbounds;
     size_t ninbounds;
 
+    nk_srv_outbound *outbounds;
+    size_t noutbounds;
+    int default_ob_idx; /* index of default freedom outbound */
+
     /* Optional routing rules (reuses src/geo.c via nk_profile fields) */
     nk_profile route_prof;
     nk_router *router;
+
+    /* Runtime stats, active connections, and control API */
+    nk_srv_stats *stats;
+    int64_t start_time_s;
+    int *active_conns_ptr;
 
     int max_conns;
     int idle_timeout_ms;
     int handshake_timeout_ms;
 } nk_srv_cfg;
+
+/* ------------------------------------------------------------------ */
+/* Active connection node (for instant drop-user / drop-ip)            */
+/* ------------------------------------------------------------------ */
+
+typedef struct nk_srv_active_conn {
+    char email[128];
+    char client_ip[48];
+    int client_fd;
+    int remote_fd;
+    struct nk_srv_active_conn *prev;
+    struct nk_srv_active_conn *next;
+} nk_srv_active_conn;
 
 /* ------------------------------------------------------------------ */
 /* Encrypted / plain transport stream (socket + optional TLS/REALITY)  */
@@ -96,6 +142,7 @@ struct nk_srv_stream {
     int fd;
     int kind;
     char alpn[32];
+    char client_ip[48];
     void *impl;
     pthread_mutex_t wlock;
     int wlock_init;
@@ -122,7 +169,8 @@ struct nk_srv_vstream {
     ssize_t (*read)(void *ctx, void *buf, size_t len);
     int (*write)(void *ctx, const void *buf, size_t len);
     void (*close)(void *ctx);
-    int (*fd_hint)(void *ctx); /* optional raw fd for fast poll, or -1 */
+    int (*fd_hint)(void *ctx); /* optional raw fd for fast poll/shutdown, or -1 */
+    char client_ip[48];
 };
 
 /* ------------------------------------------------------------------ */
@@ -134,9 +182,6 @@ void nk_srv_ed25519_pubkey(uint8_t pub[32], const uint8_t seed[32]);
 void nk_srv_ed25519_sign(uint8_t sig[64], const uint8_t *msg, size_t msglen,
                          const uint8_t seed[32], const uint8_t pub[32]);
 
-/* Builds a minimal valid DER X.509 v3 Ed25519 certificate whose SignatureValue
- * is set to sig64 (for REALITY: HMAC-SHA512(authKey, pub)). Returns DER length
- * or 0 on error. */
 size_t nk_srv_build_reality_cert(uint8_t *out, size_t cap, const uint8_t pub[32],
                                  const uint8_t sig64[64], const char *cn);
 
@@ -157,16 +202,9 @@ nk_srv_stream *nk_srv_plain_wrap(int fd);
 nk_srv_reality_ctx *nk_srv_reality_ctx_new(const nk_srv_inbound *inb, char *err, size_t errlen);
 void nk_srv_reality_ctx_free(nk_srv_reality_ctx *ctx);
 
-/* Accepts a TLS 1.3 REALITY connection.
- * Returns:
- *   1  authenticated REALITY stream stored in *out_stream
- *   0  unauthenticated probe handled via transparent fallback to dest (fd closed)
- *  -1  fatal I/O or protocol error (fd closed)
- */
 int nk_srv_reality_accept(nk_srv_reality_ctx *ctx, int fd, int timeout_ms,
                           nk_srv_stream **out_stream, char *err, size_t errlen);
 
-/* Low-level helpers exposed for unit testing. */
 int nk_srv_reality_open_session_id(const uint8_t priv[32], const uint8_t client_pub[32],
                                    const uint8_t client_random[32],
                                    const uint8_t *client_hello, size_t ch_len,
@@ -202,7 +240,6 @@ ssize_t nk_srv_h2_read(nk_srv_h2_stream *st, void *buf, size_t len);
 int nk_srv_h2_write(nk_srv_h2_stream *st, const void *buf, size_t len);
 void nk_srv_h2_finish(nk_srv_h2_stream *st, int send_grpc_trailers);
 
-/* Exposed for unit tests. */
 int nk_srv_hpack_decode_block(const uint8_t *buf, size_t len, nk_srv_http_req *req);
 
 /* ------------------------------------------------------------------ */
@@ -213,7 +250,7 @@ nk_srv_xhttp_hub *nk_srv_xhttp_hub_new(void);
 void nk_srv_xhttp_hub_free(nk_srv_xhttp_hub *hub);
 void nk_srv_xhttp_hub_reap(nk_srv_xhttp_hub *hub, int max_idle_ms);
 
-void nk_srv_handle_stream(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
+void nk_srv_handle_stream(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                           nk_srv_stream *s, volatile int *stop);
 
 /* ------------------------------------------------------------------ */
@@ -224,15 +261,37 @@ typedef struct {
     int cmd; /* 1=TCP, 2=UDP */
     char host[256];
     int port;
-    const nk_srv_client *client;
+    char email[128];
 } nk_srv_vless_req;
 
-int nk_srv_vless_auth_uuid(const nk_srv_inbound *inb, const uint8_t uuid[16],
-                           const nk_srv_client **out_client);
-int nk_srv_vless_parse_header(const nk_srv_inbound *inb, const uint8_t *buf, size_t len,
+int nk_srv_vless_auth_uuid(nk_srv_inbound *inb, const uint8_t uuid[16],
+                           char email_out[128]);
+int nk_srv_vless_parse_header(nk_srv_inbound *inb, const uint8_t *buf, size_t len,
                               nk_srv_vless_req *req, size_t *consumed, char *err, size_t errlen);
-void nk_srv_vless_serve(const nk_srv_cfg *cfg, const nk_srv_inbound *inb,
+void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop);
+
+/* ------------------------------------------------------------------ */
+/* Dynamic clients, stats, and Unix-socket control API (server_api.c)  */
+/* ------------------------------------------------------------------ */
+
+nk_srv_stats *nk_srv_stats_new(void);
+void nk_srv_stats_free(nk_srv_stats *st);
+
+int nk_srv_inbound_add_client(nk_srv_inbound *inb, const uint8_t uuid[16], const char *email);
+int nk_srv_inbound_remove_client(nk_srv_inbound *inb, const char *email);
+void nk_srv_inbound_free_clients(nk_srv_inbound *inb);
+
+void nk_srv_stats_add_traffic(nk_srv_stats *st, nk_srv_inbound *inb, nk_srv_outbound *ob,
+                              const char *email, uint64_t up, uint64_t down);
+void nk_srv_conn_register(nk_srv_stats *st, nk_srv_active_conn *node, const char *email,
+                          const char *client_ip, int client_fd, int remote_fd);
+void nk_srv_conn_unregister(nk_srv_stats *st, nk_srv_active_conn *node);
+int nk_srv_drop_user(nk_srv_stats *st, const char *email);
+int nk_srv_drop_ip(nk_srv_stats *st, const char *ip);
+
+int nk_srv_api_start(nk_srv_cfg *cfg, const char *socket_path, volatile int *stop,
+                     pthread_t *tid_out, char *err, size_t errlen);
 
 /* ------------------------------------------------------------------ */
 /* Config parser (server_config.c)                                     */

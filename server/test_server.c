@@ -101,20 +101,16 @@ static void test_reality_cert_and_session(void)
 
 static void test_vless_parse(void)
 {
-    nk_srv_client cli[1];
-    memset(cli, 0, sizeof(cli));
-    assert(nk_uuid_parse("11111111-2222-3333-4444-555555555555", cli[0].uuid) == 0);
-    cli[0].email = "alice@test";
-
     nk_srv_inbound inb;
     memset(&inb, 0, sizeof(inb));
-    inb.clients = cli;
-    inb.nclients = 1;
+    uint8_t u1[16];
+    assert(nk_uuid_parse("11111111-2222-3333-4444-555555555555", u1) == 0);
+    assert(nk_srv_inbound_add_client(&inb, u1, "alice@test") == 0);
 
     uint8_t pkt[128];
     size_t o = 0;
     pkt[o++] = 0;
-    memcpy(pkt + o, cli[0].uuid, 16);
+    memcpy(pkt + o, u1, 16);
     o += 16;
     pkt[o++] = 0; /* addons */
     pkt[o++] = 1; /* TCP */
@@ -131,11 +127,17 @@ static void test_vless_parse(void)
     assert(nk_srv_vless_parse_header(&inb, pkt, o, &req, &consumed, err, sizeof(err)) == 0);
     assert(consumed == o);
     assert(req.cmd == 1 && req.port == 443 && strcmp(req.host, "example.com") == 0);
-    assert(req.client == &cli[0]);
+    assert(strcmp(req.email, "alice@test") == 0);
 
     /* Wrong UUID must fail */
     pkt[1] ^= 0xff;
     assert(nk_srv_vless_parse_header(&inb, pkt, o, &req, &consumed, err, sizeof(err)) != 0);
+    pkt[1] ^= 0xff;
+
+    /* Dynamic remove must immediately revoke auth */
+    assert(nk_srv_inbound_remove_client(&inb, "alice@test") == 1);
+    assert(nk_srv_vless_parse_header(&inb, pkt, o, &req, &consumed, err, sizeof(err)) != 0);
+    nk_srv_inbound_free_clients(&inb);
 
     printf("  vless header parse & auth: OK\n");
 }
@@ -206,7 +208,7 @@ static void test_config_parse(void)
     assert(cfg->inbounds[0].nshort_ids == 1 && cfg->inbounds[0].short_ids[0].len == 4);
     assert(cfg->router != NULL);
     assert(nk_router_match(cfg->router, "vless-reality", 0, "blocked.test", NULL, 443) == NK_ROUTE_BLOCK);
-    assert(nk_router_match(cfg->router, "vless-reality", 0, "allowed.test", NULL, 443) == NK_ROUTE_DIRECT);
+    assert(nk_router_match(cfg->router, "vless-reality", 0, "allowed.test", NULL, 443) == NK_SRV_ACT_OB_BASE + cfg->default_ob_idx);
     nk_srv_config_free(cfg);
 
     printf("  server config + routing parse: OK\n");

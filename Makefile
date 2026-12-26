@@ -104,6 +104,8 @@ $(SERVER_BIN): $(COMMON_OBJ) $(SERVER_OBJ) $(OUT)/server/main.o
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(OUT)/server/main.o $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(TLS_LIBS) -o $@
 
+-include $(SERVER_OBJ:.o=.d) $(OUT)/server/main.d
+
 $(SERVER_TEST_BIN): server/test_server.c $(COMMON_OBJ) $(SERVER_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $< $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(TLS_LIBS) -o $@
