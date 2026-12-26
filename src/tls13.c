@@ -31,6 +31,8 @@ enum {
 
 struct nk_reality {
     int fd;
+    const nk_tcp_frag_spec *frag;
+    nk_tcp_frag_state frag_st;
     pthread_mutex_t writer;
     uint8_t client_priv[32];
     uint8_t client_pub[32];
@@ -366,7 +368,10 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
                 snprintf(err, errlen, "reality: unexpected ciphertext length");
                 return -1;
             }
-            if (nk_write_all(t->fd, wire, 5 + clen) != 0) {
+            ssize_t wr = (t->frag && t->frag->enabled)
+                             ? nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, wire, 5 + clen)
+                             : (nk_write_all(t->fd, wire, 5 + clen) == 0 ? (ssize_t)(5 + clen) : -1);
+            if (wr < 0) {
                 snprintf(err, errlen, "reality: write failed");
                 return -1;
             }
@@ -375,7 +380,10 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
             patch_u16(wire + 3, n);
             if (n)
                 memcpy(wire + 5, data, n);
-            if (nk_write_all(t->fd, wire, 5 + n) != 0) {
+            ssize_t wr = (t->frag && t->frag->enabled)
+                             ? nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, wire, 5 + n)
+                             : (nk_write_all(t->fd, wire, 5 + n) == 0 ? (ssize_t)(5 + n) : -1);
+            if (wr < 0) {
                 snprintf(err, errlen, "reality: write failed");
                 return -1;
             }
@@ -850,6 +858,7 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         return NULL;
     }
     t->fd = fd;
+    t->frag = cfg->tcp_frag;
 
     if (nk_x25519_keypair(t->client_pub, t->client_priv) != 0 ||
         nk_mlkem768_keypair(t->mlkem_ek, t->mlkem_dk) != 0) {

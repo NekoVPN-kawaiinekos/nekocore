@@ -78,6 +78,7 @@ typedef struct {
 struct nk_hy2 {
     const nk_outbound *ob;
     const char *ca_file;
+    nk_udpmask *mask;
     size_t rx_window;
     size_t tx_window;
     size_t conn_window;
@@ -312,6 +313,8 @@ static int start(nk_hy2 *c)
     s->path.local.addrlen = local;
     s->path.remote.addr = (struct sockaddr *)&s->remote;
     s->path.remote.addrlen = remote;
+    if (c->mask)
+        nk_udpmask_send_noise(c->mask, s->fd);
     ngtcp2_callbacks callbacks = {
         .client_initial = ngtcp2_crypto_client_initial_cb,
         .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
@@ -339,7 +342,10 @@ static int start(nk_hy2 *c)
     settings.initial_ts = now();
     settings.handshake_timeout = 10 * NGTCP2_SECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_BBR;
-    settings.max_tx_udp_payload_size = QUIC_TX_MTU;
+    size_t mask_oh = nk_udpmask_overhead(c->mask);
+    size_t tx_mtu = QUIC_TX_MTU > mask_oh + 1200 ? QUIC_TX_MTU - mask_oh : 1200;
+    size_t rx_mtu = QUIC_MAX_PKT > mask_oh + 1200 ? QUIC_MAX_PKT - mask_oh : 1200;
+    settings.max_tx_udp_payload_size = tx_mtu;
     settings.no_pmtud = 0;
     s->deadline = settings.initial_ts + 12 * NGTCP2_SECONDS;
     ngtcp2_transport_params params;
@@ -348,7 +354,7 @@ static int start(nk_hy2 *c)
     params.initial_max_stream_data_uni = 16384;
     params.initial_max_stream_data_bidi_local = c->rx_window;
     params.initial_max_data = c->conn_window;
-    params.max_udp_payload_size = 1500;
+    params.max_udp_payload_size = rx_mtu;
     params.max_datagram_frame_size = 16384;
     params.max_idle_timeout = 45 * NGTCP2_SECONDS;
     if (ngtcp2_conn_client_new(&s->conn, &dcid, &scid, &s->path, NGTCP2_PROTO_VER_V1,
@@ -428,12 +434,13 @@ static int accept_flow(nk_hy2 *c, const request *req)
     return 0;
 }
 
-static int receive_packets(session *s)
+static int receive_packets(nk_hy2 *c)
 {
+    session *s = &c->s;
     uint64_t ts = now();
     for (int i = 0; i < IO_BATCH; ++i) {
-        uint8_t pkt[QUIC_MAX_PKT];
-        ssize_t n = recv(s->fd, pkt, sizeof(pkt), 0);
+        uint8_t wire[2048], pkt[2048];
+        ssize_t n = recv(s->fd, wire, sizeof(wire), 0);
         if (n < 0) {
             /* An asynchronous ICMP Packet Too Big can refer to an older
              * packet. Let QUIC's loss timer retry within the handshake limit. */
@@ -441,8 +448,17 @@ static int receive_packets(session *s)
                 continue;
             return errno == EAGAIN || errno == EINTR ? 0 : -1;
         }
+        const uint8_t *payload = wire;
+        size_t plen = (size_t)n;
+        if (c->mask) {
+            ssize_t dec = nk_udpmask_decode(c->mask, wire, (size_t)n, pkt, sizeof(pkt));
+            if (dec <= 0)
+                continue;
+            payload = pkt;
+            plen = (size_t)dec;
+        }
         ngtcp2_pkt_info pi = { 0 };
-        int rc = ngtcp2_conn_read_pkt(s->conn, &s->path, &pi, pkt, (size_t)n, ts);
+        int rc = ngtcp2_conn_read_pkt(s->conn, &s->path, &pi, payload, plen, ts);
         if (rc) {
             NK_LOGW("hy2: QUIC receive %s (TLS alert %u)", ngtcp2_strerror(rc),
                     (unsigned)ngtcp2_conn_get_tls_alert(s->conn));
@@ -565,12 +581,14 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, size_t cap, uint64_t ts
 static int transmit(nk_hy2 *c)
 {
     uint64_t ts = now();
+    size_t mask_oh = nk_udpmask_overhead(c->mask);
     size_t max_pkt = ngtcp2_conn_get_max_tx_udp_payload_size(c->s.conn);
-    if (max_pkt > QUIC_MAX_PKT || !max_pkt)
-        max_pkt = QUIC_TX_MTU;
+    size_t limit = QUIC_MAX_PKT > mask_oh ? QUIC_MAX_PKT - mask_oh : QUIC_TX_MTU;
+    if (max_pkt > limit || !max_pkt)
+        max_pkt = QUIC_TX_MTU > mask_oh + 1200 ? QUIC_TX_MTU - mask_oh : 1200;
     int sent = 0;
     for (; sent < IO_BATCH; ++sent) {
-        uint8_t pkt[QUIC_MAX_PKT];
+        uint8_t pkt[QUIC_MAX_PKT], wire[2048];
         ngtcp2_ssize n = next_packet(c, pkt, max_pkt, ts);
         if (n < 0) {
             NK_LOGW("hy2: QUIC send %s", ngtcp2_strerror((int)n));
@@ -578,7 +596,16 @@ static int transmit(nk_hy2 *c)
         }
         if (!n)
             break;
-        if (send(c->s.fd, pkt, n, NK_MSG_NOSIGNAL) != n && errno != EAGAIN && errno != EINTR)
+        const uint8_t *out = pkt;
+        ssize_t outlen = (ssize_t)n;
+        if (c->mask) {
+            outlen = nk_udpmask_encode(c->mask, pkt, (size_t)n, wire, sizeof(wire));
+            if (outlen <= 0)
+                return -1;
+            out = wire;
+        }
+        if (send(c->s.fd, out, (size_t)outlen, NK_MSG_NOSIGNAL) != outlen && errno != EAGAIN &&
+            errno != EINTR)
             return -1;
     }
     if (sent == IO_BATCH)
@@ -692,7 +719,7 @@ static int tick(nk_hy2 *c)
     }
     if (!s->conn)
         return 0;
-    if (p[1].revents && receive_packets(s))
+    if (p[1].revents && receive_packets(c))
         return -1;
     uint64_t ts = now();
     if ((s->state != READY && ts >= s->deadline) ||
@@ -728,6 +755,13 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
         return NULL;
     c->ob = ob;
     c->ca_file = ca_file;
+    if (ob->nudp_masks > 0) {
+        c->mask = nk_udpmask_new(ob->udp_masks, ob->nudp_masks);
+        if (!c->mask) {
+            free(c);
+            return NULL;
+        }
+    }
     int low_mem = max_conns > 0 && max_conns <= 16;
     c->rx_window = low_mem ? LOW_WINDOW : NORM_RX_WINDOW;
     c->tx_window = low_mem ? INIT_RX_BUF : NORM_TX_WINDOW;
@@ -739,6 +773,7 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
     for (unsigned i = 0; i < FLOW_COUNT; ++i)
         c->slots[i].req.fd = -1;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, c->control)) {
+        nk_udpmask_free(c->mask);
         free(c);
         return NULL;
     }
@@ -750,6 +785,7 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
     if (rc) {
         close(c->control[0]);
         close(c->control[1]);
+        nk_udpmask_free(c->mask);
         free(c);
         return NULL;
     }
@@ -769,6 +805,7 @@ void nk_hy2_free(nk_hy2 *c)
     pthread_join(c->thread, NULL);
     close(c->control[0]);
     close(c->control[1]);
+    nk_udpmask_free(c->mask);
     free(c);
 }
 

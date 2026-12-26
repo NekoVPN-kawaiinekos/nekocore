@@ -356,6 +356,233 @@ static int hy2_valid(nk_outbound *ob)
     return 1;
 }
 
+static int hex_decode_arena(nk_arena *a, const char *hex, uint8_t **out, size_t *outlen)
+{
+    size_t n = strlen(hex);
+    if (n & 1u)
+        return -1;
+    uint8_t *buf = (uint8_t *)nk_arena_alloc(a, n / 2 + 1);
+    if (!buf)
+        return -1;
+    for (size_t i = 0; i < n; i += 2) {
+        int hi = hex[i] >= '0' && hex[i] <= '9' ? hex[i] - '0'
+                 : (hex[i] | 32) >= 'a' && (hex[i] | 32) <= 'f' ? (hex[i] | 32) - 'a' + 10
+                                                                : -1;
+        int lo = hex[i + 1] >= '0' && hex[i + 1] <= '9' ? hex[i + 1] - '0'
+                 : (hex[i + 1] | 32) >= 'a' && (hex[i + 1] | 32) <= 'f' ? (hex[i + 1] | 32) - 'a' + 10
+                                                                        : -1;
+        if (hi < 0 || lo < 0)
+            return -1;
+        buf[i / 2] = (uint8_t)((hi << 4) | lo);
+    }
+    *out = buf;
+    *outlen = n / 2;
+    return 0;
+}
+
+static int push_udp_mask(nk_outbound *ob, nk_arena *a, const nk_udp_mask_spec *spec)
+{
+    nk_udp_mask_spec *arr =
+        (nk_udp_mask_spec *)nk_arena_alloc(a, (ob->nudp_masks + 1) * sizeof(*arr));
+    if (!arr)
+        return -1;
+    if (ob->nudp_masks)
+        memcpy(arr, ob->udp_masks, ob->nudp_masks * sizeof(*arr));
+    arr[ob->nudp_masks++] = *spec;
+    ob->udp_masks = arr;
+    return 0;
+}
+
+static int parse_noise_mask(nk_udp_mask_spec *spec, nk_arena *a, const nk_json *st)
+{
+    if (!st || st->type != NK_JSON_OBJECT)
+        return 0;
+    if (jstr(st, "script"))
+        return -1; /* Lua noise scripts unsupported */
+    jrange(nk_json_get(st, "reset"), &spec->reset_min, &spec->reset_max);
+    const nk_json *arr = nk_json_get(st, "noise");
+    if (!arr || arr->type != NK_JSON_ARRAY || !arr->u.array.count)
+        return 0;
+    nk_noise_item *items =
+        (nk_noise_item *)nk_arena_calloc(a, arr->u.array.count * sizeof(*items));
+    if (!items)
+        return -1;
+    for (size_t i = 0; i < arr->u.array.count; i++) {
+        const nk_json *it = nk_json_at(arr, i);
+        if (!it || it->type != NK_JSON_OBJECT)
+            return -1;
+        nk_noise_item *dst = &items[i];
+        dst->range_min = 0;
+        dst->range_max = 255;
+        jrange(nk_json_get(it, "rand"), &dst->rand_min, &dst->rand_max);
+        const nk_json *rr = nk_json_get(it, "randRange");
+        if (rr) {
+            jrange(rr, &dst->range_min, &dst->range_max);
+            if (dst->range_min < 0 || dst->range_max > 255 || dst->range_min > dst->range_max)
+                return -1;
+        }
+        jrange(nk_json_get(it, "delay"), &dst->delay_min, &dst->delay_max);
+        const char *nt = jstr(it, "type");
+        const nk_json *pkt = nk_json_get(it, "packet");
+        if (pkt && pkt->type == NK_JSON_STRING) {
+            const char *ps = pkt->u.string.ptr;
+            size_t plen = pkt->u.string.len;
+            if (!nt || !strcasecmp(nt, "str")) {
+                dst->packet = (uint8_t *)nk_arena_strndup(a, ps, plen);
+                dst->packet_len = plen;
+            } else if (!strcasecmp(nt, "hex")) {
+                if (hex_decode_arena(a, ps, &dst->packet, &dst->packet_len) != 0)
+                    return -1;
+            } else if (!strcasecmp(nt, "base64")) {
+                char *dec = NULL;
+                size_t dlen = 0;
+                if (nk_base64_decode(a, ps, plen, &dec, &dlen) != 0)
+                    return -1;
+                dst->packet = (uint8_t *)dec;
+                dst->packet_len = dlen;
+            } else if (!strcasecmp(nt, "rand")) {
+                /* rand type ignores packet */
+            } else {
+                return -1;
+            }
+        }
+    }
+    spec->noise = items;
+    spec->nnoise = arr->u.array.count;
+    return 0;
+}
+
+static int parse_finalmask_udp(nk_outbound *ob, nk_arena *a, const nk_json *fm)
+{
+    const nk_json *udp = nk_json_get(fm, "udp");
+    if (!udp || udp->type == NK_JSON_NULL)
+        return 0;
+    if (udp->type != NK_JSON_ARRAY)
+        return -1;
+    for (size_t i = 0; i < udp->u.array.count; i++) {
+        const nk_json *m = nk_json_at(udp, i);
+        if (!m || m->type != NK_JSON_OBJECT)
+            return -1;
+        const char *type = jstr(m, "type");
+        const nk_json *st = nk_json_get(m, "settings");
+        if (!type || !*type)
+            return -1;
+        nk_udp_mask_spec spec;
+        memset(&spec, 0, sizeof(spec));
+        if (!strcasecmp(type, "salamander")) {
+            const char *pw = jstr(st, "password");
+            int pmin = 0, pmax = 0;
+            jrange(nk_json_get(st, "packetSize"), &pmin, &pmax);
+            if (!pw || strlen(pw) < 4 || pmax > 0)
+                return -1; /* gecko packetSize fragmentation unsupported */
+            spec.type = NK_UDP_MASK_SALAMANDER;
+            spec.password = nk_arena_strdup(a, pw);
+        } else if (!strcasecmp(type, "mkcp-legacy")) {
+            const char *hdr = jstr(st, "header");
+            const char *val = jstr(st, "value");
+            if (!hdr || !*hdr) {
+                if (!val || !*val) {
+                    spec.type = NK_UDP_MASK_MKCP_ORIG;
+                } else {
+                    spec.type = NK_UDP_MASK_MKCP_AES128GCM;
+                    spec.password = nk_arena_strdup(a, val);
+                }
+            } else if (!strcasecmp(hdr, "dns")) {
+                spec.type = NK_UDP_MASK_HEADER_DNS;
+                spec.domain = nk_arena_strdup(a, val && *val ? val : "www.baidu.com");
+            } else if (!strcasecmp(hdr, "dtls")) {
+                spec.type = NK_UDP_MASK_HEADER_DTLS;
+            } else if (!strcasecmp(hdr, "srtp")) {
+                spec.type = NK_UDP_MASK_HEADER_SRTP;
+            } else if (!strcasecmp(hdr, "utp")) {
+                spec.type = NK_UDP_MASK_HEADER_UTP;
+            } else if (!strcasecmp(hdr, "wechat") || !strcasecmp(hdr, "wechat-video")) {
+                spec.type = NK_UDP_MASK_HEADER_WECHAT;
+            } else if (!strcasecmp(hdr, "wireguard")) {
+                spec.type = NK_UDP_MASK_HEADER_WG;
+            } else {
+                return -1;
+            }
+        } else if (!strcasecmp(type, "mkcp-original")) {
+            spec.type = NK_UDP_MASK_MKCP_ORIG;
+        } else if (!strcasecmp(type, "mkcp-aes128gcm")) {
+            const char *pw = jstr(st, "password");
+            if (!pw)
+                pw = jstr(st, "value");
+            spec.type = NK_UDP_MASK_MKCP_AES128GCM;
+            spec.password = nk_arena_strdup(a, pw ? pw : "");
+        } else if (!strcasecmp(type, "header-dns")) {
+            const char *dom = jstr(st, "domain");
+            if (!dom)
+                dom = jstr(st, "value");
+            spec.type = NK_UDP_MASK_HEADER_DNS;
+            spec.domain = nk_arena_strdup(a, dom && *dom ? dom : "www.baidu.com");
+        } else if (!strcasecmp(type, "header-dtls")) {
+            spec.type = NK_UDP_MASK_HEADER_DTLS;
+        } else if (!strcasecmp(type, "header-srtp")) {
+            spec.type = NK_UDP_MASK_HEADER_SRTP;
+        } else if (!strcasecmp(type, "header-utp")) {
+            spec.type = NK_UDP_MASK_HEADER_UTP;
+        } else if (!strcasecmp(type, "header-wechat")) {
+            spec.type = NK_UDP_MASK_HEADER_WECHAT;
+        } else if (!strcasecmp(type, "header-wireguard")) {
+            spec.type = NK_UDP_MASK_HEADER_WG;
+        } else if (!strcasecmp(type, "noise")) {
+            spec.type = NK_UDP_MASK_NOISE;
+            if (parse_noise_mask(&spec, a, st) != 0)
+                return -1;
+        } else {
+            return -1;
+        }
+        if (push_udp_mask(ob, a, &spec) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int parse_finalmask_tcp(nk_outbound *ob, const nk_json *fm)
+{
+    const nk_json *tcp = nk_json_get(fm, "tcp");
+    if (!tcp || tcp->type == NK_JSON_NULL)
+        return 0;
+    if (tcp->type != NK_JSON_ARRAY)
+        return -1;
+    for (size_t i = 0; i < tcp->u.array.count; i++) {
+        const nk_json *m = nk_json_at(tcp, i);
+        if (!m || m->type != NK_JSON_OBJECT)
+            return -1;
+        const char *type = jstr(m, "type");
+        const nk_json *st = nk_json_get(m, "settings");
+        if (!type || !*type)
+            return -1;
+        if (!strcasecmp(type, "fragment")) {
+            nk_tcp_frag_spec *f = &ob->tcp_frag;
+            memset(f, 0, sizeof(*f));
+            f->enabled = 1;
+            const char *pkts = jstr(st, "packets");
+            if (pkts && !strcasecmp(pkts, "tlshello")) {
+                f->tlshello = 1;
+            } else if (pkts && *pkts) {
+                jrange(nk_json_get(st, "packets"), &f->packets_from, &f->packets_to);
+            }
+            const nk_json *lens = nk_json_get(st, "lengths");
+            if (lens && lens->type == NK_JSON_ARRAY && lens->u.array.count)
+                jrange(nk_json_at(lens, 0), &f->len_from, &f->len_to);
+            else
+                jrange(nk_json_get(st, "length"), &f->len_from, &f->len_to);
+            const nk_json *dels = nk_json_get(st, "delays");
+            if (dels && dels->type == NK_JSON_ARRAY && dels->u.array.count)
+                jrange(nk_json_at(dels, 0), &f->delay_from, &f->delay_to);
+            else
+                jrange(nk_json_get(st, "delay"), &f->delay_from, &f->delay_to);
+            jrange(nk_json_get(st, "maxSplit"), &f->max_split_from, &f->max_split_to);
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
 {
     const nk_json *settings = nk_json_get(o, "settings");
@@ -367,9 +594,8 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
     if (!sec || strcmp(sec, "tls") || !is_hy2(net) ||
         nk_json_int(nk_json_get(settings, "version"), 2) != 2 ||
         nk_json_int(nk_json_get(hs, "version"), 2) != 2 ||
-        nk_json_bool(nk_json_get(ts, "allowInsecure"), 0) || nk_json_get(hs, "obfs") ||
-        nk_json_get(ts, "pinnedPeerCertSha256") ||
-        nk_json_get(nk_json_get(ss, "finalmask"), "udp"))
+        nk_json_bool(nk_json_get(ts, "allowInsecure"), 0) ||
+        nk_json_get(ts, "pinnedPeerCertSha256"))
         return -1;
     memset(ob, 0, sizeof(*ob));
     ob->tag = jstr_dup(a, o, "tag");
@@ -379,6 +605,33 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
     ob->port = nk_json_int(nk_json_get(settings, "port"), 443);
     ob->auth = jstr_dup(a, hs, "auth");
     ob->sni = jstr_dup(a, ts, "serverName");
+
+    /* Hysteria 2 obfs (salamander) */
+    const nk_json *obfs = nk_json_get(hs, "obfs");
+    if (obfs && obfs->type != NK_JSON_NULL) {
+        const char *otype = NULL, *opw = NULL;
+        if (obfs->type == NK_JSON_OBJECT) {
+            otype = jstr(obfs, "type");
+            const nk_json *sal = nk_json_get(obfs, "salamander");
+            opw = jstr(sal, "password");
+            if (!opw)
+                opw = jstr(obfs, "password");
+        } else if (obfs->type == NK_JSON_STRING) {
+            otype = obfs->u.string.ptr;
+            opw = jstr(hs, "obfsPassword");
+        }
+        if (!otype || strcasecmp(otype, "salamander") || !opw || strlen(opw) < 4)
+            return -1;
+        nk_udp_mask_spec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.type = NK_UDP_MASK_SALAMANDER;
+        spec.password = nk_arena_strdup(a, opw);
+        if (push_udp_mask(ob, a, &spec) != 0)
+            return -1;
+    }
+
+    if (parse_finalmask_udp(ob, a, nk_json_get(ss, "finalmask")) != 0)
+        return -1;
     return hy2_valid(ob) ? 0 : -1;
 }
 
@@ -411,6 +664,12 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     const char *net = jstr(ss, "network");
     if (net && !strcmp(net, "xhttp"))
         ob->network = NK_NET_XHTTP;
+    else if (net && !strcmp(net, "ws"))
+        ob->network = NK_NET_WS;
+    else if (net && !strcmp(net, "httpupgrade"))
+        ob->network = NK_NET_HTTPUPGRADE;
+    else if (net && !strcmp(net, "grpc"))
+        ob->network = NK_NET_GRPC;
     else
         ob->network = NK_NET_TCP;
 
@@ -441,7 +700,36 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         ob->alpn = json_join_alpn(a, nk_json_get(rs, "alpn"));
     }
 
-    parse_xhttp(ob, a, nk_json_get(ss, "xhttpSettings"), err);
+    if (ob->network == NK_NET_XHTTP) {
+        parse_xhttp(ob, a, nk_json_get(ss, "xhttpSettings"), err);
+    } else if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
+        const nk_json *ws = nk_json_get(ss, ob->network == NK_NET_WS ? "wsSettings"
+                                                                     : "httpupgradeSettings");
+        if (ws && ws->type == NK_JSON_OBJECT) {
+            ob->xp_path = jstr_dup(a, ws, "path");
+            ob->xp_host = jstr_dup(a, ws, "host");
+            const nk_json *hdrs = nk_json_get(ws, "headers");
+            if (hdrs && hdrs->type == NK_JSON_OBJECT) {
+                merge_headers(ob, a, hdrs);
+                if (!ob->xp_host) {
+                    const char *hh = jstr(hdrs, "Host");
+                    if (!hh)
+                        hh = jstr(hdrs, "host");
+                    if (hh)
+                        ob->xp_host = nk_arena_strdup(a, hh);
+                }
+            }
+        }
+    } else if (ob->network == NK_NET_GRPC) {
+        const nk_json *gs = nk_json_get(ss, "grpcSettings");
+        if (gs && gs->type == NK_JSON_OBJECT) {
+            ob->grpc_service = jstr_dup(a, gs, "serviceName");
+            ob->grpc_authority = jstr_dup(a, gs, "authority");
+            ob->grpc_multi = nk_json_bool(nk_json_get(gs, "multiMode"), 0);
+        }
+    }
+    if (parse_finalmask_tcp(ob, nk_json_get(ss, "finalmask")) != 0)
+        return -1;
     outbound_defaults(ob);
     return 0;
 }
@@ -562,10 +850,23 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
     ob->port = u.port;
     if (is_hy2(scheme)) {
         const char *insecure = query_get(a, u.query, "insecure");
+        const char *obfs = query_get(a, u.query, "obfs");
+        const char *obfs_pw = query_get(a, u.query, "obfs-password");
         ob->auth = nk_uri_userinfo(a, u.userinfo);
-        if (query_get(a, u.query, "obfs") || query_get(a, u.query, "pinSHA256") ||
-            (insecure && strcmp(insecure, "0") && strcmp(insecure, "false")) ||
-            !hy2_valid(ob))
+        if (query_get(a, u.query, "pinSHA256") ||
+            (insecure && strcmp(insecure, "0") && strcmp(insecure, "false")))
+            return -1;
+        if (obfs && *obfs) {
+            if (strcasecmp(obfs, "salamander") || !obfs_pw || strlen(obfs_pw) < 4)
+                return -1;
+            nk_udp_mask_spec spec;
+            memset(&spec, 0, sizeof(spec));
+            spec.type = NK_UDP_MASK_SALAMANDER;
+            spec.password = (char *)obfs_pw;
+            if (push_udp_mask(ob, a, &spec) != 0)
+                return -1;
+        }
+        if (!hy2_valid(ob))
             return -1;
         ob->sni = query_get(a, u.query, "sni");
         goto append;
@@ -582,10 +883,21 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
     ob->r_pubkey = query_get(a, u.query, "pbk");
     ob->r_shortid = query_get(a, u.query, "sid");
     ob->r_spiderx = query_get(a, u.query, "spx");
+    ob->grpc_service = query_get(a, u.query, "serviceName");
+    ob->grpc_authority = query_get(a, u.query, "authority");
 
     char *type = query_get(a, u.query, "type");
     if (type && !strcmp(type, "tcp"))
         ob->network = NK_NET_TCP;
+    else if (type && !strcmp(type, "ws"))
+        ob->network = NK_NET_WS;
+    else if (type && !strcmp(type, "httpupgrade"))
+        ob->network = NK_NET_HTTPUPGRADE;
+    else if (type && !strcmp(type, "grpc")) {
+        ob->network = NK_NET_GRPC;
+        if (ob->xp_mode && !strcmp(ob->xp_mode, "multi"))
+            ob->grpc_multi = 1;
+    }
 
     char *sec = query_get(a, u.query, "security");
     if (sec && !strcmp(sec, "reality"))

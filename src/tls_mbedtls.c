@@ -32,6 +32,8 @@ struct nk_tls_impl {
     mbedtls_ssl_config conf;
     mbedtls_x509_crt ca;
     int fd;
+    const nk_tcp_frag_spec *frag;
+    nk_tcp_frag_state frag_st;
     const char *alpn[8];
     char alpn_buf[8][32];
     int alpn_count;
@@ -223,9 +225,9 @@ mbedtls_x509_crt *nk_mbed_system_ca(void)
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
-    int fd = *(int *)ctx;
+    nk_tls_impl *t = (nk_tls_impl *)ctx;
     for (;;) {
-        ssize_t n = send(fd, buf, len, NK_MSG_NOSIGNAL);
+        ssize_t n = nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, buf, len);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -239,9 +241,9 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 
 static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
-    int fd = *(int *)ctx;
+    nk_tls_impl *t = (nk_tls_impl *)ctx;
     for (;;) {
-        ssize_t n = recv(fd, buf, len, 0);
+        ssize_t n = recv(t->fd, buf, len, 0);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -276,6 +278,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         return NULL;
     }
     t->fd = fd;
+    t->frag = cfg->tcp_frag;
     mbedtls_ssl_init(&t->ssl);
     mbedtls_ssl_config_init(&t->conf);
     mbedtls_x509_crt_init(&t->ca);
@@ -366,7 +369,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         }
     }
 #endif
-    mbedtls_ssl_set_bio(&t->ssl, &t->fd, bio_send, bio_recv, NULL);
+    mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
 
     for (;;) {
         rc = mbedtls_ssl_handshake(&t->ssl);

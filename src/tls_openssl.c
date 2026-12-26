@@ -1,17 +1,79 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
+#include <errno.h>
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 struct nk_tls_impl {
     SSL *ssl;
     SSL_CTX *ctx;
     int owns_ctx;
+    int fd;
+    const nk_tcp_frag_spec *frag;
+    nk_tcp_frag_state frag_st;
     char cache_key[320];
 };
+
+static BIO_METHOD *g_frag_bio_meth;
+
+static int ossl_frag_write(BIO *b, const char *buf, int len)
+{
+    nk_tls_impl *t = (nk_tls_impl *)BIO_get_data(b);
+    if (!t || len <= 0)
+        return 0;
+    BIO_clear_retry_flags(b);
+    ssize_t n = nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, buf, (size_t)len);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            BIO_set_retry_write(b);
+        return -1;
+    }
+    return (int)n;
+}
+
+static int ossl_frag_read(BIO *b, char *buf, int len)
+{
+    nk_tls_impl *t = (nk_tls_impl *)BIO_get_data(b);
+    if (!t || len <= 0)
+        return 0;
+    BIO_clear_retry_flags(b);
+    ssize_t n = recv(t->fd, buf, (size_t)len, 0);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            BIO_set_retry_read(b);
+        return -1;
+    }
+    return (int)n;
+}
+
+static long ossl_frag_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    (void)b;
+    (void)num;
+    (void)ptr;
+    if (cmd == BIO_CTRL_FLUSH)
+        return 1;
+    return 0;
+}
+
+static BIO_METHOD *frag_bio_method(void)
+{
+    if (!g_frag_bio_meth) {
+        BIO_METHOD *m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "nk_frag");
+        if (m) {
+            BIO_meth_set_write(m, ossl_frag_write);
+            BIO_meth_set_read(m, ossl_frag_read);
+            BIO_meth_set_ctrl(m, ossl_frag_ctrl);
+            g_frag_bio_meth = m;
+        }
+    }
+    return g_frag_bio_meth;
+}
 
 #define NK_SESS_CACHE_CAP 8
 #define NK_SESS_PER_KEY 4
@@ -184,7 +246,21 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         }
         SSL_set_alpn_protos(t->ssl, wire, (unsigned)o);
     }
-    SSL_set_fd(t->ssl, fd);
+    t->fd = fd;
+    t->frag = cfg->tcp_frag;
+    if (t->frag && t->frag->enabled) {
+        BIO_METHOD *bm = frag_bio_method();
+        BIO *bio = bm ? BIO_new(bm) : NULL;
+        if (!bio) {
+            tls_error(err, errlen, "BIO_new");
+            goto fail;
+        }
+        BIO_set_data(bio, t);
+        BIO_set_init(bio, 1);
+        SSL_set_bio(t->ssl, bio, bio);
+    } else {
+        SSL_set_fd(t->ssl, fd);
+    }
     if (cfg->sni && *cfg->sni)
         SSL_set_tlsext_host_name(t->ssl, cfg->sni);
     if (cfg->verify && cfg->sni && *cfg->sni) {

@@ -81,9 +81,11 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     const nk_outbound *ob = rt->ob;
     p->tls.hy2 = rt->hy2;
     p->tls.h2mux = rt->h2mux;
+    p->tls.tcp_frag = ob->tcp_frag.enabled ? &ob->tcp_frag : NULL;
     p->tls.sni = ob->sni && *ob->sni ? ob->sni
                  : ob->xp_host && *ob->xp_host ? ob->xp_host
-                                              : ob->addr;
+                 : ob->grpc_authority && *ob->grpc_authority ? ob->grpc_authority
+                                                             : ob->addr;
     if (ob->security == NK_SEC_REALITY) {
         size_t plen = 0;
         if (!ob->r_pubkey || strspn(ob->r_pubkey, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != 43 ||
@@ -113,12 +115,20 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
         p->tls.reality_shortid = p->sid;
         p->tls.reality_shortid_len = p->sid_len;
     }
-    nk_xhttp_opts xo;
-    nk_xhttp_resolve(ob, &xo);
-    p->h2 = ob->security == NK_SEC_REALITY ||
-            (!rt->http1 && ob->security != NK_SEC_NONE &&
-             (xo.mode == NK_MODE_STREAM_ONE || (ob->alpn && strstr(ob->alpn, "h2"))));
-    p->tls.alpn = p->h2 ? "h2" : "http/1.1";
+    if (ob->network == NK_NET_GRPC) {
+        p->h2 = 1;
+        p->tls.alpn = "h2";
+    } else if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
+        p->h2 = 0;
+        p->tls.alpn = "http/1.1";
+    } else {
+        nk_xhttp_opts xo;
+        nk_xhttp_resolve(ob, &xo);
+        p->h2 = ob->security == NK_SEC_REALITY ||
+                (!rt->http1 && ob->security != NK_SEC_NONE &&
+                 (xo.mode == NK_MODE_STREAM_ONE || (ob->alpn && strstr(ob->alpn, "h2"))));
+        p->tls.alpn = p->h2 ? "h2" : "http/1.1";
+    }
     p->tls.verify = !(rt->insecure || ob->allow_insecure);
     p->tls.ca_file = rt->ca_file;
     return 0;
@@ -688,6 +698,12 @@ static int udp_bind(int tcp_fd, char *err, size_t errlen)
     return fd;
 }
 
+static int net_supported(int net)
+{
+    return net == NK_NET_XHTTP || net == NK_NET_HY2 || net == NK_NET_WS ||
+           net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC;
+}
+
 nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *err)
 {
     if (!cfg || !cfg->nprofiles) {
@@ -722,7 +738,7 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         }
     } else {
         for (size_t i = 0; i < p->nout; i++) {
-            if (p->outbounds[i].network == NK_NET_XHTTP || p->outbounds[i].network == NK_NET_HY2) {
+            if (net_supported(p->outbounds[i].network)) {
                 pick = &p->outbounds[i];
                 break;
             }
@@ -734,16 +750,19 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         nk_err_set(err, "profile %d has no usable outbound", pid);
         return NULL;
     }
-    if (pick->network != NK_NET_XHTTP && pick->network != NK_NET_HY2) {
+    if (!net_supported(pick->network)) {
         nk_err_set(err, "outbound '%s': unsupported transport", pick->tag);
         return NULL;
     }
     nk_xhttp_opts xo;
-    nk_xhttp_resolve(pick, &xo);
-    if (xo.mode == NK_MODE_STREAM_ONE &&
-        (pick->security == NK_SEC_NONE || opts->http1)) {
-        nk_err_set(err, "stream-one requires TLS or REALITY with HTTP/2");
-        return NULL;
+    memset(&xo, 0, sizeof(xo));
+    if (pick->network == NK_NET_XHTTP) {
+        nk_xhttp_resolve(pick, &xo);
+        if (xo.mode == NK_MODE_STREAM_ONE &&
+            (pick->security == NK_SEC_NONE || opts->http1)) {
+            nk_err_set(err, "stream-one requires TLS or REALITY with HTTP/2");
+            return NULL;
+        }
     }
 
     nk_runtime *rt = (nk_runtime *)calloc(1, sizeof(*rt));

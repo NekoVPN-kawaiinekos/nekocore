@@ -137,6 +137,22 @@ typedef struct nk_reality nk_reality;
 typedef struct nk_hy2 nk_hy2;
 typedef struct nk_h2mux nk_h2mux;
 typedef struct nk_h2mux_stream nk_h2mux_stream;
+typedef struct nk_udpmask nk_udpmask;
+typedef struct nk_ws nk_ws;
+typedef struct nk_grpc nk_grpc;
+
+typedef struct {
+    int enabled;
+    int tlshello;
+    int packets_from, packets_to;
+    int len_from, len_to;
+    int delay_from, delay_to;
+    int max_split_from, max_split_to;
+} nk_tcp_frag_spec;
+
+typedef struct {
+    uint64_t writes;
+} nk_tcp_frag_state;
 
 typedef struct {
     const char *sni;
@@ -146,6 +162,7 @@ typedef struct {
     const uint8_t *reality_pubkey; /* 32 bytes, enables REALITY when set */
     const uint8_t *reality_shortid;
     size_t reality_shortid_len;
+    const nk_tcp_frag_spec *tcp_frag;
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
 } nk_tls_cfg;
@@ -256,8 +273,42 @@ void nk_h2_drain(nk_hconn *c);
 enum {
     NK_NET_TCP = 0,
     NK_NET_XHTTP,
-    NK_NET_HY2
+    NK_NET_HY2,
+    NK_NET_WS,
+    NK_NET_HTTPUPGRADE,
+    NK_NET_GRPC
 };
+
+enum {
+    NK_UDP_MASK_NONE = 0,
+    NK_UDP_MASK_SALAMANDER,
+    NK_UDP_MASK_MKCP_ORIG,
+    NK_UDP_MASK_MKCP_AES128GCM,
+    NK_UDP_MASK_HEADER_DNS,
+    NK_UDP_MASK_HEADER_DTLS,
+    NK_UDP_MASK_HEADER_SRTP,
+    NK_UDP_MASK_HEADER_UTP,
+    NK_UDP_MASK_HEADER_WECHAT,
+    NK_UDP_MASK_HEADER_WG,
+    NK_UDP_MASK_NOISE
+};
+
+typedef struct {
+    int rand_min, rand_max;
+    int range_min, range_max;
+    uint8_t *packet;
+    size_t packet_len;
+    int delay_min, delay_max;
+} nk_noise_item;
+
+typedef struct {
+    int type;
+    char *password;
+    char *domain;
+    nk_noise_item *noise;
+    size_t nnoise;
+    int reset_min, reset_max;
+} nk_udp_mask_spec;
 
 enum {
     NK_SEC_NONE = 0,
@@ -324,6 +375,17 @@ struct nk_outbound {
     char *r_pubkey;
     char *r_shortid;
     char *r_spiderx;
+
+    /* ws / httpupgrade / grpc */
+    int ws_ed;
+    char *grpc_service;
+    char *grpc_authority;
+    int grpc_multi;
+
+    /* finalmask */
+    nk_udp_mask_spec *udp_masks;
+    size_t nudp_masks;
+    nk_tcp_frag_spec tcp_frag;
 };
 
 enum {
@@ -426,6 +488,37 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns);
 void nk_hy2_stop(nk_hy2 *client);
 void nk_hy2_free(nk_hy2 *client);
 int nk_hy2_open(nk_hy2 *client, const char *host, int port, int udp);
+
+/* Finalmask: BLAKE2b-256, UDP packet mask pipeline, TCP fragmenter (finalmask.c) */
+void nk_blake2b256(const void *data, size_t len, uint8_t out[32]);
+nk_udpmask *nk_udpmask_new(const nk_udp_mask_spec *specs, size_t count);
+void nk_udpmask_free(nk_udpmask *m);
+size_t nk_udpmask_overhead(const nk_udpmask *m);
+void nk_udpmask_send_noise(nk_udpmask *m, int fd);
+ssize_t nk_udpmask_encode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_t *out,
+                          size_t outcap);
+ssize_t nk_udpmask_decode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_t *out,
+                          size_t outcap);
+ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec *spec,
+                          const void *buf, size_t len);
+
+/* WebSocket & HTTPUpgrade VLESS transport (ws.c) */
+nk_ws *nk_ws_new(const nk_outbound *ob, const nk_tls_cfg *tls);
+void nk_ws_free(nk_ws *w);
+int nk_ws_open(nk_ws *w, char *err, size_t errlen);
+int nk_ws_begin_down(nk_ws *w, char *err, size_t errlen);
+int nk_ws_fd(const nk_ws *w);
+ssize_t nk_ws_read(nk_ws *w, void *buf, size_t len);
+int nk_ws_write(nk_ws *w, const void *data, size_t len, char *err, size_t errlen);
+
+/* gRPC over HTTP/2 VLESS transport (grpc.c) */
+nk_grpc *nk_grpc_new(const nk_outbound *ob, const nk_tls_cfg *tls);
+void nk_grpc_free(nk_grpc *g);
+int nk_grpc_open(nk_grpc *g, char *err, size_t errlen);
+int nk_grpc_begin_down(nk_grpc *g, char *err, size_t errlen);
+int nk_grpc_fd(const nk_grpc *g);
+ssize_t nk_grpc_read(nk_grpc *g, void *buf, size_t len);
+int nk_grpc_write(nk_grpc *g, const void *data, size_t len, char *err, size_t errlen);
 
 /* Destination stream shared by local listeners and the TUN adapter. */
 typedef struct nk_link nk_link;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
+#include <unistd.h>
 #ifdef NK_HY2
 #include "hy2_wire.h"
 #endif
@@ -247,6 +248,199 @@ int main(void)
         CHECK(ob->up_method == NULL && !strcmp(opts.method, "POST"));
         nk_config_free(bcfg);
     }
+
+    /* RFC 7693 BLAKE2b-256 test vectors */
+    {
+        static const uint8_t want_empty[32] = {
+            0x0e, 0x57, 0x51, 0xc0, 0x26, 0xe5, 0x43, 0xb2, 0xe8, 0xab, 0x2e, 0xb0, 0x60, 0x99,
+            0xda, 0xa1, 0xd1, 0xe5, 0xdf, 0x47, 0x77, 0x8f, 0x77, 0x87, 0xfa, 0xab, 0x45, 0xcd,
+            0xf1, 0x2f, 0xe3, 0xa8
+        };
+        static const uint8_t want_abc[32] = {
+            0xbd, 0xdd, 0x81, 0x3c, 0x63, 0x42, 0x39, 0x72, 0x31, 0x71, 0xef, 0x3f, 0xee, 0x98,
+            0x57, 0x9b, 0x94, 0x96, 0x4e, 0x3b, 0xb1, 0xcb, 0x3e, 0x42, 0x72, 0x62, 0xc8, 0xc0,
+            0x68, 0xd5, 0x23, 0x19
+        };
+        uint8_t digest[32];
+        nk_blake2b256("", 0, digest);
+        CHECK(memcmp(digest, want_empty, 32) == 0);
+        nk_blake2b256("abc", 3, digest);
+        CHECK(memcmp(digest, want_abc, 32) == 0);
+    }
+
+    /* Chained UDP finalmask roundtrip: salamander + mkcp-original + mkcp-aes128gcm + headers */
+    {
+        nk_udp_mask_spec specs[8];
+        memset(specs, 0, sizeof(specs));
+        specs[0].type = NK_UDP_MASK_SALAMANDER;
+        specs[0].password = (char *)"salamander-secret";
+        specs[1].type = NK_UDP_MASK_MKCP_ORIG;
+        specs[2].type = NK_UDP_MASK_MKCP_AES128GCM;
+        specs[2].password = (char *)"gcm-seed";
+        specs[3].type = NK_UDP_MASK_HEADER_DNS;
+        specs[3].domain = (char *)"dns.example.com";
+        specs[4].type = NK_UDP_MASK_HEADER_DTLS;
+        specs[5].type = NK_UDP_MASK_HEADER_SRTP;
+        specs[6].type = NK_UDP_MASK_HEADER_UTP;
+        specs[7].type = NK_UDP_MASK_HEADER_WG;
+
+        nk_udpmask *m = nk_udpmask_new(specs, 8);
+        CHECK(m != NULL);
+        if (m) {
+            const uint8_t plain[] = "hello QUIC finalmask world!";
+            uint8_t wire[512], dec[512];
+            ssize_t wlen = nk_udpmask_encode(m, plain, sizeof(plain), wire, sizeof(wire));
+            CHECK(wlen > (ssize_t)sizeof(plain));
+            CHECK((size_t)wlen == sizeof(plain) + nk_udpmask_overhead(m));
+            ssize_t dlen = nk_udpmask_decode(m, wire, (size_t)wlen, dec, sizeof(dec));
+            CHECK(dlen == (ssize_t)sizeof(plain) && memcmp(dec, plain, sizeof(plain)) == 0);
+            wire[wlen - 1] ^= 0xff;
+            CHECK(nk_udpmask_decode(m, wire, (size_t)wlen, dec, sizeof(dec)) < 0);
+            nk_udpmask_free(m);
+        }
+        nk_udp_mask_spec bad_sal = { 0 };
+        bad_sal.type = NK_UDP_MASK_SALAMANDER;
+        bad_sal.password = (char *)"123";
+        CHECK(nk_udpmask_new(&bad_sal, 1) == NULL);
+    }
+
+    /* TCP fragment finalmask (tlshello) */
+    {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        uint8_t hello[5 + 30];
+        hello[0] = 22;
+        hello[1] = 3;
+        hello[2] = 1;
+        hello[3] = 0;
+        hello[4] = 30;
+        for (int i = 0; i < 30; i++)
+            hello[5 + i] = (uint8_t)(i + 1);
+        nk_tcp_frag_spec fspec = { 0 };
+        fspec.enabled = 1;
+        fspec.tlshello = 1;
+        fspec.len_from = 7;
+        fspec.len_to = 7;
+        nk_tcp_frag_state fst = { 0 };
+        CHECK(nk_tcp_frag_write(pair[0], &fst, &fspec, hello, sizeof(hello)) ==
+              (ssize_t)sizeof(hello));
+        close(pair[0]);
+        uint8_t reasm[64];
+        size_t rpos = 0;
+        int records = 0;
+        for (;;) {
+            uint8_t rh[5];
+            if (nk_read_full(pair[1], rh, 5) != 0)
+                break;
+            CHECK(rh[0] == 22 && rh[1] == 3 && rh[2] == 1);
+            size_t rl = ((size_t)rh[3] << 8) | rh[4];
+            CHECK(rl > 0 && rpos + rl <= sizeof(reasm));
+            CHECK(nk_read_full(pair[1], reasm + rpos, rl) == 0);
+            rpos += rl;
+            records++;
+        }
+        close(pair[1]);
+        CHECK(records == 5 && rpos == 30 && memcmp(reasm, hello + 5, 30) == 0);
+    }
+
+    /* WS, HTTPUpgrade, gRPC, and TCP fragment config parsing */
+    {
+        const char *transports =
+            "{\"outbounds\":["
+            "{\"tag\":\"ws-out\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
+            "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]},"
+            "\"streamSettings\":{\"network\":\"ws\",\"security\":\"tls\","
+            "\"tlsSettings\":{\"serverName\":\"ws.example.com\"},"
+            "\"wsSettings\":{\"path\":\"/ws?ed=2048\",\"headers\":{\"Host\":\"cdn.ws.test\",\"X-Test\":\"1\"}},"
+            "\"finalmask\":{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"10-20\",\"delay\":\"0-0\"}}]}}},"
+            "{\"tag\":\"hu-out\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
+            "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]},"
+            "\"streamSettings\":{\"network\":\"httpupgrade\",\"security\":\"tls\","
+            "\"httpupgradeSettings\":{\"path\":\"/up\",\"host\":\"hu.example.com\"}}},"
+            "{\"tag\":\"grpc-out\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
+            "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]},"
+            "\"streamSettings\":{\"network\":\"grpc\",\"security\":\"tls\","
+            "\"grpcSettings\":{\"serviceName\":\"mygun\",\"authority\":\"g.example.com\",\"multiMode\":true}}}"
+            "]}";
+        memset(&err, 0, sizeof(err));
+        nk_config *tcfg = nk_config_load_string(transports, strlen(transports), &err);
+        CHECK(tcfg != NULL && nk_config_outbound_count(tcfg, 0) == 3);
+        if (tcfg && nk_config_outbound_count(tcfg, 0) == 3) {
+            nk_outbound *ws = &tcfg->profiles[0].outbounds[0];
+            nk_outbound *hu = &tcfg->profiles[0].outbounds[1];
+            nk_outbound *gr = &tcfg->profiles[0].outbounds[2];
+            CHECK(ws->network == NK_NET_WS && !strcmp(ws->xp_host, "cdn.ws.test") &&
+                  !strcmp(ws->xp_path, "/ws?ed=2048"));
+            CHECK(ws->tcp_frag.enabled && ws->tcp_frag.tlshello && ws->tcp_frag.len_from == 10 &&
+                  ws->tcp_frag.len_to == 20);
+            CHECK(hu->network == NK_NET_HTTPUPGRADE && !strcmp(hu->xp_host, "hu.example.com") &&
+                  !strcmp(hu->xp_path, "/up"));
+            CHECK(gr->network == NK_NET_GRPC && !strcmp(gr->grpc_service, "mygun") &&
+                  !strcmp(gr->grpc_authority, "g.example.com") && gr->grpc_multi == 1);
+            nk_config_free(tcfg);
+        }
+    }
+
+    /* Share links for ws, httpupgrade, grpc */
+    {
+        const char *vlinks =
+            "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@1.2.3.4:443?type=ws&security=tls&host=ws.test&path=%2Fchat#WS\n"
+            "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@1.2.3.4:443?type=httpupgrade&security=tls&host=hu.test&path=%2Fup#HU\n"
+            "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@1.2.3.4:443?type=grpc&security=tls&serviceName=svc&mode=multi#GRPC\n";
+        memset(&err, 0, sizeof(err));
+        nk_config *vcfg = nk_config_load_string(vlinks, strlen(vlinks), &err);
+        CHECK(vcfg != NULL && nk_config_outbound_count(vcfg, 0) == 3);
+        if (vcfg && nk_config_outbound_count(vcfg, 0) == 3) {
+            CHECK(vcfg->profiles[0].outbounds[0].network == NK_NET_WS);
+            CHECK(vcfg->profiles[0].outbounds[1].network == NK_NET_HTTPUPGRADE);
+            CHECK(vcfg->profiles[0].outbounds[2].network == NK_NET_GRPC &&
+                  vcfg->profiles[0].outbounds[2].grpc_multi == 1 &&
+                  !strcmp(vcfg->profiles[0].outbounds[2].grpc_service, "svc"));
+            nk_config_free(vcfg);
+        }
+    }
+
+#ifdef NK_HY2
+    /* Hysteria 2 Salamander obfs & finalmask.udp parsing */
+    {
+        const char *hsal =
+            "hy2://pass@1.2.3.4:443/?obfs=salamander&obfs-password=mysecret&sni=hy.test#Sal\n"
+            "hy2://pass@1.2.3.4:443/?obfs=salamander&obfs-password=123#TooShort\n";
+        memset(&err, 0, sizeof(err));
+        nk_config *hcfg = nk_config_load_string(hsal, strlen(hsal), &err);
+        CHECK(hcfg != NULL && nk_config_outbound_count(hcfg, 0) == 1);
+        if (hcfg && nk_config_outbound_count(hcfg, 0) == 1) {
+            nk_outbound *ob = &hcfg->profiles[0].outbounds[0];
+            CHECK(ob->nudp_masks == 1 && ob->udp_masks[0].type == NK_UDP_MASK_SALAMANDER &&
+                  !strcmp(ob->udp_masks[0].password, "mysecret"));
+            nk_config_free(hcfg);
+        }
+        const char *hjson =
+            "{\"outbounds\":[{\"tag\":\"hy-fm\",\"protocol\":\"hysteria\","
+            "\"settings\":{\"version\":2,\"address\":\"1.2.3.4\",\"port\":443},"
+            "\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\","
+            "\"hysteriaSettings\":{\"version\":2,\"auth\":\"secret\"},"
+            "\"tlsSettings\":{\"serverName\":\"hy.test\"},"
+            "\"finalmask\":{\"udp\":["
+            "{\"type\":\"salamander\",\"settings\":{\"password\":\"salamander-pw\"}},"
+            "{\"type\":\"mkcp-legacy\",\"settings\":{\"header\":\"dns\",\"value\":\"cdn.test\"}},"
+            "{\"type\":\"noise\",\"settings\":{\"noise\":[{\"rand\":\"16-32\",\"delay\":\"0-0\"}]}}"
+            "]}}}]}";
+        memset(&err, 0, sizeof(err));
+        nk_config *jcfg = nk_config_load_string(hjson, strlen(hjson), &err);
+        CHECK(jcfg != NULL && nk_config_outbound_count(jcfg, 0) == 1);
+        if (jcfg && nk_config_outbound_count(jcfg, 0) == 1) {
+            nk_outbound *ob = &jcfg->profiles[0].outbounds[0];
+            CHECK(ob->nudp_masks == 3 && ob->udp_masks[0].type == NK_UDP_MASK_SALAMANDER &&
+                  ob->udp_masks[1].type == NK_UDP_MASK_HEADER_DNS &&
+                  ob->udp_masks[2].type == NK_UDP_MASK_NOISE && ob->udp_masks[2].nnoise == 1);
+            nk_config_free(jcfg);
+        }
+    }
+#endif
 
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
