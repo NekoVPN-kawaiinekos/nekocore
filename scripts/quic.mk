@@ -1,13 +1,23 @@
 # SPDX-License-Identifier: MPL-2.0
 # Run after prepare-quic.sh. Only the QPACK codec is needed from nghttp3.
+TLS ?= mbedtls
 QPACK := balloc buf conv debug err gaptr idtr ksl map mem objalloc pq qpack \
          qpack_huffman qpack_huffman_data range rcbuf ringbuf str unreachable vec
-SOURCES := $(wildcard $(Q)/ngtcp2/lib/*.c) $(Q)/ngtcp2/crypto/shared.c \
-           $(Q)/picotls_adapter.c $(Q)/picotls/lib/picotls.c $(Q)/picotls/lib/hpke.c $(Q)/picotls/lib/mbedtls.c \
+ifeq ($(TLS),openssl)
+CRYPTO_SOURCES := $(Q)/ngtcp2/crypto/shared.c $(Q)/ngtcp2/crypto/ossl/ossl.c
+else
+CRYPTO_SOURCES := $(Q)/ngtcp2/crypto/shared.c $(Q)/picotls_adapter.c \
+                  $(Q)/picotls/lib/picotls.c $(Q)/picotls/lib/hpke.c $(Q)/picotls/lib/mbedtls.c
+endif
+SOURCES := $(wildcard $(Q)/ngtcp2/lib/*.c) $(CRYPTO_SOURCES) \
            $(QPACK:%=$(Q)/nghttp3/lib/nghttp3_%.c)
 OBJECTS := $(SOURCES:%.c=%.o)
 ifneq ($(filter -Os -Oz,$(CFLAGS)),)
+ifeq ($(TLS),mbedtls)
 $(Q)/picotls/lib/mbedtls.o $(Q)/ngtcp2/lib/ngtcp2_pkt.o: private override CFLAGS += -O2
+else
+$(Q)/ngtcp2/lib/ngtcp2_pkt.o: private override CFLAGS += -O2
+endif
 endif
 $(Q)/libquic.a: $(OBJECTS)
 	rm -f $@

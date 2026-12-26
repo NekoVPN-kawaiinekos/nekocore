@@ -214,6 +214,57 @@ static void test_config_parse(void)
     printf("  server config + routing parse: OK\n");
 }
 
+static void test_hy2_auth_and_config(void)
+{
+    nk_srv_inbound inb;
+    memset(&inb, 0, sizeof(inb));
+    pthread_rwlock_init(&inb.clients_lock, NULL);
+    inb.clients_lock_init = 1;
+    inb.protocol = NK_SRV_PROTO_HY2;
+
+    assert(nk_srv_inbound_add_auth_client(&inb, "hy2-secret-1", "alice@test") == 0);
+    assert(nk_srv_inbound_add_auth_client(&inb, "hy2-secret-2", "bob@test") == 0);
+    char email[128] = { 0 };
+    assert(nk_srv_hy2_auth(&inb, "hy2-secret-1", email) == 1);
+    assert(strcmp(email, "alice@test") == 0);
+    assert(nk_srv_hy2_auth(&inb, "hy2-secret-wrong", email) == 0);
+    assert(nk_srv_inbound_remove_client(&inb, "alice@test") == 1);
+    assert(nk_srv_hy2_auth(&inb, "hy2-secret-1", email) == 0);
+    assert(nk_srv_hy2_auth(&inb, "hy2-secret-2", email) == 1);
+    nk_srv_inbound_free_clients(&inb);
+
+#ifdef NK_HY2
+    static const char hy2_json[] =
+        "{"
+        "  \"inbounds\": [{"
+        "    \"tag\": \"HY2_MAIN_AM\","
+        "    \"listen\": \"0.0.0.0\","
+        "    \"port\": 443,"
+        "    \"protocol\": \"hysteria\","
+        "    \"settings\": {\"version\": 2, \"clients\": [{\"auth\": \"p1\", \"email\": \"u1\"}]},"
+        "    \"streamSettings\": {"
+        "      \"network\": \"hysteria\","
+        "      \"security\": \"tls\","
+        "      \"finalmask\": {\"quicParams\": {\"congestion\": \"bbr\"}},"
+        "      \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"c.pem\", \"keyFile\": \"k.pem\"}]}"
+        "    }"
+        "  }]"
+        "}";
+    nk_error err;
+    memset(&err, 0, sizeof(err));
+    nk_srv_cfg *cfg = nk_srv_config_parse(hy2_json, sizeof(hy2_json) - 1, NULL, NULL, &err);
+    assert(cfg != NULL);
+    assert(cfg->ninbounds == 1);
+    assert(cfg->inbounds[0].protocol == NK_SRV_PROTO_HY2);
+    assert(cfg->inbounds[0].port == 443);
+    assert(nk_srv_hy2_auth(&cfg->inbounds[0], "p1", email) == 1);
+    assert(strcmp(email, "u1") == 0);
+    nk_srv_config_free(cfg);
+#endif
+
+    printf("  hysteria2 auth + config parse: OK\n");
+}
+
 int main(void)
 {
     test_ed25519_rfc8032();
@@ -221,6 +272,7 @@ int main(void)
     test_vless_parse();
     test_hpack_decode();
     test_config_parse();
+    test_hy2_auth_and_config();
     printf("All server unit tests passed!\n");
     return 0;
 }

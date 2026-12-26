@@ -260,6 +260,13 @@ static void *accept_loop(void *arg)
     return NULL;
 }
 
+static void *hy2_loop(void *arg)
+{
+    accept_arg *aa = (accept_arg *)arg;
+    nk_srv_hy2_serve(aa->cfg, aa->inb, aa->active_conns, &g_stop);
+    return NULL;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -353,6 +360,15 @@ int main(int argc, char **argv)
     char ierr[256] = { 0 };
     for (size_t k = 0; k < cfg->ninbounds; k++) {
         nk_srv_inbound *inb = &cfg->inbounds[k];
+        if (inb->protocol == NK_SRV_PROTO_HY2) {
+            inb->hy2_ctx = nk_srv_hy2_ctx_new(inb, ierr, sizeof(ierr));
+            if (!inb->hy2_ctx) {
+                fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
+                nk_srv_config_free(cfg);
+                return 1;
+            }
+            continue;
+        }
         if (inb->security == NK_SEC_REALITY) {
             inb->reality_ctx = nk_srv_reality_ctx_new(inb, ierr, sizeof(ierr));
             if (!inb->reality_ctx) {
@@ -388,12 +404,19 @@ int main(int argc, char **argv)
 
     for (size_t k = 0; k < cfg->ninbounds; k++) {
         nk_srv_inbound *inb = &cfg->inbounds[k];
+        if (inb->protocol == NK_SRV_PROTO_HY2) {
+            NK_LOGI("[%s] listening udp %s:%d (hysteria2/quic/tls, %zu client%s)", inb->tag,
+                    inb->listen, inb->port, inb->nclients, inb->nclients == 1 ? "" : "s");
+            continue;
+        }
         inb->listen_fd = nk_tcp_listen(inb->listen, inb->port, ierr, sizeof(ierr));
         if (inb->listen_fd < 0) {
             fprintf(stderr, "nekoserver: [%s] listen %s:%d: %s\n", inb->tag, inb->listen,
                     inb->port, ierr);
-            for (size_t j = 0; j < k; j++)
-                close(cfg->inbounds[j].listen_fd);
+            for (size_t j = 0; j < k; j++) {
+                if (cfg->inbounds[j].listen_fd >= 0)
+                    close(cfg->inbounds[j].listen_fd);
+            }
             nk_srv_config_free(cfg);
             return 1;
         }
@@ -428,7 +451,9 @@ int main(int argc, char **argv)
         args[k].cfg = cfg;
         args[k].inb = &cfg->inbounds[k];
         args[k].active_conns = &active_conns;
-        pthread_create(&threads[k], NULL, accept_loop, &args[k]);
+        pthread_create(&threads[k], NULL,
+                       cfg->inbounds[k].protocol == NK_SRV_PROTO_HY2 ? hy2_loop : accept_loop,
+                       &args[k]);
     }
     if (cfg->ninbounds == 0) {
         while (!nk_is_stopped((const int *)&g_stop))
@@ -441,8 +466,10 @@ int main(int argc, char **argv)
     if (has_api)
         pthread_join(api_tid, NULL);
 
-    for (size_t k = 0; k < cfg->ninbounds; k++)
-        close(cfg->inbounds[k].listen_fd);
+    for (size_t k = 0; k < cfg->ninbounds; k++) {
+        if (cfg->inbounds[k].listen_fd >= 0)
+            close(cfg->inbounds[k].listen_fd);
+    }
     free(threads);
     free(args);
     nk_srv_config_free(cfg);

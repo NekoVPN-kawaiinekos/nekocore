@@ -203,6 +203,8 @@ int nk_srv_drop_user(nk_srv_stats *st, const char *email)
     pthread_mutex_lock(&st->mu);
     for (nk_srv_active_conn *c = st->conns_head; c; c = c->next) {
         if (!strcmp(c->email, email)) {
+            if (c->drop_flag)
+                __atomic_store_n(c->drop_flag, 1, __ATOMIC_RELEASE);
             if (c->remote_fd >= 0)
                 shutdown(c->remote_fd, SHUT_RDWR);
             if (c->client_fd >= 0)
@@ -222,6 +224,8 @@ int nk_srv_drop_ip(nk_srv_stats *st, const char *ip)
     pthread_mutex_lock(&st->mu);
     for (nk_srv_active_conn *c = st->conns_head; c; c = c->next) {
         if (!strcmp(c->client_ip, ip)) {
+            if (c->drop_flag)
+                __atomic_store_n(c->drop_flag, 1, __ATOMIC_RELEASE);
             if (c->remote_fd >= 0)
                 shutdown(c->remote_fd, SHUT_RDWR);
             if (c->client_fd >= 0)
@@ -272,8 +276,66 @@ int nk_srv_inbound_add_client(nk_srv_inbound *inb, const uint8_t uuid[16], const
         inb->clients = nc;
         inb->clients_cap = ncap;
     }
+    memset(&inb->clients[inb->nclients], 0, sizeof(nk_srv_client));
     memcpy(inb->clients[inb->nclients].uuid, uuid, 16);
     inb->clients[inb->nclients].email = (email && *email) ? strdup(email) : NULL;
+    inb->nclients++;
+
+    if (inb->clients_lock_init)
+        pthread_rwlock_unlock(&inb->clients_lock);
+    return 0;
+}
+
+int nk_srv_inbound_add_auth_client(nk_srv_inbound *inb, const char *auth, const char *email)
+{
+    if (!inb || !auth || !*auth)
+        return -1;
+    if (inb->clients_lock_init)
+        pthread_rwlock_wrlock(&inb->clients_lock);
+
+    for (size_t i = 0; i < inb->nclients; i++) {
+        int same_email = email && *email && inb->clients[i].email &&
+                         !strcmp(inb->clients[i].email, email);
+        int same_auth = inb->clients[i].auth && !strcmp(inb->clients[i].auth, auth);
+        if (same_email || same_auth) {
+            char *na = strdup(auth);
+            if (!na) {
+                if (inb->clients_lock_init)
+                    pthread_rwlock_unlock(&inb->clients_lock);
+                return -1;
+            }
+            free(inb->clients[i].auth);
+            inb->clients[i].auth = na;
+            if (email && *email) {
+                free(inb->clients[i].email);
+                inb->clients[i].email = strdup(email);
+            }
+            if (inb->clients_lock_init)
+                pthread_rwlock_unlock(&inb->clients_lock);
+            return 0;
+        }
+    }
+
+    if (inb->nclients == inb->clients_cap) {
+        size_t ncap = inb->clients_cap ? inb->clients_cap * 2 : 16;
+        nk_srv_client *nc = (nk_srv_client *)realloc(inb->clients, ncap * sizeof(*nc));
+        if (!nc) {
+            if (inb->clients_lock_init)
+                pthread_rwlock_unlock(&inb->clients_lock);
+            return -1;
+        }
+        inb->clients = nc;
+        inb->clients_cap = ncap;
+    }
+    memset(&inb->clients[inb->nclients], 0, sizeof(nk_srv_client));
+    inb->clients[inb->nclients].auth = strdup(auth);
+    inb->clients[inb->nclients].email = (email && *email) ? strdup(email) : NULL;
+    if (!inb->clients[inb->nclients].auth) {
+        free(inb->clients[inb->nclients].email);
+        if (inb->clients_lock_init)
+            pthread_rwlock_unlock(&inb->clients_lock);
+        return -1;
+    }
     inb->nclients++;
 
     if (inb->clients_lock_init)
@@ -291,6 +353,7 @@ int nk_srv_inbound_remove_client(nk_srv_inbound *inb, const char *email)
 
     for (size_t i = 0; i < inb->nclients; ) {
         if (inb->clients[i].email && !strcmp(inb->clients[i].email, email)) {
+            free(inb->clients[i].auth);
             free(inb->clients[i].email);
             inb->clients[i] = inb->clients[inb->nclients - 1];
             inb->nclients--;
@@ -309,8 +372,10 @@ void nk_srv_inbound_free_clients(nk_srv_inbound *inb)
 {
     if (!inb)
         return;
-    for (size_t i = 0; i < inb->nclients; i++)
+    for (size_t i = 0; i < inb->nclients; i++) {
+        free(inb->clients[i].auth);
         free(inb->clients[i].email);
+    }
     free(inb->clients);
     inb->clients = NULL;
     inb->nclients = inb->clients_cap = 0;
@@ -685,16 +750,30 @@ static void api_handle_request(nk_srv_cfg *cfg, int fd)
                 const char *tag = nk_json_string(nk_json_get(it, "tag"), NULL);
                 const char *uname = nk_json_string(nk_json_get(it, "username"), NULL);
                 const char *uuid_s = nk_json_string(nk_json_get(it, "uuid"), NULL);
-                uint8_t uuid[16];
+                const char *auth_s = nk_json_string(nk_json_get(it, "auth"), NULL);
+                if (!auth_s || !*auth_s)
+                    auth_s = nk_json_string(nk_json_get(it, "password"), NULL);
+                if (!auth_s || !*auth_s)
+                    auth_s = uuid_s;
                 nk_srv_inbound *inb = find_inbound(cfg, tag);
-                if (!inb || !uuid_s || nk_uuid_parse(uuid_s, uuid) != 0) {
+                if (!inb) {
                     failed++;
                     continue;
                 }
-                if (nk_srv_inbound_add_client(inb, uuid, uname) == 0)
-                    added++;
-                else
-                    failed++;
+                if (inb->protocol == NK_SRV_PROTO_HY2) {
+                    if (!auth_s || !*auth_s ||
+                        nk_srv_inbound_add_auth_client(inb, auth_s, uname) != 0)
+                        failed++;
+                    else
+                        added++;
+                } else {
+                    uint8_t uuid[16];
+                    if (!uuid_s || nk_uuid_parse(uuid_s, uuid) != 0 ||
+                        nk_srv_inbound_add_client(inb, uuid, uname) != 0)
+                        failed++;
+                    else
+                        added++;
+                }
             }
         }
         nk_arena_free(ja);

@@ -15,8 +15,14 @@
 /* Configuration model (parsed from Xray-compatible server JSON)       */
 /* ------------------------------------------------------------------ */
 
+enum {
+    NK_SRV_PROTO_VLESS = 0,
+    NK_SRV_PROTO_HY2 = 1
+};
+
 typedef struct {
     uint8_t uuid[16];
+    char *auth;  /* heap-allocated auth secret (Hysteria 2), optional */
     char *email; /* heap-allocated, owned by inbound client table */
 } nk_srv_client;
 
@@ -28,6 +34,7 @@ typedef struct {
 typedef struct nk_srv_tls_ctx nk_srv_tls_ctx;
 typedef struct nk_srv_reality_ctx nk_srv_reality_ctx;
 typedef struct nk_srv_xhttp_hub nk_srv_xhttp_hub;
+typedef struct nk_srv_hy2_ctx nk_srv_hy2_ctx;
 typedef struct nk_srv_stats nk_srv_stats;
 
 typedef struct {
@@ -46,6 +53,7 @@ typedef struct {
     char *listen;
     int port;
 
+    int protocol; /* NK_SRV_PROTO_VLESS | NK_SRV_PROTO_HY2 */
     int network;  /* NK_NET_TCP | NK_NET_XHTTP | NK_NET_WS | NK_NET_HTTPUPGRADE | NK_NET_GRPC */
     int security; /* NK_SEC_NONE | NK_SEC_TLS | NK_SEC_REALITY */
     int accept_proxy_protocol;
@@ -83,11 +91,15 @@ typedef struct {
     size_t nshort_ids;
     int64_t max_time_diff_ms; /* 0 = disabled */
 
+    /* Hysteria 2 settings */
+    char *hy2_congestion;
+
     /* Runtime state (initialized on server start) */
     int listen_fd;
     nk_srv_tls_ctx *tls_ctx;
     nk_srv_reality_ctx *reality_ctx;
     nk_srv_xhttp_hub *xhttp_hub;
+    nk_srv_hy2_ctx *hy2_ctx;
 } nk_srv_inbound;
 
 typedef struct {
@@ -122,6 +134,7 @@ typedef struct nk_srv_active_conn {
     char client_ip[48];
     int client_fd;
     int remote_fd;
+    int *drop_flag; /* optional atomic flag for multiplexed QUIC sessions */
     struct nk_srv_active_conn *prev;
     struct nk_srv_active_conn *next;
 } nk_srv_active_conn;
@@ -271,6 +284,22 @@ int nk_srv_vless_parse_header(nk_srv_inbound *inb, const uint8_t *buf, size_t le
 void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop);
 
+nk_srv_outbound *nk_srv_route_outbound(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
+                                       const char *host, int port, int *blocked_out);
+int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
+                         int timeout_ms, char *err, size_t errlen);
+int nk_srv_check_resolved_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
+                                const char *host, int port, int remote_fd);
+
+/* ------------------------------------------------------------------ */
+/* Hysteria 2 QUIC server (server_hy2.c, enabled with QUIC=1)          */
+/* ------------------------------------------------------------------ */
+
+int nk_srv_hy2_auth(nk_srv_inbound *inb, const char *auth, char email_out[128]);
+nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t errlen);
+void nk_srv_hy2_ctx_free(nk_srv_hy2_ctx *ctx);
+void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, volatile int *stop);
+
 /* ------------------------------------------------------------------ */
 /* Dynamic clients, stats, and Unix-socket control API (server_api.c)  */
 /* ------------------------------------------------------------------ */
@@ -279,6 +308,7 @@ nk_srv_stats *nk_srv_stats_new(void);
 void nk_srv_stats_free(nk_srv_stats *st);
 
 int nk_srv_inbound_add_client(nk_srv_inbound *inb, const uint8_t uuid[16], const char *email);
+int nk_srv_inbound_add_auth_client(nk_srv_inbound *inb, const char *auth, const char *email);
 int nk_srv_inbound_remove_client(nk_srv_inbound *inb, const char *email);
 void nk_srv_inbound_free_clients(nk_srv_inbound *inb);
 

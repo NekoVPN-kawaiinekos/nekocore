@@ -85,13 +85,24 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
 
     const char *proto = jstr(ji, "protocol");
     const char *tag = jstr(ji, "tag");
-    if (!proto || strcasecmp(proto, "vless") != 0) {
+    int is_vless = proto && !strcasecmp(proto, "vless");
+    int is_hy2 = proto && (!strcasecmp(proto, "hysteria") || !strcasecmp(proto, "hysteria2"));
+#ifndef NK_HY2
+    if (is_hy2) {
+        NK_LOGW("skipping inbound '%s' (protocol=%s; rebuild with QUIC=1 for Hysteria 2)",
+                tag ? tag : "-", proto);
+        return 1;
+    }
+#endif
+    if (!is_vless && !is_hy2) {
         if (proto && strcasecmp(proto, "dokodemo-door") != 0 && strcasecmp(proto, "api") != 0)
             NK_LOGW("skipping unsupported inbound '%s' (protocol=%s)", tag ? tag : "-", proto);
         return 1;
     }
 
-    inb->tag = tag && *tag ? nk_arena_strdup(a, tag) : nk_arena_strdup(a, "vless-in");
+    inb->protocol = is_hy2 ? NK_SRV_PROTO_HY2 : NK_SRV_PROTO_VLESS;
+    inb->tag = tag && *tag ? nk_arena_strdup(a, tag)
+                           : nk_arena_strdup(a, is_hy2 ? "hy2-in" : "vless-in");
     inb->listen = jstr_dup(a, ji, "listen");
     if (!inb->listen)
         inb->listen = nk_arena_strdup(a, "0.0.0.0");
@@ -106,6 +117,51 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
 
     /* Clients may initially be empty when managed dynamically via Remnawave API */
     const nk_json *settings = nk_json_get(ji, "settings");
+    if (is_hy2) {
+        const nk_json *lists[2] = { nk_json_get(settings, "clients"),
+                                    nk_json_get(settings, "users") };
+        for (int li = 0; li < 2; li++) {
+            const nk_json *cl = lists[li];
+            if (!cl || cl->type != NK_JSON_ARRAY)
+                continue;
+            for (size_t i = 0; i < cl->u.array.count; i++) {
+                const nk_json *jc = nk_json_at(cl, i);
+                const char *auth = jstr(jc, "auth");
+                if (!auth || !*auth)
+                    auth = jstr(jc, "password");
+                if (!auth || !*auth)
+                    auth = jstr(jc, "id");
+                if (!auth || !*auth)
+                    continue;
+                const char *email = jstr(jc, "email");
+                if (!email || !*email)
+                    email = jstr(jc, "name");
+                if (nk_srv_inbound_add_auth_client(inb, auth, email) != 0) {
+                    nk_err_set(err, "out of memory");
+                    nk_srv_inbound_free_clients(inb);
+                    return -1;
+                }
+            }
+        }
+        const nk_json *ss = nk_json_get(ji, "streamSettings");
+        const nk_json *ts = nk_json_get(ss, "tlsSettings");
+        const nk_json *certs = nk_json_get(ts, "certificates");
+        const nk_json *c0 = certs && certs->type == NK_JSON_ARRAY ? nk_json_at(certs, 0) : NULL;
+        inb->cert_file = jstr_dup(a, c0 ? c0 : ts, "certificateFile");
+        inb->key_file = jstr_dup(a, c0 ? c0 : ts, "keyFile");
+        if (!inb->cert_file || !inb->key_file) {
+            nk_err_set(err, "inbound '%s': hysteria requires tlsSettings certificateFile and keyFile",
+                       inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
+        const nk_json *fm = nk_json_get(ss, "finalmask");
+        const nk_json *qp = nk_json_get(fm, "quicParams");
+        inb->hy2_congestion = jstr_dup(a, qp, "congestion");
+        inb->security = NK_SEC_TLS;
+        return 0;
+    }
+
     const nk_json *clients = nk_json_get(settings, "clients");
     if (clients && clients->type == NK_JSON_ARRAY) {
         for (size_t i = 0; i < clients->u.array.count; i++) {
@@ -589,6 +645,7 @@ void nk_srv_config_free(nk_srv_cfg *cfg)
         nk_srv_tls_ctx_free(cfg->inbounds[i].tls_ctx);
         nk_srv_reality_ctx_free(cfg->inbounds[i].reality_ctx);
         nk_srv_xhttp_hub_free(cfg->inbounds[i].xhttp_hub);
+        nk_srv_hy2_ctx_free(cfg->inbounds[i].hy2_ctx);
         nk_srv_inbound_free_clients(&cfg->inbounds[i]);
     }
     nk_srv_stats_free(cfg->stats);

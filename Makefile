@@ -58,12 +58,13 @@ override CFLAGS += $(TLS_CFLAGS)
 
 OUT := $(BUILD)/$(TLS)
 ifeq ($(QUIC),1)
-ifneq ($(TLS),mbedtls)
-$(error QUIC=1 needs TLS=mbedtls)
-endif
 OUT := $(OUT)-hy2
 Q := $(OUT)/quic
+ifeq ($(TLS),mbedtls)
 override CFLAGS += -DNK_HY2 -DPTLS_HAVE_LOG=0 -isystem $(Q)/ngtcp2/lib/includes -isystem $(Q)/ngtcp2/crypto/includes -isystem $(Q)/picotls/include -isystem $(Q)/nghttp3/lib/includes
+else
+override CFLAGS += -DNK_HY2 -isystem $(Q)/ngtcp2/lib/includes -isystem $(Q)/ngtcp2/crypto/includes -isystem $(Q)/nghttp3/lib/includes
+endif
 override LDFLAGS += -Wl,--gc-sections
 LINK_LIBS := $(Q)/libquic.a $(TLS_LIBS) -lm
 else
@@ -147,13 +148,13 @@ server: $(SERVER_BIN)
 
 $(SERVER_BIN): $(COMMON_OBJ) $(SERVER_OBJ) $(OUT)/server/main.o
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(OUT)/server/main.o $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(TLS_LIBS) -o $@
+	$(CC) $(CFLAGS) $(OUT)/server/main.o $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 -include $(SERVER_OBJ:.o=.d) $(OUT)/server/main.d
 
 $(SERVER_TEST_BIN): server/test_server.c $(COMMON_OBJ) $(SERVER_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $< $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(TLS_LIBS) -o $@
+	$(CC) $(CFLAGS) $< $(SERVER_OBJ) $(COMMON_OBJ) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 server-test: $(BIN) $(SERVER_BIN) $(SERVER_TEST_BIN)
 	@echo "== $(SERVER_TEST_BIN)"
@@ -201,13 +202,13 @@ reality-test: $(BIN)
 
 ifeq ($(QUIC),1)
 QUIC_CFLAGS := $(filter-out -std=c99 -Werror,$(CFLAGS))
-$(OBJ) $(OUT)/main.o: | $(Q)/.ready
+$(OBJ) $(OUT)/main.o $(SERVER_OBJ) $(OUT)/server/main.o $(OUT)/test_server.o: | $(Q)/.ready
 $(Q)/.ready: scripts/prepare-quic.sh
 	sh $< $(Q)
 	touch $@
 $(Q)/libquic.a: $(Q)/.ready scripts/quic.mk
-	$(MAKE) -f scripts/quic.mk Q="$(Q)" CC="$(CC)" AR="$(AR)" CFLAGS="$(QUIC_CFLAGS)" $@
-$(BIN) $(TEST_BIN) $(OUT)/bench_perf $(OUT)/dns_cache $(OUT)/nekobridge: $(Q)/libquic.a
+	$(MAKE) -f scripts/quic.mk TLS="$(TLS)" Q="$(Q)" CC="$(CC)" AR="$(AR)" CFLAGS="$(QUIC_CFLAGS)" $@
+$(BIN) $(TEST_BIN) $(OUT)/bench_perf $(OUT)/dns_cache $(OUT)/nekobridge $(SERVER_BIN) $(SERVER_TEST_BIN): $(Q)/libquic.a
 
 .PHONY: hy2-test
 hy2-test: $(BIN)

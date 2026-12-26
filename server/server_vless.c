@@ -182,7 +182,7 @@ static int read_vless_header_stream(nk_srv_inbound *inb, nk_srv_vstream *vs,
 
 /* Dials an upstream TCP or UDP socket honoring freedom outbound bind_iface,
  * send_through, and fwmark. */
-static int dial_outbound(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
+int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
                          int timeout_ms, char *err, size_t errlen)
 {
     if (!ob || (!ob->bind_iface[0] && !ob->send_through[0] && ob->fwmark == 0)) {
@@ -343,6 +343,36 @@ static nk_srv_outbound *resolve_outbound(nk_srv_cfg *cfg, int act, int *is_block
     return ob;
 }
 
+nk_srv_outbound *nk_srv_route_outbound(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
+                                       const char *host, int port, int *blocked_out)
+{
+    const char *ip_str = nk_ip_is_literal(host) ? host : NULL;
+    int act = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
+    if (cfg->router && nk_router_has_rules(cfg->router))
+        act = nk_router_match(cfg->router, inb ? inb->tag : NULL, is_udp, host, ip_str, port);
+    return resolve_outbound(cfg, act, blocked_out);
+}
+
+int nk_srv_check_resolved_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
+                                const char *host, int port, int remote_fd)
+{
+    if (nk_ip_is_literal(host) || !cfg->router || !nk_router_has_rules(cfg->router))
+        return 0;
+    struct sockaddr_storage peer;
+    socklen_t plen = sizeof(peer);
+    if (getpeername(remote_fd, (struct sockaddr *)&peer, &plen) != 0)
+        return 0;
+    char resolved[INET6_ADDRSTRLEN] = { 0 };
+    if (peer.ss_family == AF_INET)
+        inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, resolved, sizeof(resolved));
+    else if (peer.ss_family == AF_INET6)
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, resolved, sizeof(resolved));
+    if (!resolved[0])
+        return 0;
+    return nk_router_match(cfg->router, inb ? inb->tag : NULL, is_udp, host, resolved, port) ==
+           NK_ROUTE_BLOCK;
+}
+
 void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop)
 {
@@ -355,21 +385,15 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     }
 
     int is_udp = req.cmd == VLESS_CMD_UDP;
-    const char *ip_str = nk_ip_is_literal(req.host) ? req.host : NULL;
-
-    int act = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
-    if (cfg->router && nk_router_has_rules(cfg->router))
-        act = nk_router_match(cfg->router, inb->tag, is_udp, req.host, ip_str, req.port);
-
     int blocked = 0;
-    nk_srv_outbound *ob = resolve_outbound(cfg, act, &blocked);
+    nk_srv_outbound *ob = nk_srv_route_outbound(cfg, inb, is_udp, req.host, req.port, &blocked);
     if (blocked) {
         NK_LOGD("[%s] blocked %s %s:%d (user=%s)", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, req.email[0] ? req.email : "-");
         return;
     }
 
-    int remote_fd = dial_outbound(ob, req.host, req.port, is_udp, 10000, err, sizeof(err));
+    int remote_fd = nk_srv_dial_outbound(ob, req.host, req.port, is_udp, 10000, err, sizeof(err));
     if (remote_fd < 0) {
         NK_LOGD("[%s] dial %s %s:%d failed: %s", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, err);
@@ -377,23 +401,10 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     }
 
     /* Post-resolve routing check (catches domain -> private IP SSRF) */
-    if (!ip_str && cfg->router && nk_router_has_rules(cfg->router)) {
-        struct sockaddr_storage peer;
-        socklen_t plen = sizeof(peer);
-        if (getpeername(remote_fd, (struct sockaddr *)&peer, &plen) == 0) {
-            char resolved[INET6_ADDRSTRLEN] = { 0 };
-            if (peer.ss_family == AF_INET)
-                inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, resolved, sizeof(resolved));
-            else if (peer.ss_family == AF_INET6)
-                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, resolved, sizeof(resolved));
-            if (resolved[0] &&
-                nk_router_match(cfg->router, inb->tag, is_udp, req.host, resolved, req.port) == NK_ROUTE_BLOCK) {
-                NK_LOGD("[%s] blocked resolved %s (%s):%d", inb->tag ? inb->tag : "in",
-                        req.host, resolved, req.port);
-                close(remote_fd);
-                return;
-            }
-        }
+    if (nk_srv_check_resolved_block(cfg, inb, is_udp, req.host, req.port, remote_fd)) {
+        NK_LOGD("[%s] blocked resolved %s:%d", inb->tag ? inb->tag : "in", req.host, req.port);
+        close(remote_fd);
+        return;
     }
 
     static const uint8_t vless_ok[2] = { 0, 0 };
