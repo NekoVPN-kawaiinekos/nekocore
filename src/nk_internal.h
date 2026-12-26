@@ -98,8 +98,12 @@ int nk_parse_hostport(const char *s, char host[256], int *port, int def_port);
 int nk_uuid_generate(char out[37]);
 int nk_uuid_parse(const char *text, uint8_t out[16]);
 uint32_t nk_rand32(void);
-void nk_rand_bytes(void *buf, size_t len);
+int nk_rand_bytes(void *buf, size_t len);
 int nk_range_rand(int from, int to);
+void nk_memzero(void *buf, size_t len);
+int nk_ct_memcmp(const void *a, const void *b, size_t len);
+int nk_has_ctl(const char *s);
+int nk_has_ctl_or_space(const char *s);
 
 /* Shared by the inbound and download threads. GCC and Clang provide these
  * operations in the C99 mode used by the router and NDK builds. */
@@ -183,6 +187,7 @@ const char *nk_tls_backend(void);
 nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
 ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len);
 ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len);
+int nk_tls_lib_pending(const nk_tls_impl *t);
 void nk_tls_lib_close(nk_tls_impl *t);
 const char *nk_tls_lib_backend(void);
 
@@ -214,6 +219,9 @@ typedef struct {
     int conn_close;
     int status;
     char location[512];
+    char ws_accept[64];
+    int hdr_upgrade_ws;
+    int hdr_conn_upgrade;
 
     /* HTTP/2 state (one active stream per connection) */
     int h2;
@@ -257,7 +265,7 @@ int nk_hconn_end_request(nk_hconn *c, char *err, size_t errlen);
 int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen);
 int nk_http1_response(nk_hconn *c, FILE *headers, char *err, size_t errlen);
 ssize_t nk_hconn_read_body(nk_hconn *c, void *buf, size_t len);
-void nk_hconn_drain(nk_hconn *c);
+int nk_hconn_drain(nk_hconn *c);
 
 /* HTTP/2 internals (h2.c) */
 int nk_h2_init(nk_hconn *c, char *err, size_t errlen);
@@ -271,7 +279,7 @@ int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t
 int nk_h2_end_stream(nk_hconn *c, char *err, size_t errlen);
 int nk_h2_read_response(nk_hconn *c, char *err, size_t errlen);
 ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len);
-void nk_h2_drain(nk_hconn *c);
+int nk_h2_drain(nk_hconn *c);
 
 /* ---------- outbound / config model ---------- */
 
@@ -474,6 +482,7 @@ typedef struct {
     size_t ninbounds;
     char *socks_listen;
     char *tun_name; /* optional Xray JSON protocol:"tun" inbound */
+    char *tun_tag;
     int tun_mtu;
     nk_ruleset_spec *rule_sets;
     size_t nrule_sets;
@@ -529,6 +538,7 @@ int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o
 typedef struct nk_xhttp nk_xhttp;
 
 nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2);
+void nk_xhttp_abort(nk_xhttp *x);
 void nk_xhttp_free(nk_xhttp *x);
 int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen);
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen);
@@ -624,6 +634,8 @@ ssize_t nk_kcp_recv(nk_kcp *k, uint8_t *buf, size_t len);
 int nk_kcp_input(nk_kcp *k, const uint8_t *data, size_t size);
 void nk_kcp_update(nk_kcp *k, uint32_t current);
 void nk_kcp_flush(nk_kcp *k);
+int nk_kcp_dead(const nk_kcp *k);
+uint32_t nk_kcp_waitsnd(const nk_kcp *k);
 
 size_t nk_dnstt_encode_base32(const uint8_t *in, size_t len, char *out, size_t cap);
 ssize_t nk_dnstt_decode_base32(const char *in, uint8_t *out, size_t cap);
@@ -684,7 +696,8 @@ int nk_sniff_host(const uint8_t *data, size_t len, char out[256]);
 int nk_ip_is_literal(const char *host);
 
 int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-               const nk_router *router, volatile int *stop, char *err, size_t errlen);
+               const nk_router *router, const char *tun_tag, volatile int *stop, char *err, size_t errlen);
+int nk_control_notify_ready(int control);
 
 /* ---------- SOCKS5 inbound ---------- */
 
@@ -703,7 +716,8 @@ typedef enum {
 
 int nk_udp_relay(nk_udp_kind kind, int tcp_fd, int udp_fd, const char *fixed_host,
                  int fixed_port, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-                 volatile int *stop, char *err, size_t errlen);
+                 const nk_router *router, const char *in_tag, volatile int *stop, char *err,
+                 size_t errlen);
 
 /* ---------- crypto primitives (crypto.c) ---------- */
 
@@ -713,7 +727,11 @@ enum {
     NK_AEAD_CHACHA20POLY1305
 };
 
+int nk_sha1(const void *data, size_t len, uint8_t out[20]);
 int nk_sha256(const void *data, size_t len, uint8_t out[32]);
+int nk_sha512(const void *data, size_t len, uint8_t out[64]);
+int nk_ed25519_verify(const uint8_t sig[64], const uint8_t *msg, size_t msglen,
+                      const uint8_t pub[32]);
 int nk_hmac_sha256(const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen,
                    uint8_t out[32]);
 int nk_hmac_sha512(const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen,

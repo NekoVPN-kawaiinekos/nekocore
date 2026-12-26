@@ -71,7 +71,7 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         return -1;
     }
     uint8_t uuid[16];
-    if (nk_uuid_parse(x->ob->uuid, uuid) ||
+    if (!x->ob->uuid || nk_uuid_parse(x->ob->uuid, uuid) ||
         !(*hlen = nk_vless_build_request(header, 320, uuid, udp ? 2 : 1, host, port))) {
         snprintf(err, errlen, "invalid VLESS request");
         return -1;
@@ -100,6 +100,10 @@ void nk_link_abort(nk_link *x)
         return;
     if (x->ms) {
         nk_h2mux_abort(x->ms);
+        return;
+    }
+    if (x->xh) {
+        nk_xhttp_abort(x->xh);
         return;
     }
     int fd = nk_link_down_fd(x);
@@ -176,18 +180,30 @@ ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
         return nk_grpc_read(x->grpc, buf, len);
     if (x->xh)
         return nk_xhttp_read(x->xh, buf, len);
-    if (!x->udp)
-        return recv(x->fd, buf, len, 0);
+    if (!x->udp) {
+        ssize_t n;
+        do {
+            n = recv(x->fd, buf, len, 0);
+        } while (n < 0 && errno == EINTR);
+        return n;
+    }
     /* Both UDP consumers accept a two-byte length followed by the datagram. */
     if (len <= 2)
         return -1;
     uint8_t *b = buf;
-    ssize_t n = recv(x->fd, b + 2, len - 2, MSG_TRUNC);
-    if (n <= 0 || (size_t)n > len - 2)
-        return -1;
-    b[0] = (uint8_t)(n >> 8);
-    b[1] = (uint8_t)n;
-    return n + 2;
+    for (;;) {
+        ssize_t n;
+        do {
+            n = recv(x->fd, b + 2, len - 2, MSG_TRUNC);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0)
+            return -1;
+        if ((size_t)n > len - 2)
+            continue; /* drop oversized datagram without killing UDP session */
+        b[0] = (uint8_t)(n >> 8);
+        b[1] = (uint8_t)n;
+        return n + 2;
+    }
 }
 
 int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t errlen)
@@ -202,7 +218,7 @@ int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t err
         return nk_xhttp_post(x->xh, data, len, err, errlen);
     if (!nk_write_all(x->fd, data, len))
         return 0;
-    snprintf(err, errlen, "Hysteria 2 stream: %s", strerror(errno));
+    snprintf(err, errlen, "%s stream: %s", x->dnstt ? "dnstt" : "Hysteria 2", strerror(errno));
     return -1;
 }
 

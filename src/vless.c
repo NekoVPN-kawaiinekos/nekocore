@@ -9,7 +9,8 @@
 size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid[16],
                               int command, const char *host, int port)
 {
-    if (cap < 1 + 16 + 1 + 1 + 2 + 1 + 1 + 255)
+    if (!buf || !uuid || !host || !*host || port < 1 || port > 65535 ||
+        cap < 1 + 16 + 1 + 1 + 2 + 1 + 1 + 255)
         return 0;
     size_t o = 0;
     buf[o++] = 0; /* version */
@@ -32,7 +33,7 @@ size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid
         o += 16;
     } else {
         size_t n = strlen(host);
-        if (n > 255 || o + 1 + n > cap)
+        if (n == 0 || n > 255 || o + 2 + n > cap)
             return 0;
         buf[o++] = 2;
         buf[o++] = (unsigned char)n;

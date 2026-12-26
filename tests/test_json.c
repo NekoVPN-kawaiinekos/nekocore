@@ -33,6 +33,56 @@ int main(void)
     memset(&err2, 0, sizeof(err2));
     CHECK(nk_json_parse(a, "{\"a\": [1,}", 10, NULL, &err2) == NULL);
 
+    /* raw control characters inside strings must be rejected (RFC 8259) */
+    CHECK(nk_json_parse(a, "\"a\nb\"", 5, NULL, &err2) == NULL);
+    CHECK(nk_json_parse(a, "\"a\x01b\"", 5, NULL, &err2) == NULL);
+
+    /* unpaired UTF-16 surrogates rejected; valid surrogate pair decoded */
+    CHECK(nk_json_parse(a, "\"\\uD800\"", 8, NULL, &err2) == NULL);
+    CHECK(nk_json_parse(a, "\"\\uDC00\"", 8, NULL, &err2) == NULL);
+    CHECK(nk_json_parse(a, "\"\\uD800\\u0041\"", 14, NULL, &err2) == NULL);
+    {
+        nk_json *emoji = nk_json_parse(a, "\"\\uD83D\\uDE00\"", 14, NULL, &err2);
+        CHECK(emoji != NULL);
+        if (emoji) {
+            size_t elen = 0;
+            const char *es = nk_json_string(emoji, &elen);
+            CHECK(es && elen == 4 && !memcmp(es, "\xf0\x9f\x98\x80", 4));
+        }
+    }
+
+    /* non-finite numbers rejected */
+    CHECK(nk_json_parse(a, "1e1000", 6, NULL, &err2) == NULL);
+
+    /* duplicate object keys: last key wins */
+    {
+        const char *dup = "{\"a\": 1, \"a\": 2}";
+        nk_json *dj = nk_json_parse(a, dup, strlen(dup), NULL, &err2);
+        CHECK(dj != NULL && nk_json_int(nk_json_get(dj, "a"), 0) == 2);
+    }
+
+    /* deep nesting rejected cleanly (limit is 100) */
+    {
+        char deep[220];
+        memset(deep, '[', 105);
+        memset(deep + 105, ']', 105);
+        deep[210] = '\0';
+        CHECK(nk_json_parse(a, deep, 210, NULL, &err2) == NULL);
+    }
+
+    /* strict integer parsing */
+    {
+        const char *ns = "{\"ok\":\"42\",\"bad\":\"42x\",\"empty\":\"\",\"big\":\"999999999999\"}";
+        nk_json *nj = nk_json_parse(a, ns, strlen(ns), NULL, &err2);
+        CHECK(nj != NULL);
+        if (nj) {
+            CHECK(nk_json_int(nk_json_get(nj, "ok"), -1) == 42);
+            CHECK(nk_json_int(nk_json_get(nj, "bad"), -1) == -1);
+            CHECK(nk_json_int(nk_json_get(nj, "empty"), -1) == -1);
+            CHECK(nk_json_int(nk_json_get(nj, "big"), -1) == -1);
+        }
+    }
+
     nk_arena_free(a);
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

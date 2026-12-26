@@ -32,8 +32,10 @@
 #define SMUX_CMD_UPD 4
 #define SMUX_INIT_WIN 262144u
 #define SMUX_MAX_BUF (1024u * 1024u)
-#define SMUX_UPD_THRESH 262144u
+#define SMUX_UPD_THRESH 32768u
 #define SMUX_MAX_FRAME 16384u
+#define DNSTT_MAX_RX_BUF (256u * 1024u)
+#define DNSTT_KCP_BACKPRESSURE 128u
 
 /* ================================================================== */
 /* Encoding: Base32 (dnstt), Base36 (noizdns), Hex                    */
@@ -42,6 +44,8 @@
 size_t nk_dnstt_encode_base32(const uint8_t *in, size_t len, char *out, size_t cap)
 {
     static const char alpha[] = "abcdefghijklmnopqrstuvwxyz234567";
+    if (!cap)
+        return 0;
     size_t o = 0;
     uint32_t buf = 0;
     int bits = 0;
@@ -249,7 +253,8 @@ ssize_t nk_dnstt_build_query(const uint8_t client_id[8], const uint8_t *kcp_pkt,
     rlen = 8;
     if (is_poll || !kcp_pkt || !kcp_len) {
         raw[rlen++] = (uint8_t)(224 + DNSTT_POLL_PAD);
-        nk_rand_bytes(raw + rlen, DNSTT_POLL_PAD);
+        if (nk_rand_bytes(raw + rlen, DNSTT_POLL_PAD) != 0)
+            return -1;
         rlen += DNSTT_POLL_PAD;
     } else {
         if (kcp_len > 240 || rlen + 2 + kcp_len > sizeof(raw))
@@ -350,6 +355,8 @@ static int skip_dns_name(const uint8_t *buf, size_t len, size_t *pos)
             (*pos)++;
             return 0;
         }
+        if ((l & 0xc0u) != 0)
+            return -1;
         if (*pos + l > len)
             return -1;
         *pos += l;
@@ -454,6 +461,8 @@ static const char *doh_bootstrap_ip(const char *host)
 
 static int parse_doh_url(const char *url, doh_worker *w)
 {
+    if (!url || nk_has_ctl_or_space(url))
+        return -1;
     int tls = 1;
     const char *p = url;
     if (!strncasecmp(p, "https://", 8)) {
@@ -474,9 +483,14 @@ static int parse_doh_url(const char *url, doh_worker *w)
     auth[auth_len] = '\0';
     if (nk_parse_hostport(auth, w->host, &w->port, tls ? 443 : 80) != 0)
         return -1;
+    if (w->port <= 0 || w->port > 65535 || !w->host[0] || nk_has_ctl_or_space(w->host))
+        return -1;
     w->is_tls = tls;
     snprintf(w->dial_ip, sizeof(w->dial_ip), "%s", doh_bootstrap_ip(w->host));
-    snprintf(w->path, sizeof(w->path), "%s", slash && *slash ? slash : "/dns-query");
+    const char *path = slash && *slash ? slash : "/dns-query";
+    if (strlen(path) >= sizeof(w->path) || nk_has_ctl_or_space(path))
+        return -1;
+    snprintf(w->path, sizeof(w->path), "%s", path);
     return 0;
 }
 
@@ -489,15 +503,14 @@ static void *doh_worker_main(void *arg)
     int conn_open = 0;
 
     for (;;) {
-        uint8_t lbuf[2];
-        if (nk_read_full(w->qpipe[0], lbuf, 2) != 0)
-            break;
-        uint16_t qlen = ((uint16_t)lbuf[0] << 8) | lbuf[1];
-        if (qlen == 0 || qlen > 1500)
-            break;
         uint8_t qbuf[1500];
-        if (nk_read_full(w->qpipe[0], qbuf, qlen) != 0)
+        ssize_t qn;
+        do {
+            qn = recv(w->qpipe[0], qbuf, sizeof(qbuf), 0);
+        } while (qn < 0 && errno == EINTR);
+        if (qn <= 0)
             break;
+        size_t qlen = (size_t)qn;
 
         for (int attempt = 0; attempt < 2; attempt++) {
             char err[128];
@@ -511,8 +524,18 @@ static void *doh_worker_main(void *arg)
                 if (nk_hconn_open(&c, w->dial_ip, w->port, w->is_tls ? &tcfg : NULL, 0, err,
                                   sizeof(err)) != 0)
                     break;
+                struct timeval tv = { 10, 0 };
+                setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                 conn_open = 1;
             }
+            char host_hdr[300];
+            int def_port = w->is_tls ? 443 : 80;
+            int is_v6 = strchr(w->host, ':') != NULL;
+            if (w->port != def_port)
+                snprintf(host_hdr, sizeof(host_hdr), is_v6 ? "[%s]:%d" : "%s:%d", w->host, w->port);
+            else
+                snprintf(host_hdr, sizeof(host_hdr), is_v6 ? "[%s]" : "%s", w->host);
             char hdr[1024];
             int hlen = snprintf(hdr, sizeof(hdr),
                                 "POST %s HTTP/1.1\r\n"
@@ -521,7 +544,7 @@ static void *doh_worker_main(void *arg)
                                 "Accept: application/dns-message\r\n"
                                 "Content-Length: %u\r\n"
                                 "Connection: keep-alive\r\n\r\n",
-                                w->path, w->host, (unsigned)qlen);
+                                w->path, host_hdr, (unsigned)qlen);
             if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) ||
                 nk_hconn_write(&c, hdr, (size_t)hlen, err, sizeof(err)) != 0 ||
                 nk_hconn_write(&c, qbuf, qlen, err, sizeof(err)) != 0) {
@@ -537,23 +560,30 @@ static void *doh_worker_main(void *arg)
             }
             uint8_t rbuf[4096];
             size_t rlen = 0;
+            int body_err = 0;
             for (;;) {
                 ssize_t n = nk_hconn_read_body(&c, rbuf + rlen, sizeof(rbuf) - rlen);
-                if (n <= 0)
+                if (n < 0) {
+                    body_err = 1;
+                    break;
+                }
+                if (n == 0)
                     break;
                 rlen += (size_t)n;
-                if (rlen >= sizeof(rbuf))
+                if (rlen >= sizeof(rbuf)) {
+                    uint8_t extra;
+                    ssize_t more = nk_hconn_read_body(&c, &extra, 1);
+                    if (more != 0)
+                        body_err = 1;
                     break;
+                }
             }
-            if (c.conn_close) {
+            if (body_err || c.conn_close) {
                 nk_hconn_close(&c);
                 conn_open = 0;
             }
-            if (rlen > 0 && rlen <= 4096) {
-                uint8_t hdr2[2] = { (uint8_t)(rlen >> 8), (uint8_t)(rlen & 0xffu) };
-                if (nk_fd_write_all(w->rpipe[1], hdr2, 2) == 0)
-                    (void)nk_fd_write_all(w->rpipe[1], rbuf, rlen);
-            }
+            if (!body_err && rlen > 0 && rlen <= sizeof(rbuf))
+                (void)send(w->rpipe[1], rbuf, rlen, NK_MSG_NOSIGNAL | MSG_DONTWAIT);
             break;
         }
     }
@@ -585,7 +615,7 @@ typedef struct {
     int socks_stage; /* 0=none/ready, 1=wait greeting, 2=wait reply */
     char target_host[256];
     int target_port;
-    uint8_t socks_buf[32];
+    uint8_t socks_buf[264];
     size_t socks_len;
 } dnstt_flow;
 
@@ -603,6 +633,9 @@ struct nk_dnstt {
     int udp_fd;
     doh_worker *doh;
     uint8_t client_id[8];
+    uint16_t txids[64];
+    size_t txid_pos;
+    size_t txid_cnt;
     nk_kcp *kcp;
     nk_noise_nk noise;
     enum { DS_DOWN = 0, DS_NOISE_WAIT, DS_READY } state;
@@ -650,6 +683,15 @@ static int parse_hex32(const char *hex, uint8_t out[32])
     return 0;
 }
 
+static int txid_valid(const nk_dnstt *d, uint16_t id)
+{
+    for (size_t i = 0; i < d->txid_cnt; i++) {
+        if (d->txids[i] == id)
+            return 1;
+    }
+    return 0;
+}
+
 static void send_dns_packet(nk_dnstt *d, const uint8_t *kcp_pkt, size_t kcp_len, int is_poll)
 {
     uint8_t query[600];
@@ -657,15 +699,20 @@ static void send_dns_packet(nk_dnstt *d, const uint8_t *kcp_pkt, size_t kcp_len,
                                         d->ob->dnstt_domain, query, sizeof(query));
     if (qlen <= 0)
         return;
+    uint16_t txid = ((uint16_t)query[0] << 8) | query[1];
+    d->txids[d->txid_pos] = txid;
+    d->txid_pos = (d->txid_pos + 1) % (sizeof(d->txids) / sizeof(d->txids[0]));
+    if (d->txid_cnt < sizeof(d->txids) / sizeof(d->txids[0]))
+        d->txid_cnt++;
     if (d->doh) {
-        uint8_t lbuf[2] = { (uint8_t)(qlen >> 8), (uint8_t)(qlen & 0xffu) };
-        if (nk_fd_write_all(d->doh->qpipe[1], lbuf, 2) == 0)
-            (void)nk_fd_write_all(d->doh->qpipe[1], query, (size_t)qlen);
+        (void)send(d->doh->qpipe[1], query, (size_t)qlen, NK_MSG_NOSIGNAL | MSG_DONTWAIT);
     } else if (d->udp_fd >= 0) {
         (void)send(d->udp_fd, query, (size_t)qlen, NK_MSG_NOSIGNAL);
     }
-    d->poll_delay_ms = DNSTT_INIT_POLL_MS;
-    d->next_poll_ms = mono_ms() + d->poll_delay_ms;
+    if (!is_poll) {
+        d->poll_delay_ms = DNSTT_INIT_POLL_MS;
+        d->next_poll_ms = mono_ms() + d->poll_delay_ms;
+    }
 }
 
 static int kcp_out_cb(const uint8_t *buf, size_t len, void *user)
@@ -772,9 +819,10 @@ static void session_reset(nk_dnstt *d)
     for (int i = 0; i < DNSTT_MAX_FLOWS; i++)
         release_flow(d, &d->slots[i], 0);
     if (d->doh) {
-        close(d->doh->qpipe[1]);
+        shutdown(d->doh->qpipe[1], SHUT_WR);
         if (d->doh->started)
             pthread_join(d->doh->thread, NULL);
+        close(d->doh->qpipe[1]);
         close(d->doh->qpipe[0]);
         close(d->doh->rpipe[0]);
         close(d->doh->rpipe[1]);
@@ -792,24 +840,45 @@ static void session_reset(nk_dnstt *d)
     d->smux_rx_len = 0;
     d->state = DS_DOWN;
     d->pending_polls = 0;
+    d->txid_pos = 0;
+    d->txid_cnt = 0;
 }
 
 static int session_start(nk_dnstt *d)
 {
-    nk_rand_bytes(d->client_id, sizeof(d->client_id));
+    if (nk_rand_bytes(d->client_id, sizeof(d->client_id)) != 0)
+        return -1;
+    /* Ensure non-zero leading byte so Base36 encoding never drops a leading zero. */
+    d->client_id[0] |= 0x80u;
+    d->txid_pos = 0;
+    d->txid_cnt = 0;
     if (d->ob->dnstt_doh && *d->ob->dnstt_doh) {
         doh_worker *w = (doh_worker *)calloc(1, sizeof(*w));
         if (!w)
             return -1;
         w->ca_file = d->ca_file;
         w->insecure = d->insecure;
-        if (parse_doh_url(d->ob->dnstt_doh, w) != 0 || pipe(w->qpipe) != 0 || pipe(w->rpipe) != 0) {
+        w->qpipe[0] = w->qpipe[1] = -1;
+        w->rpipe[0] = w->rpipe[1] = -1;
+        if (parse_doh_url(d->ob->dnstt_doh, w) != 0 ||
+            socketpair(AF_UNIX, SOCK_SEQPACKET, 0, w->qpipe) != 0 ||
+            socketpair(AF_UNIX, SOCK_SEQPACKET, 0, w->rpipe) != 0) {
+            if (w->qpipe[0] >= 0)
+                close(w->qpipe[0]);
+            if (w->qpipe[1] >= 0)
+                close(w->qpipe[1]);
+            if (w->rpipe[0] >= 0)
+                close(w->rpipe[0]);
+            if (w->rpipe[1] >= 0)
+                close(w->rpipe[1]);
             free(w);
             return -1;
         }
         if (d->ob->dnstt_doh_ip && *d->ob->dnstt_doh_ip)
             snprintf(w->dial_ip, sizeof(w->dial_ip), "%s", d->ob->dnstt_doh_ip);
+        nk_set_nonblock(w->qpipe[1], 1);
         nk_set_nonblock(w->rpipe[0], 1);
+        nk_set_nonblock(w->rpipe[1], 1);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 128 * 1024);
@@ -944,6 +1013,10 @@ static int handle_socks_reply(nk_dnstt *d, dnstt_flow *f, const uint8_t *data, s
             }
         }
     }
+    if (pos > 0) {
+        f->num_read += (uint32_t)pos;
+        f->incr += (uint32_t)pos;
+    }
     if (pos < len)
         return flow_rx_push(f, data + pos, len - pos);
     return 0;
@@ -960,10 +1033,16 @@ static dnstt_flow *find_flow(nk_dnstt *d, uint32_t sid)
 static int process_smux(nk_dnstt *d)
 {
     while (d->smux_rx_len >= 8) {
+        uint8_t ver = d->smux_rx[0];
         uint8_t cmd = d->smux_rx[1];
         uint16_t flen = (uint16_t)d->smux_rx[2] | ((uint16_t)d->smux_rx[3] << 8);
         uint32_t sid = (uint32_t)d->smux_rx[4] | ((uint32_t)d->smux_rx[5] << 8) |
                        ((uint32_t)d->smux_rx[6] << 16) | ((uint32_t)d->smux_rx[7] << 24);
+        if (ver != SMUX_VER)
+            return -1;
+        if (cmd != SMUX_CMD_SYN && cmd != SMUX_CMD_FIN && cmd != SMUX_CMD_PSH &&
+            cmd != SMUX_CMD_NOP && cmd != SMUX_CMD_UPD)
+            return -1;
         if (d->smux_rx_len < 8u + flen)
             break;
         const uint8_t *payload = d->smux_rx + 8;
@@ -976,8 +1055,11 @@ static int process_smux(nk_dnstt *d)
         } else if (cmd == SMUX_CMD_UPD && f && flen >= 8) {
             f->peer_consumed = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) |
                                ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
-            f->peer_window = (uint32_t)payload[4] | ((uint32_t)payload[5] << 8) |
-                             ((uint32_t)payload[6] << 16) | ((uint32_t)payload[7] << 24);
+            uint32_t pwin = (uint32_t)payload[4] | ((uint32_t)payload[5] << 8) |
+                            ((uint32_t)payload[6] << 16) | ((uint32_t)payload[7] << 24);
+            if (pwin > SMUX_MAX_BUF)
+                pwin = SMUX_MAX_BUF;
+            f->peer_window = pwin;
         } else if (cmd == SMUX_CMD_FIN && f) {
             f->dead = 1;
         }
@@ -988,14 +1070,19 @@ static int process_smux(nk_dnstt *d)
     return 0;
 }
 
-static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n)
+static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n,
+                      size_t max_cap)
 {
     if (!n)
         return 0;
+    if (*len > max_cap || n > max_cap - *len)
+        return -1;
     if (*len + n > *cap) {
         size_t ncap = *cap ? *cap : 8192;
-        while (ncap < *len + n)
-            ncap <<= 1;
+        while (ncap < *len + n && ncap < max_cap)
+            ncap = ncap > max_cap / 2 ? max_cap : ncap << 1;
+        if (ncap < *len + n)
+            ncap = *len + n;
         uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
         if (!nb)
             return -1;
@@ -1014,16 +1101,25 @@ static int drain_kcp_to_noise(nk_dnstt *d)
         ssize_t n = nk_kcp_recv(d->kcp, tmp, sizeof(tmp));
         if (n <= 0)
             break;
-        if (append_buf(&d->noise_rx, &d->noise_rx_len, &d->noise_rx_cap, tmp, (size_t)n) != 0)
+        if (append_buf(&d->noise_rx, &d->noise_rx_len, &d->noise_rx_cap, tmp, (size_t)n,
+                       DNSTT_MAX_RX_BUF) != 0)
             return -1;
     }
 
     while (d->noise_rx_len >= 2) {
         uint16_t mlen = ((uint16_t)d->noise_rx[0] << 8) | d->noise_rx[1];
+        if (d->state == DS_NOISE_WAIT && mlen != 48) {
+            NK_LOGW("dnstt: invalid Noise msg2 length %u", (unsigned)mlen);
+            return -1;
+        }
+        if (d->state == DS_READY && (mlen < 16 || mlen > DNSTT_NOISE_CHUNK + 64)) {
+            NK_LOGW("dnstt: invalid Noise frame length %u", (unsigned)mlen);
+            return -1;
+        }
         if (d->noise_rx_len < 2u + mlen)
             break;
         if (d->state == DS_NOISE_WAIT) {
-            if (mlen != 48 || nk_noise_nk_read_msg2(&d->noise, d->noise_rx + 2) != 0) {
+            if (nk_noise_nk_read_msg2(&d->noise, d->noise_rx + 2) != 0) {
                 NK_LOGW("dnstt: Noise NK handshake failed");
                 return -1;
             }
@@ -1038,12 +1134,12 @@ static int drain_kcp_to_noise(nk_dnstt *d)
         } else if (d->state == DS_READY) {
             uint8_t plain[DNSTT_NOISE_CHUNK + 64];
             size_t plen = 0;
-            if (mlen > sizeof(plain) ||
-                nk_noise_nk_decrypt(&d->noise, d->noise_rx + 2, mlen, plain, &plen) != 0) {
+            if (nk_noise_nk_decrypt(&d->noise, d->noise_rx + 2, mlen, plain, &plen) != 0) {
                 NK_LOGW("dnstt: Noise decrypt failed");
                 return -1;
             }
-            if (append_buf(&d->smux_rx, &d->smux_rx_len, &d->smux_rx_cap, plain, plen) != 0)
+            if (append_buf(&d->smux_rx, &d->smux_rx_len, &d->smux_rx_cap, plain, plen,
+                           DNSTT_MAX_RX_BUF) != 0)
                 return -1;
         }
         size_t total = 2u + mlen;
@@ -1071,14 +1167,15 @@ static int tick(nk_dnstt *d)
     pfds[1].fd = d->doh ? d->doh->rpipe[0] : d->udp_fd;
     pfds[1].events = pfds[1].fd >= 0 ? POLLIN : 0;
 
+    int kcp_can_send = d->kcp && nk_kcp_waitsnd(d->kcp) < DNSTT_KCP_BACKPRESSURE;
     for (int i = 0; i < DNSTT_MAX_FLOWS; i++) {
         dnstt_flow *f = &d->slots[i];
         pfds[i + 2].fd = f->fd;
         if (f->fd < 0)
             continue;
-        if (d->state == DS_READY && f->sid && !f->socks_stage) {
-            int32_t inflight = (int32_t)(f->num_written - f->peer_consumed);
-            if ((int32_t)f->peer_window - inflight > 0)
+        if (d->state == DS_READY && f->sid && !f->socks_stage && kcp_can_send) {
+            int64_t inflight = (int64_t)(uint32_t)(f->num_written - f->peer_consumed);
+            if ((int64_t)f->peer_window - inflight > 0)
                 pfds[i + 2].events |= POLLIN;
         }
         if (f->rx_len > 0)
@@ -1093,7 +1190,11 @@ static int tick(nk_dnstt *d)
 
     if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
         dnstt_req req;
-        if (recv(d->control[1], &req, sizeof(req), 0) != sizeof(req) || req.fd < 0)
+        ssize_t rn;
+        do {
+            rn = recv(d->control[1], &req, sizeof(req), 0);
+        } while (rn < 0 && errno == EINTR);
+        if (rn != (ssize_t)sizeof(req) || req.fd < 0)
             return 1;
         int placed = 0;
         for (int i = 0; i < DNSTT_MAX_FLOWS; i++) {
@@ -1122,16 +1223,12 @@ static int tick(nk_dnstt *d)
     if (pfds[1].revents & POLLIN) {
         int got_pkts = 0;
         if (d->doh) {
+            uint8_t rbuf[4096];
             for (int iter = 0; iter < 16; iter++) {
-                uint8_t lbuf[2];
-                ssize_t n = read(d->doh->rpipe[0], lbuf, 2);
-                if (n != 2)
+                ssize_t n = recv(d->doh->rpipe[0], rbuf, sizeof(rbuf), 0);
+                if (n <= 0)
                     break;
-                uint16_t rlen = ((uint16_t)lbuf[0] << 8) | lbuf[1];
-                uint8_t rbuf[4096];
-                if (rlen == 0 || rlen > sizeof(rbuf) || nk_read_full(d->doh->rpipe[0], rbuf, rlen) != 0)
-                    break;
-                int c = nk_dnstt_parse_response(rbuf, rlen, on_dns_kcp_pkt, d);
+                int c = nk_dnstt_parse_response(rbuf, (size_t)n, on_dns_kcp_pkt, d);
                 if (c > 0)
                     got_pkts += c;
             }
@@ -1141,6 +1238,8 @@ static int tick(nk_dnstt *d)
                 ssize_t n = recv(d->udp_fd, rbuf, sizeof(rbuf), 0);
                 if (n <= 0)
                     break;
+                if (n < 2 || !txid_valid(d, ((uint16_t)rbuf[0] << 8) | rbuf[1]))
+                    continue;
                 int c = nk_dnstt_parse_response(rbuf, (size_t)n, on_dns_kcp_pkt, d);
                 if (c > 0)
                     got_pkts += c;
@@ -1162,6 +1261,10 @@ static int tick(nk_dnstt *d)
 
     /* Update KCP & drain decrypted stream */
     nk_kcp_update(d->kcp, (uint32_t)(now_ms - d->start_ms));
+    if (nk_kcp_dead(d->kcp)) {
+        NK_LOGW("dnstt: KCP dead link, resetting session");
+        return -1;
+    }
     if (drain_kcp_to_noise(d) != 0)
         return -1;
 
@@ -1171,8 +1274,10 @@ static int tick(nk_dnstt *d)
         if (f->fd < 0)
             continue;
         short ev = pfds[i + 2].revents;
-        if (ev & (POLLERR | POLLNVAL))
+        if (ev & (POLLERR | POLLNVAL)) {
             f->dead = 1;
+            f->rx_len = 0;
+        }
         if (f->rx_len > 0) {
             while (f->rx_len > 0) {
                 size_t chunk = f->rx_cap - f->rx_head;
@@ -1190,6 +1295,7 @@ static int tick(nk_dnstt *d)
                     break;
                 } else {
                     f->dead = 1;
+                    f->rx_len = 0;
                     break;
                 }
             }
@@ -1207,11 +1313,12 @@ static int tick(nk_dnstt *d)
                 (void)smux_send_frame(d, SMUX_CMD_UPD, f->sid, upd, 8);
             }
         }
-        if (!f->dead && (ev & POLLIN) && d->state == DS_READY && f->sid && !f->socks_stage) {
-            int32_t inflight = (int32_t)(f->num_written - f->peer_consumed);
-            int32_t win = (int32_t)f->peer_window - inflight;
+        if (!f->dead && (ev & POLLIN) && d->state == DS_READY && f->sid && !f->socks_stage &&
+            nk_kcp_waitsnd(d->kcp) < DNSTT_KCP_BACKPRESSURE) {
+            int64_t inflight = (int64_t)(uint32_t)(f->num_written - f->peer_consumed);
+            int64_t win = (int64_t)f->peer_window - inflight;
             if (win > 0) {
-                size_t want = (size_t)win > SMUX_MAX_FRAME ? SMUX_MAX_FRAME : (size_t)win;
+                size_t want = (uint64_t)win > SMUX_MAX_FRAME ? SMUX_MAX_FRAME : (size_t)win;
                 uint8_t buf[SMUX_MAX_FRAME];
                 ssize_t n = recv(f->fd, buf, want, 0);
                 if (n > 0) {

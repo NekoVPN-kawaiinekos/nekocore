@@ -234,6 +234,7 @@ int nk_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]
     fe_inv(z2, z2);
     fe_mul(x2, x2, z2);
     fe_pack(out, x2);
+    nk_memzero(e, sizeof(e));
     return 0;
 }
 
@@ -254,11 +255,13 @@ static void car25519(gf o)
 
 static void sel25519(gf p, gf q, int b)
 {
-    i64 c = ~(i64)(b - 1);
+    uint64_t mask = (uint64_t)0 - (uint64_t)(b & 1);
     for (int i = 0; i < 16; i++) {
-        i64 t = c & (p[i] ^ q[i]);
-        p[i] ^= t;
-        q[i] ^= t;
+        uint64_t pu = (uint64_t)p[i];
+        uint64_t qu = (uint64_t)q[i];
+        uint64_t t = mask & (pu ^ qu);
+        p[i] = (i64)(pu ^ t);
+        q[i] = (i64)(qu ^ t);
     }
 }
 
@@ -431,6 +434,7 @@ int nk_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]
     inv25519(x + 32, x + 32);
     gf_mul(x + 16, x + 16, x + 32);
     pack25519(out, x + 16);
+    nk_memzero(z, sizeof(z));
     return 0;
 }
 

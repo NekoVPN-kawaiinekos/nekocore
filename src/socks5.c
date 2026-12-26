@@ -12,7 +12,7 @@ static int read_exact(int fd, void *buf, size_t len)
 int nk_socks5_greeting(int fd, const char *user, const char *pass, char *err, size_t errlen)
 {
     unsigned char buf[258];
-    int want_auth = user && *user;
+    int want_auth = (user && *user) || (pass && *pass);
     if (read_exact(fd, buf, 2) < 0) {
         snprintf(err, errlen, "socks5: connection closed during greeting");
         return -1;
@@ -46,6 +46,7 @@ int nk_socks5_greeting(int fd, const char *user, const char *pass, char *err, si
 
     /* RFC 1929 */
     unsigned char a[513];
+    memset(a, 0, sizeof(a));
     if (read_exact(fd, a, 2) < 0 || a[0] != 1)
         goto authfail;
     size_t ulen = a[1];
@@ -56,8 +57,17 @@ int nk_socks5_greeting(int fd, const char *user, const char *pass, char *err, si
     if (read_exact(fd, &plen, 1) < 0 || read_exact(fd, a + ulen + 1, plen) < 0)
         goto authfail;
     a[ulen + 1 + plen] = '\0';
-    if (strcmp((char *)a, user) != 0 || strcmp((char *)a + ulen + 1, pass ? pass : "") != 0)
-        goto authfail;
+    {
+        const char *exp_u = user ? user : "";
+        const char *exp_p = pass ? pass : "";
+        size_t exp_ul = strlen(exp_u);
+        size_t exp_pl = strlen(exp_p);
+        int u_ok = (ulen == exp_ul) && (nk_ct_memcmp(a, exp_u, exp_ul) == 0);
+        int p_ok = (plen == exp_pl) && (nk_ct_memcmp(a + ulen + 1, exp_p, exp_pl) == 0);
+        nk_memzero(a, sizeof(a));
+        if (!u_ok || !p_ok)
+            goto authfail;
+    }
     {
         unsigned char good[2] = { 1, 0 };
         if (nk_write_all(fd, good, 2) < 0) {
@@ -67,6 +77,7 @@ int nk_socks5_greeting(int fd, const char *user, const char *pass, char *err, si
     }
     return 0;
 authfail: {
+        nk_memzero(a, sizeof(a));
         unsigned char bad[2] = { 1, 1 };
         nk_write_all(fd, bad, 2);
         snprintf(err, errlen, "socks5: authentication failed");
@@ -95,6 +106,13 @@ int nk_socks5_request(int fd, int *cmd, char host[256], int *port, char *err, si
         unsigned char l;
         if (read_exact(fd, &l, 1) < 0 || l == 0 || read_exact(fd, host, l) < 0)
             goto shortread;
+        for (size_t i = 0; i < l; i++) {
+            unsigned char ch = (unsigned char)host[i];
+            if (ch <= 0x20 || ch >= 0x7f || ch == '/' || ch == '\\') {
+                snprintf(err, errlen, "socks5: invalid domain byte");
+                return -1;
+            }
+        }
         host[l] = '\0';
     } else if (buf[3] == 4) {
         unsigned char a[16];
@@ -109,6 +127,10 @@ int nk_socks5_request(int fd, int *cmd, char host[256], int *port, char *err, si
     if (read_exact(fd, pb, 2) < 0)
         goto shortread;
     *port = (pb[0] << 8) | pb[1];
+    if (*cmd == 1 && *port == 0) {
+        snprintf(err, errlen, "socks5: invalid port 0");
+        return -1;
+    }
     return 0;
 
 shortread:

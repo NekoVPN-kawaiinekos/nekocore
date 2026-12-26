@@ -9,7 +9,7 @@
 # Android package manager extracts it into nativeLibraryDir, where the app can
 # exec() it. mbedTLS is downloaded once, pinned by SHA-256, and linked
 # statically. The r15c toolchain builds a standalone ARMv7 or x86 command called
-# nekocore using the legacy GNU toolchain (see docs/BUILDING.md).
+# nekocore using the legacy GNU toolchain.
 set -euo pipefail
 
 NDK=${1:?usage: build-android.sh <ndk-dir> <abi> <output-dir>}
@@ -37,7 +37,12 @@ case $ABI in
     *) echo "unsupported ABI: $ABI" >&2; exit 1 ;;
 esac
 
-HOST_TAG=linux-x86_64
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)  HOST_TAG=linux-x86_64 ;;
+    Darwin-*)      HOST_TAG=darwin-x86_64 ;;
+    *)             HOST_TAG=linux-x86_64 ;;
+esac
+NO_PIE_FLAG=0
 if [[ $API == 9 || $API == 14 || ( $API == 19 && -d $NDK/platforms ) ]]; then
     # Pre-Jelly Bean needs a non-PIE executable. Use the platform's own
     # libc stubs so unavailable bionic functions fail at link time.
@@ -75,6 +80,8 @@ if [[ $API == 9 || $API == 14 || ( $API == 19 && -d $NDK/platforms ) ]]; then
     if [[ $API == 19 ]]; then
         FLAGS+=" -fPIE"
         LINK_FLAGS+=" -pie"
+    else
+        NO_PIE_FLAG=1
     fi
     TARGET=$OUT/nekocore
 else
@@ -101,8 +108,11 @@ JOBS=$(nproc 2>/dev/null || echo 4)
 SRC=$BUILD/mbedtls-$MBEDTLS_VERSION
 if [ ! -d "$SRC" ]; then
     echo "== fetching mbedTLS $MBEDTLS_VERSION"
-    curl -fsSL "$MBEDTLS_URL" -o "$BUILD/mbedtls.tar.bz2"
-    echo "$MBEDTLS_SHA256  $BUILD/mbedtls.tar.bz2" | sha256sum -c -
+    TAR_TMP="$BUILD/mbedtls.tar.bz2.$$"
+    trap 'rm -f "$TAR_TMP"' EXIT
+    curl -fsSL "$MBEDTLS_URL" -o "$TAR_TMP"
+    echo "$MBEDTLS_SHA256  $TAR_TMP" | sha256sum -c -
+    mv "$TAR_TMP" "$BUILD/mbedtls.tar.bz2"
     tar xjf "$BUILD/mbedtls.tar.bz2" -C "$BUILD"
 fi
 
@@ -126,9 +136,16 @@ NK_BUILD=$BUILD/nk
 if [[ -n ${NEKOCORE_ANDROID_LEGACY_CA:-} ]]; then
     NK_BUILD=$BUILD/nk-lite
     mkdir -p "$NK_BUILD"
-    python3 - "$NEKOCORE_ANDROID_LEGACY_CA" "$NK_BUILD/android_ca.h" <<'PYTHON'
-import pathlib, ssl, sys
+    python3 - "$NEKOCORE_ANDROID_LEGACY_CA" "$NK_BUILD/android_ca.h" "${NEKOCORE_ANDROID_LEGACY_CA_SHA256:-}" <<'PYTHON'
+import hashlib, pathlib, ssl, sys
 der = ssl.PEM_cert_to_DER_cert(pathlib.Path(sys.argv[1]).read_text())
+if not der:
+    raise SystemExit("empty legacy CA certificate")
+pin = sys.argv[3].strip().lower()
+if pin:
+    got = hashlib.sha256(der).hexdigest()
+    if got != pin:
+        raise SystemExit(f"legacy CA SHA-256 mismatch: got {got}, expected {pin}")
 header = pathlib.Path(sys.argv[2])
 text = "static const unsigned char legacy_ca[] = {" + ",".join(map(str, der)) + "};\n"
 if not header.exists() or header.read_text() != text:
@@ -152,10 +169,14 @@ if [[ ${NEKOCORE_ANDROID_BRIDGE:-0} == 1 ]]; then
 fi
 echo "== building ${TARGET##*/} for $ABI"
 make -C "$HERE" -j"$JOBS" "$goal" QUIC="$quic" TLS=mbedtls BUILD="$NK_BUILD" \
+    NO_PIE="$NO_PIE_FLAG" PKG_CONFIG=false \
     CC="$CC" AR="$AR" \
-    CFLAGS="$FLAGS -std=c99 -D_GNU_SOURCE -DNK_TLS_MBEDTLS $THREAD_FLAGS -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include -I$SRC/include" \
+    TLS_CFLAGS="-I$SRC/include" \
+    TLS_LIBS="-lmbedtls -lmbedx509 -lmbedcrypto" \
+    CFLAGS="$FLAGS $THREAD_FLAGS" \
     LDFLAGS="$LINK_FLAGS -L$SRC/library"
 
-cp "$NK_BUILD/mbedtls$suffix/$binary" "$TARGET"
-"$STRIP" "$TARGET"
+cp "$NK_BUILD/mbedtls$suffix/$binary" "$TARGET.tmp.$$"
+"$STRIP" "$TARGET.tmp.$$"
+mv "$TARGET.tmp.$$" "$TARGET"
 echo "== wrote $TARGET"

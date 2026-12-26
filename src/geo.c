@@ -14,6 +14,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
 #include <regex.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -143,9 +145,13 @@ static int ipset_add_cidr_str(nk_ipset *s, const char *cidr)
     if (inet_pton(AF_INET, buf, ip4) == 1) {
         long pfx = 32;
         if (slash) {
+            const char *ps = slash + 1;
+            if (*ps < '0' || *ps > '9')
+                return -1;
             char *end = NULL;
-            pfx = strtol(slash + 1, &end, 10);
-            if (!end || *end != '\0' || pfx < 0 || pfx > 32)
+            errno = 0;
+            pfx = strtol(ps, &end, 10);
+            if (errno || !end || end == ps || *end != '\0' || pfx < 0 || pfx > 32)
                 return -1;
         }
         return ipset_add_cidr_bytes(s, ip4, 4, (uint32_t)pfx);
@@ -153,9 +159,13 @@ static int ipset_add_cidr_str(nk_ipset *s, const char *cidr)
     if (inet_pton(AF_INET6, buf, ip6) == 1) {
         long pfx = 128;
         if (slash) {
+            const char *ps = slash + 1;
+            if (*ps < '0' || *ps > '9')
+                return -1;
             char *end = NULL;
-            pfx = strtol(slash + 1, &end, 10);
-            if (!end || *end != '\0' || pfx < 0 || pfx > 128)
+            errno = 0;
+            pfx = strtol(ps, &end, 10);
+            if (errno || !end || end == ps || *end != '\0' || pfx < 0 || pfx > 128)
                 return -1;
         }
         return ipset_add_cidr_bytes(s, ip6, 16, (uint32_t)pfx);
@@ -308,6 +318,7 @@ static int ip4_is_private(uint32_t v)
 {
     uint32_t o0 = v >> 24;
     uint32_t o1 = (v >> 16) & 0xffu;
+    uint32_t o2 = (v >> 8) & 0xffu;
     if (o0 == 0 || o0 == 10 || o0 == 127)
         return 1;
     if (o0 == 100 && o1 >= 64 && o1 <= 127) /* 100.64.0.0/10 CGNAT */
@@ -315,6 +326,8 @@ static int ip4_is_private(uint32_t v)
     if (o0 == 169 && o1 == 254) /* link-local */
         return 1;
     if (o0 == 172 && o1 >= 16 && o1 <= 31) /* 172.16.0.0/12 */
+        return 1;
+    if (o0 == 192 && o1 == 0 && o2 == 0) /* 192.0.0.0/24 IETF protocol assignments */
         return 1;
     if (o0 == 192 && o1 == 168) /* 192.168.0.0/16 */
         return 1;
@@ -327,14 +340,33 @@ static int ip6_is_private(const uint8_t v[16])
 {
     static const uint8_t unspec[16] = { 0 };
     static const uint8_t loop[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    static const uint8_t nat64_wk[12] = { 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const uint8_t nat64_loc[6] = { 0x00, 0x64, 0xff, 0x9b, 0x00, 0x01 };
+    static const uint8_t siit_pfx[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0 };
+    static const uint8_t v4compat[12] = { 0 };
     if (memcmp(v, unspec, 16) == 0 || memcmp(v, loop, 16) == 0)
         return 1;
     if ((v[0] & 0xfe) == 0xfc) /* fc00::/7 ULA */
         return 1;
     if (v[0] == 0xfe && (v[1] & 0xc0) == 0x80) /* fe80::/10 link-local */
         return 1;
+    if (v[0] == 0xfe && (v[1] & 0xc0) == 0xc0) /* fec0::/10 deprecated site-local */
+        return 1;
     if (v[0] == 0xff) /* ff00::/8 multicast */
         return 1;
+    if (v[0] == 0x01 && v[1] == 0x00 && v[2] == 0 && v[3] == 0 &&
+        v[4] == 0 && v[5] == 0 && v[6] == 0 && v[7] == 0) /* 100::/64 discard */
+        return 1;
+    if (v[0] == 0x20 && v[1] == 0x01 && v[2] == 0x0d && v[3] == 0xb8) /* 2001:db8::/32 doc */
+        return 1;
+    if (memcmp(v, nat64_loc, 6) == 0) /* 64:ff9b:1::/48 local-use NAT64 */
+        return 1;
+    if (memcmp(v, nat64_wk, 12) == 0 || memcmp(v, siit_pfx, 12) == 0 ||
+        memcmp(v, v4compat, 12) == 0) {
+        uint32_t v4 = ((uint32_t)v[12] << 24) | ((uint32_t)v[13] << 16) |
+                      ((uint32_t)v[14] << 8) | (uint32_t)v[15];
+        return ip4_is_private(v4);
+    }
     return 0;
 }
 
@@ -612,7 +644,7 @@ static int domset_add_domain(nk_domset *d, const char *s, size_t len, uint8_t ki
 
 static int domset_add_keyword(nk_domset *d, const char *s, size_t len)
 {
-    if (!len || len > 512)
+    if (!len || len > 512 || memchr(s, '\0', len) != NULL)
         return 0;
     if (d->kw_len + len + 1 > d->kw_cap) {
         size_t ncap = d->kw_cap ? d->kw_cap * 2 : 1024;
@@ -648,7 +680,9 @@ static int domset_add_keyword(nk_domset *d, const char *s, size_t len)
 
 static int domset_add_regex(nk_domset *d, const char *pat, size_t len)
 {
-    if (!len || len > 1024)
+    if (!len || len > 1024 || memchr(pat, '\0', len) != NULL)
+        return 0;
+    if (d->nregexes >= 256)
         return 0;
     char *z = (char *)malloc(len + 1);
     if (!z)
@@ -666,9 +700,11 @@ static int domset_add_regex(nk_domset *d, const char *pat, size_t len)
         d->cap_regexes = ncap;
     }
     int rc = regcomp(&d->regexes[d->nregexes], z, REG_EXTENDED | REG_ICASE | REG_NOSUB);
-    free(z);
     if (rc == 0)
         d->nregexes++;
+    else
+        NK_LOGW("routing: ignoring invalid regex '%s'", z);
+    free(z);
     return 0; /* ignore unsupported PCRE-only regexes gracefully */
 }
 
@@ -687,6 +723,7 @@ static int domset_add_succinct(nk_domset *d, nk_succinct_set *ss)
     return 0;
 }
 
+static pthread_mutex_t g_sort_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *g_sort_pool;
 
 static int cmp_dom_entry(const void *a, const void *b)
@@ -707,8 +744,11 @@ static void domset_finalize(nk_domset *d)
     if (d->finalized)
         return;
     if (d->nentries > 1) {
+        pthread_mutex_lock(&g_sort_mu);
         g_sort_pool = d->pool;
         qsort(d->entries, d->nentries, sizeof(dom_entry), cmp_dom_entry);
+        g_sort_pool = NULL;
+        pthread_mutex_unlock(&g_sort_mu);
         size_t w = 0;
         for (size_t i = 1; i < d->nentries; i++) {
             if (d->entries[i].len == d->entries[w].len &&
@@ -846,9 +886,11 @@ static void mmdb_close(nk_mmdb *m)
 
 static uint32_t mmdb_read_node(const nk_mmdb *m, uint32_t node, int bit)
 {
+    if (node >= m->node_count)
+        return m->node_count;
     size_t node_bytes = (m->record_size * 2) / 8;
     size_t off = (size_t)node * node_bytes;
-    if (off + node_bytes > m->tree_size)
+    if (off > m->tree_size || node_bytes > m->tree_size - off)
         return m->node_count;
     const uint8_t *p = m->data + off;
     if (m->record_size == 24) {
@@ -933,9 +975,9 @@ static int mmdb_decode_ptr(const uint8_t *base, size_t len, size_t *pos,
     return 0;
 }
 
-static int mmdb_skip_val(const uint8_t *base, size_t len, size_t *pos, int depth)
+static int mmdb_skip_val(const uint8_t *base, size_t len, size_t *pos, int depth, int *steps)
 {
-    if (depth > 16)
+    if (depth > 16 || ++(*steps) > 1024)
         return -1;
     uint8_t t = 0;
     uint32_t sz = 0;
@@ -947,29 +989,31 @@ static int mmdb_skip_val(const uint8_t *base, size_t len, size_t *pos, int depth
     }
     if (t == 7) { /* map */
         for (uint32_t i = 0; i < sz; i++) {
-            if (mmdb_skip_val(base, len, pos, depth + 1) != 0 ||
-                mmdb_skip_val(base, len, pos, depth + 1) != 0)
+            if (mmdb_skip_val(base, len, pos, depth + 1, steps) != 0 ||
+                mmdb_skip_val(base, len, pos, depth + 1, steps) != 0)
                 return -1;
         }
         return 0;
     }
     if (t == 11) { /* array */
         for (uint32_t i = 0; i < sz; i++) {
-            if (mmdb_skip_val(base, len, pos, depth + 1) != 0)
+            if (mmdb_skip_val(base, len, pos, depth + 1, steps) != 0)
                 return -1;
         }
         return 0;
     }
     if (t == 14) /* bool: stored in size */
         return 0;
-    if (*pos + sz > len)
+    if (sz > len - *pos)
         return -1;
     *pos += sz;
     return 0;
 }
 
-static int mmdb_read_uint(const uint8_t *base, size_t len, size_t *pos, uint32_t *out)
+static int mmdb_read_uint_d(const uint8_t *base, size_t len, size_t *pos, uint32_t *out, int depth)
 {
+    if (depth > 16)
+        return -1;
     uint8_t t = 0;
     uint32_t sz = 0;
     if (mmdb_decode_hdr(base, len, pos, &t, &sz) != 0)
@@ -978,9 +1022,9 @@ static int mmdb_read_uint(const uint8_t *base, size_t len, size_t *pos, uint32_t
         size_t ptr = 0;
         if (mmdb_decode_ptr(base, len, pos, sz, &ptr) != 0)
             return -1;
-        return mmdb_read_uint(base, len, &ptr, out);
+        return mmdb_read_uint_d(base, len, &ptr, out, depth + 1);
     }
-    if ((t != 5 && t != 6) || sz > 4 || *pos + sz > len)
+    if ((t != 5 && t != 6) || sz > 4 || sz > len - *pos)
         return -1;
     uint32_t v = 0;
     for (uint32_t i = 0; i < sz; i++)
@@ -989,8 +1033,16 @@ static int mmdb_read_uint(const uint8_t *base, size_t len, size_t *pos, uint32_t
     return 0;
 }
 
-static int mmdb_read_str(const uint8_t *base, size_t len, size_t *pos, char *out, size_t cap)
+static int mmdb_read_uint(const uint8_t *base, size_t len, size_t *pos, uint32_t *out)
 {
+    return mmdb_read_uint_d(base, len, pos, out, 0);
+}
+
+static int mmdb_read_str_d(const uint8_t *base, size_t len, size_t *pos, char *out, size_t cap,
+                           int depth)
+{
+    if (depth > 16 || !cap)
+        return -1;
     uint8_t t = 0;
     uint32_t sz = 0;
     if (mmdb_decode_hdr(base, len, pos, &t, &sz) != 0)
@@ -999,9 +1051,9 @@ static int mmdb_read_str(const uint8_t *base, size_t len, size_t *pos, char *out
         size_t ptr = 0;
         if (mmdb_decode_ptr(base, len, pos, sz, &ptr) != 0)
             return -1;
-        return mmdb_read_str(base, len, &ptr, out, cap);
+        return mmdb_read_str_d(base, len, &ptr, out, cap, depth + 1);
     }
-    if (t != 2 || *pos + sz > len)
+    if (t != 2 || sz > len - *pos)
         return -1;
     size_t cp = sz < cap - 1 ? sz : cap - 1;
     memcpy(out, base + *pos, cp);
@@ -1010,14 +1062,19 @@ static int mmdb_read_str(const uint8_t *base, size_t len, size_t *pos, char *out
     return 0;
 }
 
+static int mmdb_read_str(const uint8_t *base, size_t len, size_t *pos, char *out, size_t cap)
+{
+    return mmdb_read_str_d(base, len, pos, out, cap, 0);
+}
+
 static int mmdb_open(nk_mmdb *m, const char *path)
 {
     memset(m, 0, sizeof(*m));
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 32 || st.st_size > (64 << 20)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32 || st.st_size > (64 << 20)) {
         close(fd);
         return -1;
     }
@@ -1079,13 +1136,17 @@ static int mmdb_open(nk_mmdb *m, const char *path)
             if (mmdb_read_uint(mbase, mlen, &pos, &m->ip_version) != 0)
                 goto fail;
         } else {
-            if (mmdb_skip_val(mbase, mlen, &pos, 0) != 0)
+            int steps = 0;
+            if (mmdb_skip_val(mbase, mlen, &pos, 0, &steps) != 0)
                 goto fail;
         }
     }
     if (!m->node_count || (m->record_size != 24 && m->record_size != 28 && m->record_size != 32))
         goto fail;
-    m->tree_size = (size_t)m->node_count * ((m->record_size * 2) / 8);
+    size_t node_bytes = (m->record_size * 2) / 8;
+    if (fsz <= 16 || (size_t)m->node_count > (fsz - 16) / node_bytes)
+        goto fail;
+    m->tree_size = (size_t)m->node_count * node_bytes;
     m->data_section = m->tree_size + 16;
     if (m->data_section >= fsz)
         goto fail;
@@ -1104,9 +1165,9 @@ fail:
 }
 
 static int mmdb_extract_code(const uint8_t *base, size_t len, size_t pos,
-                             char out[32], int depth)
+                             char out[32], int depth, int *steps)
 {
-    if (depth > 8 || pos >= len)
+    if (depth > 8 || pos >= len || ++(*steps) > 1024)
         return -1;
     uint8_t t = 0;
     uint32_t sz = 0;
@@ -1117,7 +1178,7 @@ static int mmdb_extract_code(const uint8_t *base, size_t len, size_t pos,
         size_t ptr = 0;
         if (mmdb_decode_ptr(base, len, &pos, sz, &ptr) != 0)
             return -1;
-        return mmdb_extract_code(base, len, ptr, out, depth + 1);
+        return mmdb_extract_code(base, len, ptr, out, depth + 1, steps);
     }
     if (t == 2) { /* sing-geoip stores bare ISO string */
         pos = saved;
@@ -1131,10 +1192,10 @@ static int mmdb_extract_code(const uint8_t *base, size_t len, size_t pos,
             if (!strcmp(key, "iso_code"))
                 return mmdb_read_str(base, len, &pos, out, 32);
             if (!strcmp(key, "country") || !strcmp(key, "registered_country")) {
-                if (mmdb_extract_code(base, len, pos, out, depth + 1) == 0)
+                if (mmdb_extract_code(base, len, pos, out, depth + 1, steps) == 0)
                     return 0;
             }
-            if (mmdb_skip_val(base, len, &pos, depth + 1) != 0)
+            if (mmdb_skip_val(base, len, &pos, depth + 1, steps) != 0)
                 return -1;
         }
     }
@@ -1158,13 +1219,14 @@ static int mmdb_lookup(const nk_mmdb *m, int is_v6, uint32_t v4, const uint8_t v
             bit = (int)((v4 >> (31 - i)) & 1u);
         node = mmdb_read_node(m, node, bit);
     }
-    if (node <= m->node_count)
+    if (node <= m->node_count || (uint64_t)(node - m->node_count) < 16u)
         return 0;
-    size_t data_off = (size_t)(node - m->node_count) - 16;
-    if (m->data_section + data_off >= m->size)
+    size_t data_off = (size_t)(node - m->node_count) - 16u;
+    if (data_off >= m->size - m->data_section)
         return 0;
+    int steps = 0;
     return mmdb_extract_code(m->data + m->data_section, m->size - m->data_section,
-                             data_off, code, 0) == 0;
+                             data_off, code, 0, &steps) == 0;
 }
 
 /* ================================================================== */
@@ -1276,11 +1338,11 @@ typedef struct {
 static int map_file_ro(const char *path, mapped_file *mf)
 {
     memset(mf, 0, sizeof(*mf));
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (64 << 20)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (64 << 20)) {
         close(fd);
         return -1;
     }
@@ -1545,7 +1607,7 @@ static int load_xray_geoip_code(const char *path, const char *code, nk_ipset *ip
                             break;
                         }
                     }
-                    if (ipb && (iplen == 4 || iplen == 16))
+                    if (ipb && ((iplen == 4 && pfx <= 32) || (iplen == 16 && pfx <= 128)))
                         ipset_add_cidr_bytes(ips, ipb, iplen, (uint32_t)pfx);
                 } else if (fnum == 3 && wt == 0) {
                     uint64_t inv = 0;
@@ -1596,7 +1658,7 @@ static int load_singbox_geosite_db_tag(const char *path, const char *tag, nk_dom
             target_len = cnt;
         }
     }
-    if (!found || r.pos + target_off > r.len) {
+    if (!found || target_off > r.len - r.pos) {
         unmap_file_ro(&mf);
         return -1;
     }
@@ -1687,10 +1749,29 @@ static int srs_add_port_range(srs_rule *r, uint16_t from, uint16_t to)
     return 0;
 }
 
+static int parse_u16_strict(const char *s, long *out)
+{
+    if (!s || *s < '0' || *s > '9')
+        return -1;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || !end || end == s || *end != '\0' || v < 0 || v > 65535)
+        return -1;
+    *out = v;
+    return 0;
+}
+
 static void parse_port_range_str(const char *s, size_t len, port_range **out,
                                  size_t *nout, size_t *cap)
 {
     char buf[64];
+    while (len > 0 && (*s == ' ' || *s == '\t')) {
+        s++;
+        len--;
+    }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+        len--;
     if (!len || len >= sizeof(buf))
         return;
     memcpy(buf, s, len);
@@ -1701,13 +1782,23 @@ static void parse_port_range_str(const char *s, size_t len, port_range **out,
     long a = 0, b = 0;
     if (sep) {
         *sep = '\0';
-        a = buf[0] ? strtol(buf, NULL, 10) : 0;
-        b = sep[1] ? strtol(sep + 1, NULL, 10) : 65535;
+        if (buf[0]) {
+            if (parse_u16_strict(buf, &a) != 0)
+                return;
+        } else {
+            a = 0;
+        }
+        if (sep[1]) {
+            if (parse_u16_strict(sep + 1, &b) != 0)
+                return;
+        } else {
+            b = 65535;
+        }
     } else {
-        a = b = strtol(buf, NULL, 10);
+        if (parse_u16_strict(buf, &a) != 0)
+            return;
+        b = a;
     }
-    if (a < 0) a = 0;
-    if (b > 65535) b = 65535;
     if (a > b) {
         long t = a;
         a = b;
@@ -1734,19 +1825,19 @@ static int srs_read_succinct(bin_r *r, nk_succinct_set *out, int skip_only)
 
     uint64_t nleaves = 0, nbm = 0, nlab = 0;
     if (br_uvarint(r, &nleaves) != 0 || nleaves > (1u << 22) ||
-        r->pos + (size_t)nleaves * 8 > r->len)
+        nleaves > (r->len - r->pos) / 8)
         return -1;
     size_t leaves_off = r->pos;
     r->pos += (size_t)nleaves * 8;
 
     if (br_uvarint(r, &nbm) != 0 || nbm > (1u << 22) ||
-        r->pos + (size_t)nbm * 8 > r->len)
+        nbm > (r->len - r->pos) / 8)
         return -1;
     size_t bm_off = r->pos;
     r->pos += (size_t)nbm * 8;
 
     if (br_uvarint(r, &nlab) != 0 || nlab > (32u << 20) ||
-        r->pos + (size_t)nlab > r->len)
+        nlab > r->len - r->pos)
         return -1;
     size_t lab_off = r->pos;
     r->pos += (size_t)nlab;
@@ -1852,7 +1943,7 @@ static int srs_skip_prefix(bin_r *r)
     return 0;
 }
 
-static int srs_read_rule(bin_r *r, srs_rule *out, int depth);
+static int srs_read_rule(bin_r *r, srs_rule *out, int depth, size_t *budget);
 
 static int srs_read_default_rule(bin_r *r, srs_rule *out)
 {
@@ -1864,7 +1955,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
         switch (item) {
         case 0: { /* query_type: []uint16 */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0 || r->pos + (size_t)n * 2 > r->len)
+            if (br_uvarint(r, &n) != 0 || n > (r->len - r->pos) / 2)
                 return -1;
             r->pos += (size_t)n * 2;
             had_unsupported = 1;
@@ -1872,7 +1963,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
         }
         case 1: { /* network: []string */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0)
+            if (br_uvarint(r, &n) != 0 || n > r->len - r->pos)
                 return -1;
             for (uint64_t i = 0; i < n; i++) {
                 const uint8_t *s = NULL;
@@ -1900,7 +1991,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
         }
         case 3: { /* domain_keyword */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0)
+            if (br_uvarint(r, &n) != 0 || n > r->len - r->pos)
                 return -1;
             for (uint64_t i = 0; i < n; i++) {
                 const uint8_t *s = NULL;
@@ -1914,7 +2005,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
         }
         case 4: { /* domain_regex */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0)
+            if (br_uvarint(r, &n) != 0 || n > r->len - r->pos)
                 return -1;
             for (uint64_t i = 0; i < n; i++) {
                 const uint8_t *s = NULL;
@@ -1938,7 +2029,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
             break;
         case 7: { /* source_port: []uint16 */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0 || r->pos + (size_t)n * 2 > r->len)
+            if (br_uvarint(r, &n) != 0 || n > (r->len - r->pos) / 2)
                 return -1;
             r->pos += (size_t)n * 2;
             had_unsupported = 1;
@@ -1951,7 +2042,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
             break;
         case 9: { /* port: []uint16 */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0)
+            if (br_uvarint(r, &n) != 0 || n > (r->len - r->pos) / 2)
                 return -1;
             for (uint64_t i = 0; i < n; i++) {
                 uint16_t p = 0;
@@ -1964,7 +2055,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
         }
         case 10: { /* port_range: []string */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0)
+            if (br_uvarint(r, &n) != 0 || n > r->len - r->pos)
                 return -1;
             for (uint64_t i = 0; i < n; i++) {
                 const uint8_t *s = NULL;
@@ -1994,7 +2085,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
             break;
         case 18: { /* network_type: []uint8 */
             uint64_t n = 0;
-            if (br_uvarint(r, &n) != 0 || r->pos + (size_t)n > r->len)
+            if (br_uvarint(r, &n) != 0 || n > r->len - r->pos)
                 return -1;
             r->pos += (size_t)n;
             had_unsupported = 1;
@@ -2006,12 +2097,12 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
             break;
         case 21: { /* network_interface_address */
             uint64_t sz = 0;
-            if (br_uvarint(r, &sz) != 0)
+            if (br_uvarint(r, &sz) != 0 || sz > r->len - r->pos)
                 return -1;
             for (uint64_t i = 0; i < sz; i++) {
                 uint8_t k = 0;
                 uint64_t pc = 0;
-                if (br_u8(r, &k) != 0 || br_uvarint(r, &pc) != 0)
+                if (br_u8(r, &k) != 0 || br_uvarint(r, &pc) != 0 || pc > r->len - r->pos)
                     return -1;
                 for (uint64_t j = 0; j < pc; j++)
                     if (srs_skip_prefix(r) != 0)
@@ -2022,7 +2113,7 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
         }
         case 22: { /* default_interface_address */
             uint64_t pc = 0;
-            if (br_uvarint(r, &pc) != 0)
+            if (br_uvarint(r, &pc) != 0 || pc > r->len - r->pos)
                 return -1;
             for (uint64_t j = 0; j < pc; j++)
                 if (srs_skip_prefix(r) != 0)
@@ -2046,10 +2137,11 @@ static int srs_read_default_rule(bin_r *r, srs_rule *out)
     }
 }
 
-static int srs_read_rule(bin_r *r, srs_rule *out, int depth)
+static int srs_read_rule(bin_r *r, srs_rule *out, int depth, size_t *budget)
 {
-    if (depth > 32)
+    if (depth > 32 || *budget == 0)
         return -1;
+    (*budget)--;
     memset(out, 0, sizeof(*out));
     uint8_t rtype = 0;
     if (br_u8(r, &rtype) != 0)
@@ -2059,7 +2151,8 @@ static int srs_read_rule(bin_r *r, srs_rule *out, int depth)
     if (rtype == 1) {
         uint8_t mode = 0;
         uint64_t n = 0;
-        if (br_u8(r, &mode) != 0 || br_uvarint(r, &n) != 0 || n > 65536)
+        if (br_u8(r, &mode) != 0 || br_uvarint(r, &n) != 0 ||
+            n > 65536 || n > (r->len - r->pos) / 2 || n > *budget)
             return -1;
         out->is_logical = 1;
         out->logical_and = (mode == 0);
@@ -2069,7 +2162,7 @@ static int srs_read_rule(bin_r *r, srs_rule *out, int depth)
                 return -1;
             out->nsub = (size_t)n;
             for (size_t i = 0; i < (size_t)n; i++) {
-                if (srs_read_rule(r, &out->sub[i], depth + 1) != 0)
+                if (srs_read_rule(r, &out->sub[i], depth + 1, budget) != 0)
                     return -1;
             }
         }
@@ -2111,7 +2204,8 @@ static int load_srs_binary(const uint8_t *raw, size_t raw_len, nk_ruleset *out)
 
     bin_r r = { plain, plen, 0 };
     uint64_t nrules = 0;
-    if (br_uvarint(&r, &nrules) != 0 || nrules > 65536) {
+    size_t budget = 65536;
+    if (br_uvarint(&r, &nrules) != 0 || nrules > 65536 || nrules > (r.len - r.pos) / 2) {
         free(plain);
         return -1;
     }
@@ -2123,7 +2217,7 @@ static int load_srs_binary(const uint8_t *raw, size_t raw_len, nk_ruleset *out)
         }
         out->nrules = (size_t)nrules;
         for (size_t i = 0; i < (size_t)nrules; i++) {
-            if (srs_read_rule(&r, &out->rules[i], 0) != 0) {
+            if (srs_read_rule(&r, &out->rules[i], 0, &budget) != 0) {
                 free(plain);
                 return -1;
             }
@@ -2297,7 +2391,7 @@ static int srs_rule_match(const srs_rule *r, int is_udp, const char *host,
             }
         }
     } else if (r->has_unsupported_only) {
-        matched = 0;
+        return 0;
     } else {
         int has_cond = 0;
         matched = 1;
@@ -2382,15 +2476,34 @@ struct nk_router {
     int default_action;
 };
 
+static int has_dotdot_component(const char *s)
+{
+    const char *p = s;
+    while (*p) {
+        const char *sl = strchr(p, '/');
+        size_t len = sl ? (size_t)(sl - p) : strlen(p);
+        if (len == 2 && p[0] == '.' && p[1] == '.')
+            return 1;
+        if (!sl)
+            break;
+        p = sl + 1;
+    }
+    return 0;
+}
+
 static int resolve_asset_path(const char *asset_dir, const char *config_dir,
                               const char *name, char out[512])
 {
-    if (!name || !*name)
+    if (!name || !*name || nk_has_ctl(name))
         return -1;
     if (name[0] == '/') {
-        snprintf(out, 512, "%s", name);
+        int n = snprintf(out, 512, "%s", name);
+        if (n <= 0 || n >= 512)
+            return -1;
         return access(out, R_OK) == 0 ? 0 : -1;
     }
+    if (has_dotdot_component(name))
+        return -1;
     const char *dirs[4];
     size_t nd = 0;
     if (asset_dir && *asset_dir)
@@ -2402,9 +2515,19 @@ static int resolve_asset_path(const char *asset_dir, const char *config_dir,
         dirs[nd++] = config_dir;
     dirs[nd++] = ".";
     for (size_t i = 0; i < nd; i++) {
-        snprintf(out, 512, "%s/%s", dirs[i], name);
-        if (access(out, R_OK) == 0)
+        int n = snprintf(out, 512, "%s/%s", dirs[i], name);
+        if (n <= 0 || n >= 512)
+            continue;
+        if (access(out, R_OK) == 0) {
+            char real_dir[PATH_MAX], real_file[PATH_MAX];
+            if (!realpath(dirs[i], real_dir) || !realpath(out, real_file))
+                continue;
+            size_t dlen = strlen(real_dir);
+            if (strncmp(real_file, real_dir, dlen) != 0 ||
+                (real_file[dlen] != '/' && !(dlen == 1 && real_dir[0] == '/')))
+                continue;
             return 0;
+        }
     }
     return -1;
 }
@@ -2529,6 +2652,11 @@ nk_router *nk_router_build(const nk_profile *prof, const char *asset_dir,
             }
             if (load_ruleset_file(path, sp->format, &rt->rulesets[i]) != 0) {
                 NK_LOGW("rule_set '%s': failed to parse %s", sp->tag ? sp->tag : "", path);
+                for (size_t j = 0; j < rt->rulesets[i].nrules; j++)
+                    srs_rule_free(&rt->rulesets[i].rules[j]);
+                free(rt->rulesets[i].rules);
+                rt->rulesets[i].rules = NULL;
+                rt->rulesets[i].nrules = 0;
                 continue;
             }
             NK_LOGI("loaded rule_set '%s' (%s, %zu rules)", sp->tag ? sp->tag : "",
@@ -2796,6 +2924,18 @@ int nk_router_match(const nk_router *rt, const char *inbound_tag, int is_udp,
 /* TLS ClientHello SNI & HTTP/1.x Host Sniffer                        */
 /* ================================================================== */
 
+static int sniff_host_chars_ok(const uint8_t *p, size_t n)
+{
+    if (!n || n >= 255)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c <= 0x20 || c >= 0x7f || c == '/' || c == '\\')
+            return 0;
+    }
+    return 1;
+}
+
 static int sniff_tls_sni(const uint8_t *d, size_t len, char out[256])
 {
     if (len < 43 || d[0] != 0x16 || d[1] != 0x03 || d[2] > 0x04)
@@ -2807,6 +2947,9 @@ static int sniff_tls_sni(const uint8_t *d, size_t len, char out[256])
     const uint8_t *p = d + 5;
     if (avail < 38 || p[0] != 0x01) /* ClientHello */
         return 0;
+    size_t hs_len = ((size_t)p[1] << 16) | ((size_t)p[2] << 8) | p[3];
+    if (4 + hs_len < avail)
+        avail = 4 + hs_len;
     size_t pos = 4 + 2 + 32; /* hs hdr + version + random */
     if (pos + 1 > avail)
         return 0;
@@ -2845,7 +2988,7 @@ static int sniff_tls_sni(const uint8_t *d, size_t len, char out[256])
                 sp += 3;
                 if (sp + nlen > send)
                     break;
-                if (ntype == 0 && nlen > 0 && nlen < 255) {
+                if (ntype == 0 && sniff_host_chars_ok(p + sp, nlen)) {
                     memcpy(out, p + sp, nlen);
                     out[nlen] = '\0';
                     return 1;
@@ -2889,13 +3032,19 @@ static int sniff_http_host(const uint8_t *d, size_t len, char out[256])
             while (v < lend && (*v == ' ' || *v == '\t'))
                 v++;
             const char *vend = lend;
-            if (v < vend && *v != '[') {
+            if (v < vend && *v == '[') {
+                const char *rb = (const char *)memchr(v + 1, ']', (size_t)(vend - (v + 1)));
+                if (!rb)
+                    return 0;
+                v++;
+                vend = rb;
+            } else if (v < vend) {
                 const char *colon = (const char *)memchr(v, ':', (size_t)(vend - v));
                 if (colon)
                     vend = colon;
             }
             size_t hl = (size_t)(vend - v);
-            if (hl > 0 && hl < 255) {
+            if (sniff_host_chars_ok((const uint8_t *)v, hl)) {
                 memcpy(out, v, hl);
                 out[hl] = '\0';
                 return 1;

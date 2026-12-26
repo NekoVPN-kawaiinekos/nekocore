@@ -17,6 +17,7 @@
 
 #define HS_BUF 16384
 #define MAX_RECORD (16384 + 256)
+#define MAX_TRANSCRIPT (64u * 1024u)
 #define REALITY_VERSION_MAJOR 26
 #define REALITY_VERSION_MINOR 7
 #define REALITY_VERSION_PATCH 28
@@ -71,6 +72,7 @@ struct nk_reality {
     uint8_t app[MAX_RECORD];
     size_t app_len, app_pos;
     int app_eof;
+    int ccs_seen;
 };
 
 /* ------------------------------------------------------------------ */
@@ -135,17 +137,20 @@ static uint32_t rd_u24(const uint8_t *p)
 
 static int transcript_append(nk_reality *t, const uint8_t *data, size_t len)
 {
+    if (len > MAX_TRANSCRIPT || t->transcript_len > MAX_TRANSCRIPT - len)
+        return -1;
     if (t->transcript_len + len > t->transcript_cap) {
         size_t cap = t->transcript_cap ? t->transcript_cap * 2 : 4096;
         while (cap < t->transcript_len + len)
-            cap *= 2;
+            cap = cap > MAX_TRANSCRIPT / 2 ? MAX_TRANSCRIPT : cap * 2;
         uint8_t *nb = (uint8_t *)realloc(t->transcript, cap);
         if (!nb)
             return -1;
         t->transcript = nb;
         t->transcript_cap = cap;
     }
-    memcpy(t->transcript + t->transcript_len, data, len);
+    if (len)
+        memcpy(t->transcript + t->transcript_len, data, len);
     t->transcript_len += len;
     return 0;
 }
@@ -213,22 +218,22 @@ static int epoch_params(nk_reality *t, int epoch, int *aead, const uint8_t **key
         *key = t->s_hs_key;
         *iv = t->s_hs_iv;
         *seq = &t->s_hs_seq;
-        return t->hs_read_active;
+        return t->hs_read_active ? 0 : -1;
     case EPOCH_HS_C2S:
         *key = t->c_hs_key;
         *iv = t->c_hs_iv;
         *seq = &t->c_hs_seq;
-        return t->hs_write_active;
+        return t->hs_write_active ? 0 : -1;
     case EPOCH_AP_S2C:
         *key = t->s_ap_key;
         *iv = t->s_ap_iv;
         *seq = &t->s_ap_seq;
-        return t->ap_read_active;
+        return t->ap_read_active ? 0 : -1;
     case EPOCH_AP_C2S:
         *key = t->c_ap_key;
         *iv = t->c_ap_iv;
         *seq = &t->c_ap_seq;
-        return t->ap_write_active;
+        return t->ap_write_active ? 0 : -1;
     }
     return -1;
 }
@@ -289,8 +294,14 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
             snprintf(err, errlen, "reality: short record");
             return -1;
         }
-        if (hdr[0] == 20) /* ChangeCipherSpec */
+        if (hdr[0] == 20) { /* ChangeCipherSpec (RFC 8446 §5 middlebox compat) */
+            if (epoch == EPOCH_AP_S2C || t->ccs_seen || len != 1 || t->rec[0] != 1) {
+                snprintf(err, errlen, "reality: unexpected ChangeCipherSpec");
+                return -1;
+            }
+            t->ccs_seen = 1;
             continue;
+        }
 
         int aead = 0;
         const uint8_t *key = NULL, *iv = NULL;
@@ -304,6 +315,14 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
             *outlen = len;
             *type = hdr[0];
             return 0;
+        }
+        if (hdr[0] != 23 || hdr[1] != 0x03 || hdr[2] != 0x03) {
+            snprintf(err, errlen, "reality: invalid encrypted record header");
+            return -1;
+        }
+        if (*seq == UINT64_MAX) {
+            snprintf(err, errlen, "reality: read sequence overflow");
+            return -1;
         }
         uint8_t nonce[12];
         make_nonce(iv, *seq, nonce);
@@ -321,6 +340,10 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
             end--;
         if (end == 0) {
             snprintf(err, errlen, "reality: empty inner record");
+            return -1;
+        }
+        if (end - 1 > 16384) {
+            snprintf(err, errlen, "reality: plaintext exceeds 16384 bytes");
             return -1;
         }
         *type = out[end - 1];
@@ -344,12 +367,17 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
         first = 0;
         size_t n = len > 16384 ? 16384 : len;
         uint8_t *inner = t->wr_plain;
-        memcpy(inner, data, n);
+        if (n)
+            memcpy(inner, data, n);
         inner[n] = type;
         uint8_t *wire = t->wr_cipher;
         wire[1] = 0x03;
         wire[2] = 0x03;
         if (key) {
+            if (*seq == UINT64_MAX) {
+                snprintf(err, errlen, "reality: write sequence overflow");
+                return -1;
+            }
             wire[0] = 23;
             patch_u16(wire + 3, n + 1 + 16);
             uint8_t nonce[12];
@@ -371,7 +399,7 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
             ssize_t wr = (t->frag && t->frag->enabled)
                              ? nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, wire, 5 + clen)
                              : (nk_write_all(t->fd, wire, 5 + clen) == 0 ? (ssize_t)(5 + clen) : -1);
-            if (wr < 0) {
+            if (wr != (ssize_t)(5 + clen)) {
                 snprintf(err, errlen, "reality: write failed");
                 return -1;
             }
@@ -383,7 +411,7 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
             ssize_t wr = (t->frag && t->frag->enabled)
                              ? nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, wire, 5 + n)
                              : (nk_write_all(t->fd, wire, 5 + n) == 0 ? (ssize_t)(5 + n) : -1);
-            if (wr < 0) {
+            if (wr != (ssize_t)(5 + n)) {
                 snprintf(err, errlen, "reality: write failed");
                 return -1;
             }
@@ -419,9 +447,8 @@ static int hsr_fill(hs_reader *r, char *err, size_t errlen)
         return -1;
     }
     if (type != 22) {
-        /* post-handshake messages or noise: skip */
-        r->len = r->pos = 0;
-        return hsr_fill(r, err, errlen);
+        snprintf(err, errlen, "reality: unexpected record type %u during handshake", type);
+        return -1;
     }
     r->len = n;
     r->pos = 0;
@@ -524,14 +551,27 @@ static void ext_key_share(wbuf *w, const uint8_t *mlkem_ek, const uint8_t pub[32
 
 static void ext_alpn(wbuf *w, const char *proto)
 {
-    size_t n = proto ? strlen(proto) : 0;
-    if (!n)
+    if (!proto || !*proto)
+        return;
+    uint8_t list[256];
+    size_t o = 0;
+    const char *p = proto;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t n = comma ? (size_t)(comma - p) : strlen(p);
+        if (n > 0 && n <= 255 && o + 1 + n <= sizeof(list)) {
+            list[o++] = (uint8_t)n;
+            memcpy(list + o, p, n);
+            o += n;
+        }
+        p = comma ? comma + 1 : p + strlen(p);
+    }
+    if (!o)
         return;
     w_u16(w, 0x0010);
-    w_u16(w, (uint16_t)(n + 3));
-    w_u16(w, (uint16_t)(n + 1));
-    w_u8(w, (uint8_t)n);
-    w_bytes(w, proto, n);
+    w_u16(w, (uint16_t)(o + 2));
+    w_u16(w, (uint16_t)o);
+    w_bytes(w, list, o);
 }
 
 static void ext_psk_modes(wbuf *w)
@@ -564,12 +604,15 @@ static int build_client_hello(nk_reality *t, const nk_tls_cfg *cfg, uint8_t *out
     size_t extlen_at = w.len;
     w_u16(&w, 0);
 
-    ext_server_name(&w, cfg->sni ? cfg->sni : "localhost");
+    const char *sni = (cfg->sni && *cfg->sni) ? cfg->sni : "localhost";
+    if (strlen(sni) > 255)
+        return -1;
+    ext_server_name(&w, sni);
     ext_supported_groups(&w);
     ext_signature_algorithms(&w);
     ext_supported_versions(&w);
     ext_key_share(&w, t->mlkem_ek, t->client_pub);
-    ext_alpn(&w, cfg->alpn ? cfg->alpn : "h2");
+    ext_alpn(&w, (cfg->alpn && *cfg->alpn) ? cfg->alpn : "h2");
     ext_psk_modes(&w);
     /* empty session_ticket */
     w_u16(&w, 0x0023);
@@ -599,8 +642,11 @@ static int reality_auth(nk_reality *t, const nk_tls_cfg *cfg, uint8_t *hello, si
         return -1;
     }
     uint8_t prk[32];
-    if (nk_hkdf_extract_sha256(t->random, 20, shared, 32, prk) != 0 ||
-        nk_hkdf_expand_sha256(prk, (const uint8_t *)"REALITY", 7, t->auth_key, 32) != 0) {
+    int krc = nk_hkdf_extract_sha256(t->random, 20, shared, 32, prk) != 0 ||
+              nk_hkdf_expand_sha256(prk, (const uint8_t *)"REALITY", 7, t->auth_key, 32) != 0;
+    nk_memzero(shared, sizeof(shared));
+    nk_memzero(prk, sizeof(prk));
+    if (krc) {
         snprintf(err, errlen, "reality: auth key derivation failed");
         return -1;
     }
@@ -625,9 +671,10 @@ static int reality_auth(nk_reality *t, const nk_tls_cfg *cfg, uint8_t *hello, si
      * the message was built. Seal replaces the session id with ct||tag. */
     uint8_t sealed[32];
     size_t slen = 0;
-    if (nk_aead_seal(NK_AEAD_AES256GCM, t->auth_key, t->random + 20, hello, hello_len, plain,
-                     sizeof(plain), sealed, &slen) != 0 ||
-        slen != 32) {
+    int src = nk_aead_seal(NK_AEAD_AES256GCM, t->auth_key, t->random + 20, hello, hello_len, plain,
+                           sizeof(plain), sealed, &slen);
+    nk_memzero(plain, sizeof(plain));
+    if (src != 0 || slen != 32) {
         snprintf(err, errlen, "reality: session sealing failed");
         return -1;
     }
@@ -653,6 +700,10 @@ static int parse_server_hello(nk_reality *t, const uint8_t *body, size_t len,
         snprintf(err, errlen, "reality: short ServerHello");
         return -1;
     }
+    if (rd_u16(body) != 0x0303) {
+        snprintf(err, errlen, "reality: invalid ServerHello legacy version");
+        return -1;
+    }
     const uint8_t *p = body + 2;
     if (!memcmp(p, hrr_random, 32)) {
         *hrr = 1;
@@ -660,15 +711,23 @@ static int parse_server_hello(nk_reality *t, const uint8_t *body, size_t len,
     }
     p += 32;
     size_t sid = *p++;
-    if (sid > 32 || (size_t)(body + len - p) < sid + 2 + 1 + 2)
+    if (sid > 32 || (size_t)(body + len - p) < sid + 2 + 1 + 2) {
+        snprintf(err, errlen, "reality: malformed ServerHello session id");
         return -1;
+    }
     p += sid;
     uint16_t suite = rd_u16(p);
+    if (p[2] != 0) {
+        snprintf(err, errlen, "reality: non-zero compression method");
+        return -1;
+    }
     p += 2 + 1;
     size_t extlen = rd_u16(p);
     p += 2;
-    if ((size_t)(body + len - p) < extlen)
+    if ((size_t)(body + len - p) != extlen) {
+        snprintf(err, errlen, "reality: malformed ServerHello extensions length");
         return -1;
+    }
 
     t->aead = suite == 0x1303 ? NK_AEAD_CHACHA20POLY1305 : NK_AEAD_AES128GCM;
     if (suite != 0x1303 && suite != 0x1301) {
@@ -680,22 +739,32 @@ static int parse_server_hello(nk_reality *t, const uint8_t *body, size_t len,
     int have_versions = 0, have_share = 0;
     const uint8_t *ep = p;
     const uint8_t *ee = p + extlen;
-    while (ep + 4 <= ee) {
+    while (ep < ee) {
+        if ((size_t)(ee - ep) < 4) {
+            snprintf(err, errlen, "reality: truncated ServerHello extension header");
+            return -1;
+        }
         uint16_t type = rd_u16(ep);
         size_t elen = rd_u16(ep + 2);
         ep += 4;
-        if ((size_t)(ee - ep) < elen)
-            break;
-        if (type == 0x002b && elen >= 2) {
-            if (rd_u16(ep) != 0x0304) {
+        if ((size_t)(ee - ep) < elen) {
+            snprintf(err, errlen, "reality: truncated ServerHello extension");
+            return -1;
+        }
+        if (type == 0x002b) {
+            if (have_versions || elen != 2 || rd_u16(ep) != 0x0304) {
                 snprintf(err, errlen, "reality: server did not choose TLS 1.3");
                 return -1;
             }
             have_versions = 1;
-        } else if (type == 0x0033 && elen >= 4) {
+        } else if (type == 0x0033) {
+            if (have_share || elen < 4) {
+                snprintf(err, errlen, "reality: malformed server key share");
+                return -1;
+            }
             uint16_t grp = rd_u16(ep);
             size_t klen = rd_u16(ep + 2);
-            if (elen < 4 + klen) {
+            if (elen != 4 + klen) {
                 snprintf(err, errlen, "reality: malformed server key share");
                 return -1;
             }
@@ -741,14 +810,14 @@ static int der_tlv(der *d, uint8_t *tag, const uint8_t **val, size_t *vlen)
     size_t off = 2;
     if (l & 0x80) {
         int n = (int)(l & 0x7f);
-        if (n > 4 || d->len < 2 + (size_t)n)
+        if (n == 0 || n > 4 || d->len < 2 + (size_t)n)
             return -1;
         l = 0;
         for (int i = 0; i < n; i++)
             l = (l << 8) | d->p[2 + i];
         off += (size_t)n;
     }
-    if (d->len < off + l)
+    if (l > d->len - off)
         return -1;
     *tag = t;
     *val = d->p + off;
@@ -777,7 +846,7 @@ static int cert_extract(const uint8_t *cert, size_t certlen, const uint8_t **pub
 
     if (der_tlv(&seq, &tag, &val, &vlen) != 0 || tag != 0x30)
         return -1; /* signatureAlgorithm */
-    if (der_tlv(&seq, &tag, &val, &vlen) != 0 || tag != 0x03 || vlen < 2)
+    if (der_tlv(&seq, &tag, &val, &vlen) != 0 || tag != 0x03 || vlen < 2 || val[0] != 0)
         return -1; /* signatureValue */
     *signature = val + 1; /* skip unused-bits byte */
     *siglen = vlen - 1;
@@ -802,29 +871,48 @@ static int cert_extract(const uint8_t *cert, size_t certlen, const uint8_t **pub
         return -1;
     if (der_tlv(&spki, &tag, &val, &vlen) != 0 || tag != 0x30)
         return -1; /* algorithm */
+    /* Require Ed25519 OID 1.3.101.112 (06 03 2b 65 70) */
+    {
+        static const uint8_t ed25519_oid[3] = { 0x2b, 0x65, 0x70 };
+        der alg = { val, vlen };
+        uint8_t atag;
+        const uint8_t *aval;
+        size_t alen;
+        if (der_tlv(&alg, &atag, &aval, &alen) != 0 || atag != 0x06 || alen != 3 ||
+            memcmp(aval, ed25519_oid, 3) != 0)
+            return -1;
+    }
     if (der_tlv(&spki, &tag, &val, &vlen) != 0 || tag != 0x03 || vlen != 33 || val[0] != 0)
         return -1;
     *pubkey = val + 1;
     return 0;
 }
 
-static int check_reality_cert(nk_reality *t, const uint8_t *body, size_t len, char *err,
-                              size_t errlen)
+static int check_reality_cert(nk_reality *t, const uint8_t *body, size_t len,
+                              uint8_t out_pub[32], char *err, size_t errlen)
 {
-    if (len < 4)
+    if (len < 4) {
+        snprintf(err, errlen, "reality: truncated Certificate message");
         return -1;
+    }
     size_t ctxlen = body[0];
-    const uint8_t *p = body + 1 + ctxlen;
-    if (p + 3 > body + len)
+    if (ctxlen != 0 || len - 1 < 3) {
+        snprintf(err, errlen, "reality: invalid Certificate context");
         return -1;
+    }
+    const uint8_t *p = body + 1;
     size_t listlen = rd_u24(p);
     p += 3;
-    if ((size_t)(body + len - p) < listlen || listlen < 3)
+    if ((size_t)(body + len - p) < listlen || listlen < 3) {
+        snprintf(err, errlen, "reality: truncated Certificate list");
         return -1;
+    }
     size_t clen = rd_u24(p);
     p += 3;
-    if (clen > listlen - 3 || clen == 0)
+    if (clen > listlen - 3 || clen == 0) {
+        snprintf(err, errlen, "reality: invalid leaf Certificate length");
         return -1;
+    }
 
     const uint8_t *pub = NULL, *sig = NULL;
     size_t siglen = 0;
@@ -833,11 +921,14 @@ static int check_reality_cert(nk_reality *t, const uint8_t *body, size_t len, ch
         return -1;
     }
     uint8_t mac[64];
-    if (nk_hmac_sha512(t->auth_key, 32, pub, 32, mac) != 0 ||
-        memcmp(mac, sig, 64) != 0) {
+    int ok = nk_hmac_sha512(t->auth_key, 32, pub, 32, mac) == 0 &&
+             nk_ct_memcmp(mac, sig, 64) == 0;
+    nk_memzero(mac, sizeof(mac));
+    if (!ok) {
         snprintf(err, errlen, "reality: server authentication failed (real certificate?)");
         return -1;
     }
+    memcpy(out_pub, pub, 32);
     return 0;
 }
 
@@ -861,11 +952,11 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
     t->frag = cfg->tcp_frag;
 
     if (nk_x25519_keypair(t->client_pub, t->client_priv) != 0 ||
-        nk_mlkem768_keypair(t->mlkem_ek, t->mlkem_dk) != 0) {
+        nk_mlkem768_keypair(t->mlkem_ek, t->mlkem_dk) != 0 ||
+        nk_rand_bytes(t->random, 32) != 0) {
         snprintf(err, errlen, "reality: key generation failed");
         goto fail;
     }
-    nk_rand_bytes(t->random, 32);
 
     uint8_t *ch = t->scratch;
     uint8_t *body = t->scratch + 4096;
@@ -893,6 +984,10 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         snprintf(err, errlen, "reality: expected ServerHello, got %u", type);
         goto fail;
     }
+    if (r.pos != r.len) {
+        snprintf(err, errlen, "reality: trailing plaintext after ServerHello");
+        goto fail;
+    }
     uint8_t server_share[NK_MLKEM768_CT + 32];
     size_t share_len = 0;
     int share_group = 0;
@@ -917,16 +1012,23 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         size_t shared_len = 0;
         if (share_group == 4588) {
             uint8_t mss[32], xss[32];
-            if (nk_mlkem768_decaps(mss, server_share, t->mlkem_dk) != 0 ||
-                nk_x25519_shared(xss, t->client_priv, server_share + NK_MLKEM768_CT) != 0) {
+            int krc = nk_mlkem768_decaps(mss, server_share, t->mlkem_dk) != 0 ||
+                      nk_x25519_shared(xss, t->client_priv, server_share + NK_MLKEM768_CT) != 0;
+            if (!krc) {
+                memcpy(shared, mss, 32);
+                memcpy(shared + 32, xss, 32);
+                shared_len = 64;
+            }
+            nk_memzero(mss, sizeof(mss));
+            nk_memzero(xss, sizeof(xss));
+            if (krc) {
+                nk_memzero(shared, sizeof(shared));
                 snprintf(err, errlen, "reality: hybrid key agreement failed");
                 goto fail;
             }
-            memcpy(shared, mss, 32);
-            memcpy(shared + 32, xss, 32);
-            shared_len = 64;
         } else {
             if (nk_x25519_shared(shared, t->client_priv, server_share) != 0) {
+                nk_memzero(shared, sizeof(shared));
                 snprintf(err, errlen, "reality: shared secret failed");
                 goto fail;
             }
@@ -934,10 +1036,14 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         }
         uint8_t zeros[32] = { 0 };
         uint8_t early[32], derived[32], empty_hash[32];
-        if (nk_sha256("", 0, empty_hash) != 0 ||
-            nk_hkdf_extract_sha256(NULL, 0, zeros, 32, early) != 0 ||
-            derive_secret_th(early, "derived", empty_hash, derived) != 0 ||
-            nk_hkdf_extract_sha256(derived, 32, shared, shared_len, t->hs_secret) != 0) {
+        int ksrc = nk_sha256("", 0, empty_hash) != 0 ||
+                   nk_hkdf_extract_sha256(NULL, 0, zeros, 32, early) != 0 ||
+                   derive_secret_th(early, "derived", empty_hash, derived) != 0 ||
+                   nk_hkdf_extract_sha256(derived, 32, shared, shared_len, t->hs_secret) != 0;
+        nk_memzero(shared, sizeof(shared));
+        nk_memzero(early, sizeof(early));
+        nk_memzero(derived, sizeof(derived));
+        if (ksrc) {
             snprintf(err, errlen, "reality: key schedule failed");
             goto fail;
         }
@@ -955,40 +1061,68 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         t->c_hs_seq = t->s_hs_seq = 0;
     }
 
-    /* EncryptedExtensions, Certificate, CertificateVerify, Finished */
+    /* EncryptedExtensions -> Certificate -> CertificateVerify -> Finished */
     r.epoch = EPOCH_HS_S2C;
-    int got_finished = 0, authenticated = 0;
-    while (!got_finished) {
+    int state = 0; /* 0=EE, 1=Cert, 2=CertVerify, 3=Finished */
+    uint8_t server_pub[32];
+    memset(server_pub, 0, sizeof(server_pub));
+    while (state < 4) {
         if (hsr_msg(&r, &type, body, 8192, &blen, err, errlen) != 0)
             goto fail;
         uint8_t mhdr[4] = { type, (uint8_t)(blen >> 16), (uint8_t)(blen >> 8), (uint8_t)blen };
 
-        if (type == 8) { /* EncryptedExtensions */
+        if (type == 8 && state == 0) { /* EncryptedExtensions */
             if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
                 goto fail;
-        } else if (type == 11) { /* Certificate */
-            if (authenticated || check_reality_cert(t, body, blen, err, errlen) != 0)
+            state = 1;
+        } else if (type == 11 && state == 1) { /* Certificate */
+            if (check_reality_cert(t, body, blen, server_pub, err, errlen) != 0)
                 goto fail;
-            authenticated = 1;
             if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
                 goto fail;
-        } else if (type == 15) { /* CertificateVerify */
-            if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
+            state = 2;
+        } else if (type == 15 && state == 2) { /* CertificateVerify */
+            if (blen != 4 + 64 || rd_u16(body) != 0x0807 || rd_u16(body + 2) != 64) {
+                snprintf(err, errlen, "reality: invalid CertificateVerify");
                 goto fail;
-        } else if (type == 20) { /* Finished */
-            uint8_t th[32], fk[32], want[32];
-            if (!authenticated || transcript_hash(t, th) != 0 ||
-                expand_label(t->s_hs_secret, "finished", NULL, 0, fk, 32) != 0 ||
-                nk_hmac_sha256(fk, 32, th, 32, want) != 0 || blen != 32 ||
-                memcmp(want, body, 32) != 0) {
-                snprintf(err, errlen, "reality: server Finished verification failed");
+            }
+            uint8_t th[32], cv_in[64 + 34 + 32];
+            memset(cv_in, 0x20, 64);
+            memcpy(cv_in + 64, "TLS 1.3, server CertificateVerify", 34); /* includes NUL */
+            if (transcript_hash(t, th) != 0) {
+                snprintf(err, errlen, "reality: transcript hash failed");
+                goto fail;
+            }
+            memcpy(cv_in + 64 + 34, th, 32);
+            if (nk_ed25519_verify(body + 4, cv_in, sizeof(cv_in), server_pub) != 0) {
+                snprintf(err, errlen, "reality: CertificateVerify signature invalid");
                 goto fail;
             }
             if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
                 goto fail;
-            got_finished = 1;
+            state = 3;
+        } else if (type == 20 && state == 3) { /* Finished */
+            uint8_t th[32], fk[32], want[32];
+            int fok = transcript_hash(t, th) == 0 &&
+                      expand_label(t->s_hs_secret, "finished", NULL, 0, fk, 32) == 0 &&
+                      nk_hmac_sha256(fk, 32, th, 32, want) == 0 && blen == 32 &&
+                      nk_ct_memcmp(want, body, 32) == 0;
+            nk_memzero(fk, sizeof(fk));
+            nk_memzero(want, sizeof(want));
+            if (!fok) {
+                snprintf(err, errlen, "reality: server Finished verification failed");
+                goto fail;
+            }
+            if (r.pos != r.len) {
+                snprintf(err, errlen, "reality: trailing handshake data after Finished");
+                goto fail;
+            }
+            if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, body, blen) != 0)
+                goto fail;
+            state = 4;
         } else {
-            snprintf(err, errlen, "reality: unexpected handshake message %u", type);
+            snprintf(err, errlen, "reality: unexpected handshake message %u (state %d)", type,
+                     state);
             goto fail;
         }
     }
@@ -1013,14 +1147,18 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
     /* client Finished */
     {
         uint8_t th[32], fk[32], verify[32];
-        if (transcript_hash(t, th) != 0 ||
-            expand_label(t->c_hs_secret, "finished", NULL, 0, fk, 32) != 0 ||
-            nk_hmac_sha256(fk, 32, th, 32, verify) != 0) {
+        int crc = transcript_hash(t, th) != 0 ||
+                  expand_label(t->c_hs_secret, "finished", NULL, 0, fk, 32) != 0 ||
+                  nk_hmac_sha256(fk, 32, th, 32, verify) != 0;
+        nk_memzero(fk, sizeof(fk));
+        if (crc) {
+            nk_memzero(verify, sizeof(verify));
             snprintf(err, errlen, "reality: client Finished failed");
             goto fail;
         }
         uint8_t msg[36] = { 20, 0, 0, 32 };
         memcpy(msg + 4, verify, 32);
+        nk_memzero(verify, sizeof(verify));
         if (write_record(t, EPOCH_HS_C2S, 22, msg, sizeof(msg), err, errlen) != 0)
             goto fail;
     }
@@ -1035,6 +1173,21 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
     t->transcript = NULL;
     t->transcript_len = t->transcript_cap = 0;
 
+    /* Scrub ephemeral handshake secrets for forward secrecy. */
+    nk_memzero(t->client_priv, sizeof(t->client_priv));
+    nk_memzero(t->mlkem_dk, sizeof(t->mlkem_dk));
+    nk_memzero(t->auth_key, sizeof(t->auth_key));
+    nk_memzero(t->hs_secret, sizeof(t->hs_secret));
+    nk_memzero(t->master, sizeof(t->master));
+    nk_memzero(t->c_hs_secret, sizeof(t->c_hs_secret));
+    nk_memzero(t->s_hs_secret, sizeof(t->s_hs_secret));
+    nk_memzero(t->c_hs_key, sizeof(t->c_hs_key));
+    nk_memzero(t->s_hs_key, sizeof(t->s_hs_key));
+    nk_memzero(t->c_hs_iv, sizeof(t->c_hs_iv));
+    nk_memzero(t->s_hs_iv, sizeof(t->s_hs_iv));
+    t->hs_read_active = 0;
+    t->hs_write_active = 0;
+
     t->ap_read_active = 1;
     t->ap_write_active = 1;
     t->c_ap_seq = t->s_ap_seq = 0;
@@ -1045,36 +1198,75 @@ fail:
     return NULL;
 }
 
-static int key_update(nk_reality *t, int requested, char *err, size_t errlen)
+/* Rotate client write traffic keys after sending a KeyUpdate message under the old key. */
+static int rotate_client_write_keys(nk_reality *t, char *err, size_t errlen)
 {
-    if (expand_label(t->s_ap_secret, "traffic upd", NULL, 0, t->s_ap_secret, 32) != 0 ||
-        derive_key_iv(t->s_ap_secret, t->key_len, t->s_ap_key, t->s_ap_iv) != 0 ||
-        expand_label(t->c_ap_secret, "traffic upd", NULL, 0, t->c_ap_secret, 32) != 0 ||
-        derive_key_iv(t->c_ap_secret, t->key_len, t->c_ap_key, t->c_ap_iv) != 0) {
-        snprintf(err, errlen, "reality: KeyUpdate failed");
+    uint8_t next_secret[32], next_key[32], next_iv[12];
+    if (expand_label(t->c_ap_secret, "traffic upd", NULL, 0, next_secret, 32) != 0 ||
+        derive_key_iv(next_secret, t->key_len, next_key, next_iv) != 0) {
+        nk_memzero(next_secret, sizeof(next_secret));
+        nk_memzero(next_key, sizeof(next_key));
+        nk_memzero(next_iv, sizeof(next_iv));
+        snprintf(err, errlen, "reality: KeyUpdate write derivation failed");
         return -1;
     }
-    nk_aead_ctx *new_s = nk_aead_ctx_new(t->aead, t->s_ap_key);
-    nk_aead_ctx *new_c = nk_aead_ctx_new(t->aead, t->c_ap_key);
-    if (!new_s || !new_c) {
-        nk_aead_ctx_free(new_s);
-        nk_aead_ctx_free(new_c);
+    nk_aead_ctx *new_c = nk_aead_ctx_new(t->aead, next_key);
+    if (!new_c) {
+        nk_memzero(next_secret, sizeof(next_secret));
+        nk_memzero(next_key, sizeof(next_key));
+        nk_memzero(next_iv, sizeof(next_iv));
         snprintf(err, errlen, "reality: KeyUpdate aead init failed");
         return -1;
     }
-    nk_aead_ctx_free(t->s_ap_ctx);
-    t->s_ap_ctx = new_s;
-    t->s_ap_seq = 0;
-    if (requested) {
-        uint8_t msg[5] = { 24, 0, 0, 1, 0 };
-        if (write_record(t, EPOCH_AP_C2S, 22, msg, sizeof(msg), err, errlen) != 0) {
-            nk_aead_ctx_free(new_c);
-            return -1;
-        }
-    }
+    memcpy(t->c_ap_secret, next_secret, 32);
+    memcpy(t->c_ap_key, next_key, 32);
+    memcpy(t->c_ap_iv, next_iv, 12);
+    nk_memzero(next_secret, sizeof(next_secret));
+    nk_memzero(next_key, sizeof(next_key));
+    nk_memzero(next_iv, sizeof(next_iv));
     nk_aead_ctx_free(t->c_ap_ctx);
     t->c_ap_ctx = new_c;
     t->c_ap_seq = 0;
+    return 0;
+}
+
+static int key_update(nk_reality *t, int requested, char *err, size_t errlen)
+{
+    uint8_t next_s_secret[32], next_s_key[32], next_s_iv[12];
+    if (expand_label(t->s_ap_secret, "traffic upd", NULL, 0, next_s_secret, 32) != 0 ||
+        derive_key_iv(next_s_secret, t->key_len, next_s_key, next_s_iv) != 0) {
+        nk_memzero(next_s_secret, sizeof(next_s_secret));
+        nk_memzero(next_s_key, sizeof(next_s_key));
+        nk_memzero(next_s_iv, sizeof(next_s_iv));
+        snprintf(err, errlen, "reality: KeyUpdate read derivation failed");
+        return -1;
+    }
+    nk_aead_ctx *new_s = nk_aead_ctx_new(t->aead, next_s_key);
+    if (!new_s) {
+        nk_memzero(next_s_secret, sizeof(next_s_secret));
+        nk_memzero(next_s_key, sizeof(next_s_key));
+        nk_memzero(next_s_iv, sizeof(next_s_iv));
+        snprintf(err, errlen, "reality: KeyUpdate aead init failed");
+        return -1;
+    }
+    memcpy(t->s_ap_secret, next_s_secret, 32);
+    memcpy(t->s_ap_key, next_s_key, 32);
+    memcpy(t->s_ap_iv, next_s_iv, 12);
+    nk_memzero(next_s_secret, sizeof(next_s_secret));
+    nk_memzero(next_s_key, sizeof(next_s_key));
+    nk_memzero(next_s_iv, sizeof(next_s_iv));
+    nk_aead_ctx_free(t->s_ap_ctx);
+    t->s_ap_ctx = new_s;
+    t->s_ap_seq = 0;
+
+    /* RFC 8446 §4.6.3: only rotate client write keys when update_requested == 1,
+     * and encrypt the KeyUpdate reply under the OLD write key/IV before rotating. */
+    if (requested) {
+        uint8_t msg[5] = { 24, 0, 0, 1, 0 };
+        if (write_record(t, EPOCH_AP_C2S, 22, msg, sizeof(msg), err, errlen) != 0)
+            return -1;
+        return rotate_client_write_keys(t, err, errlen);
+    }
     return 0;
 }
 
@@ -1082,6 +1274,7 @@ ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len)
 {
     if (!t)
         return -1;
+    int empty_recs = 0;
     for (;;) {
         if (t->app_pos < t->app_len) {
             size_t n = t->app_len - t->app_pos;
@@ -1101,6 +1294,12 @@ ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len)
             return -1;
         }
         if (type == 23) {
+            if (n == 0) {
+                if (++empty_recs > 16)
+                    return -1;
+                continue;
+            }
+            empty_recs = 0;
             t->app_len = n;
             t->app_pos = 0;
         } else if (type == 22) {
@@ -1110,10 +1309,12 @@ ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len)
                 uint8_t mt = t->app[o];
                 size_t ml = ((size_t)t->app[o + 1] << 16) | ((size_t)t->app[o + 2] << 8) |
                             t->app[o + 3];
-                if (o + 4 + ml > n)
+                if (ml > n - (o + 4))
                     break;
                 if (mt == 24) {
-                    int req = ml >= 1 && t->app[o + 4] == 1;
+                    if (ml != 1 || t->app[o + 4] > 1)
+                        return -1;
+                    int req = t->app[o + 4] == 1;
                     /* A post-handshake reply and an upload can now share
                      * the same socket, sequence number and record buffer. */
                     pthread_mutex_lock(&t->writer);
@@ -1127,7 +1328,13 @@ ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len)
                 o += 4 + ml;
             }
         } else if (type == 21) {
+            if (n >= 2 && t->app[1] == 0) { /* close_notify */
+                t->app_eof = 1;
+                return 0;
+            }
             NK_LOGD("reality: alert %d", n >= 2 ? t->app[1] : -1);
+            return -1;
+        } else {
             return -1;
         }
     }
@@ -1139,6 +1346,16 @@ ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len)
         return -1;
     char err[128];
     pthread_mutex_lock(&t->writer);
+    /* Rekey before RFC 8446 §5.5 AES-128-GCM record limit (2^24.5). */
+    if (t->aead == NK_AEAD_AES128GCM && t->c_ap_seq >= (1ULL << 23)) {
+        uint8_t ku[5] = { 24, 0, 0, 1, 0 };
+        if (write_record(t, EPOCH_AP_C2S, 22, ku, sizeof(ku), err, sizeof(err)) != 0 ||
+            rotate_client_write_keys(t, err, sizeof(err)) != 0) {
+            pthread_mutex_unlock(&t->writer);
+            NK_LOGD("reality: %s", err);
+            return -1;
+        }
+    }
     int rc = write_record(t, EPOCH_AP_C2S, 23, (const uint8_t *)buf, len, err, sizeof(err));
     pthread_mutex_unlock(&t->writer);
     if (rc != 0) {
@@ -1161,6 +1378,6 @@ void nk_reality_close(nk_reality *t)
     nk_aead_ctx_free(t->s_ap_ctx);
     pthread_mutex_destroy(&t->writer);
     free(t->transcript);
-    memset(t, 0, sizeof(*t));
+    nk_memzero(t, sizeof(*t));
     free(t);
 }

@@ -3,6 +3,7 @@
 #include "mbed_env.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
@@ -16,15 +17,18 @@
 #include "android_ca.h"
 #endif
 #include <mbedtls/ssl.h>
+#include <mbedtls/version.h>
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
 #include <psa/crypto.h>
+#endif
 #if !defined(MBEDTLS_THREADING_C)
-#error "TLS 1.3 requires a thread-safe mbedTLS build for parallel XHTTP connections"
+#error "nekocore requires a thread-safe mbedTLS build (MBEDTLS_THREADING_C)"
 #endif
-#endif
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 struct nk_tls_impl {
@@ -32,12 +36,15 @@ struct nk_tls_impl {
     mbedtls_ssl_config conf;
     mbedtls_x509_crt ca;
     int fd;
+    int handshake_done;
+    pthread_mutex_t io_lock;
+    int io_lock_init;
     const nk_tcp_frag_spec *frag;
     nk_tcp_frag_state frag_st;
     const char *alpn[8];
     char alpn_buf[8][32];
     int alpn_count;
-    char cache_key[320];
+    char cache_key[65];
 };
 
 #if defined(MBEDTLS_SSL_SESSION_TICKETS)
@@ -45,10 +52,50 @@ struct nk_tls_impl {
 #define NK_SESS_PER_KEY 4
 
 typedef struct {
-    char key[320];
+    char key[65];
     mbedtls_ssl_session *sess;
     uint64_t stamp;
 } mbed_sess_slot;
+
+static void make_cache_key(char out[65], const nk_tls_cfg *cfg)
+{
+    out[0] = '\0';
+    if (!cfg->verify || !cfg->sni || !*cfg->sni)
+        return;
+    const char *sni = cfg->sni;
+    const char *alpn = cfg->alpn ? cfg->alpn : "";
+    const char *ca = cfg->ca_file ? cfg->ca_file : "";
+    size_t sl = strlen(sni), al = strlen(alpn), cl = strlen(ca);
+    size_t total = 2 + 1 + sl + 1 + al + 1 + cl;
+    uint8_t stack_buf[512];
+    uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(total);
+    if (!buf)
+        return;
+    size_t o = 0;
+    buf[o++] = '1';
+    buf[o++] = cfg->max_tls12 ? '2' : '3';
+    buf[o++] = '\0';
+    memcpy(buf + o, sni, sl);
+    o += sl;
+    buf[o++] = '\0';
+    memcpy(buf + o, alpn, al);
+    o += al;
+    buf[o++] = '\0';
+    memcpy(buf + o, ca, cl);
+    o += cl;
+    uint8_t digest[32];
+    int ok = nk_sha256(buf, o, digest) == 0;
+    if (buf != stack_buf)
+        free(buf);
+    if (!ok)
+        return;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    out[64] = '\0';
+}
 
 static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
 static mbed_sess_slot g_sess_cache[NK_SESS_CACHE_CAP];
@@ -159,7 +206,7 @@ static void load_system_ca(void)
         int rc = S_ISDIR(st.st_mode)
             ? mbedtls_x509_crt_parse_path(&system_ca, bundles[i])
             : mbedtls_x509_crt_parse_file(&system_ca, bundles[i]);
-        if (rc == 0 && system_ca.raw.p) {
+        if (rc >= 0 && system_ca.raw.p) {
             system_ca_ready = 1;
             break;
         }
@@ -168,10 +215,25 @@ static void load_system_ca(void)
     }
 #ifdef NK_ANDROID_LEGACY_CA
 #ifdef NK_ANDROID_MUSL
-    /* Static musl builds target pre-KitKat Android (< 25) and lack Bionic's
-     * __system_property_get. Always append the bundled ISRG Root X1 CA. */
-    if (mbedtls_x509_crt_parse_der(&system_ca, legacy_ca, sizeof(legacy_ca)) == 0)
-        system_ca_ready = 1;
+    /* Static musl builds lack Bionic's __system_property_get; inspect
+     * /system/build.prop so newer Android versions do not trust legacy_ca. */
+    {
+        int sdk = 0;
+        FILE *fp = fopen("/system/build.prop", "r");
+        if (fp) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp)) {
+                if (strncmp(line, "ro.build.version.sdk=", 21) == 0) {
+                    sdk = atoi(line + 21);
+                    break;
+                }
+            }
+            fclose(fp);
+        }
+        if ((sdk == 0 || (sdk >= 14 && sdk < 25)) &&
+            mbedtls_x509_crt_parse_der(&system_ca, legacy_ca, sizeof(legacy_ca)) == 0)
+            system_ca_ready = 1;
+    }
 #else
     /* Both the XHTTP transport and the probe use the shared store. The
      * binary can run on a much newer Android version than its NDK target. */
@@ -227,7 +289,11 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
     nk_tls_impl *t = (nk_tls_impl *)ctx;
     for (;;) {
-        ssize_t n = nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, buf, len);
+        ssize_t n;
+        if (t->handshake_done && (!t->frag || t->frag->tlshello))
+            n = send(t->fd, buf, len, NK_MSG_NOSIGNAL);
+        else
+            n = nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, buf, len);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -251,9 +317,31 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
                 return MBEDTLS_ERR_SSL_WANT_READ;
             return MBEDTLS_ERR_NET_RECV_FAILED;
         }
-        if (n == 0)
-            return MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
+        /* Return 0 on raw TCP EOF so mbedTLS reports CONN_EOF instead of
+         * forging an authenticated TLS close_notify alert. */
         return (int)n;
+    }
+}
+
+static int tls_poll_wait(int fd, short events)
+{
+    struct timeval tv;
+    socklen_t tvlen = sizeof(tv);
+    int opt = (events & POLLOUT) ? SO_SNDTIMEO : SO_RCVTIMEO;
+    int timeout_ms = -1;
+    if (getsockopt(fd, SOL_SOCKET, opt, &tv, &tvlen) == 0 &&
+        (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+        int64_t ms = (int64_t)tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000;
+        timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
+    }
+    struct pollfd pfd = { fd, events, 0 };
+    for (;;) {
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return -1;
+        return 0;
     }
 }
 
@@ -266,6 +354,10 @@ static void mbed_error(char *err, size_t errlen, const char *what, int rc)
 
 nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
 {
+    if (cfg->verify && (!cfg->sni || !*cfg->sni)) {
+        snprintf(err, errlen, "mbedtls: verification requires a server hostname");
+        return NULL;
+    }
     mbedtls_ctr_drbg_context *rng = nk_mbed_rng();
     if (!rng) {
         snprintf(err, errlen, "mbedtls: cannot seed RNG");
@@ -277,6 +369,12 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
+    if (pthread_mutex_init(&t->io_lock, NULL) != 0) {
+        free(t);
+        snprintf(err, errlen, "mbedtls: mutex init failed");
+        return NULL;
+    }
+    t->io_lock_init = 1;
     t->fd = fd;
     t->frag = cfg->tcp_frag;
     mbedtls_ssl_init(&t->ssl);
@@ -298,7 +396,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         &t->conf, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
 #endif
 #endif
-#if defined(MBEDTLS_SSL_VERSION_TLS1_2)
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
     mbedtls_ssl_conf_min_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
     if (cfg->max_tls12)
         mbedtls_ssl_conf_max_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
@@ -314,8 +412,8 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         if (cfg->ca_file && *cfg->ca_file) {
             rc = mbedtls_x509_crt_parse_file(&t->ca, cfg->ca_file);
-            if (rc) {
-                mbed_error(err, errlen, "load CA file", rc);
+            if (rc < 0 || !t->ca.raw.p) {
+                mbed_error(err, errlen, "load CA file", rc < 0 ? rc : MBEDTLS_ERR_X509_CERT_UNKNOWN_FORMAT);
                 goto fail;
             }
             mbedtls_ssl_conf_ca_chain(&t->conf, &t->ca, NULL);
@@ -335,19 +433,20 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         const char *p = cfg->alpn;
         while (*p && t->alpn_count < 7) {
             const char *comma = strchr(p, ',');
-            size_t n = comma ? (size_t)(comma - p) : strlen(p);
-            if (n >= sizeof(t->alpn_buf[0]))
-                n = sizeof(t->alpn_buf[0]) - 1;
-            memcpy(t->alpn_buf[t->alpn_count], p, n);
-            t->alpn_buf[t->alpn_count][n] = '\0';
-            t->alpn[t->alpn_count] = t->alpn_buf[t->alpn_count];
-            t->alpn_count++;
-            p += n;
-            if (*p == ',')
-                p++;
+            size_t raw_n = comma ? (size_t)(comma - p) : strlen(p);
+            if (raw_n > 0) {
+                size_t n = raw_n < sizeof(t->alpn_buf[0]) ? raw_n : sizeof(t->alpn_buf[0]) - 1;
+                memcpy(t->alpn_buf[t->alpn_count], p, n);
+                t->alpn_buf[t->alpn_count][n] = '\0';
+                t->alpn[t->alpn_count] = t->alpn_buf[t->alpn_count];
+                t->alpn_count++;
+            }
+            p = comma ? comma + 1 : p + strlen(p);
         }
-        t->alpn[t->alpn_count] = NULL;
-        mbedtls_ssl_conf_alpn_protocols(&t->conf, t->alpn);
+        if (t->alpn_count > 0) {
+            t->alpn[t->alpn_count] = NULL;
+            mbedtls_ssl_conf_alpn_protocols(&t->conf, t->alpn);
+        }
     }
 
     rc = mbedtls_ssl_setup(&t->ssl, &t->conf);
@@ -363,15 +462,15 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         }
     }
 #if defined(MBEDTLS_SSL_SESSION_TICKETS)
-    if (cfg->sni && *cfg->sni) {
-        snprintf(t->cache_key, sizeof(t->cache_key), "%d|%d|%s|%s|%s", cfg->verify ? 1 : 0,
-                 cfg->max_tls12 ? 1 : 0, cfg->sni, cfg->alpn ? cfg->alpn : "",
-                 cfg->ca_file ? cfg->ca_file : "");
-        mbedtls_ssl_session *cached = sess_cache_pop(t->cache_key);
-        if (cached) {
-            mbedtls_ssl_set_session(&t->ssl, cached);
-            mbedtls_ssl_session_free(cached);
-            free(cached);
+    if (cfg->verify && cfg->sni && *cfg->sni) {
+        make_cache_key(t->cache_key, cfg);
+        if (t->cache_key[0]) {
+            mbedtls_ssl_session *cached = sess_cache_pop(t->cache_key);
+            if (cached) {
+                mbedtls_ssl_set_session(&t->ssl, cached);
+                mbedtls_ssl_session_free(cached);
+                free(cached);
+            }
         }
     }
 #endif
@@ -381,8 +480,13 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         rc = mbedtls_ssl_handshake(&t->ssl);
         if (rc == 0)
             break;
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (tls_poll_wait(t->fd, rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN) != 0) {
+                snprintf(err, errlen, "handshake: timeout or I/O error");
+                goto fail;
+            }
             continue;
+        }
 #if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
         if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
             save_session(t);
@@ -407,12 +511,19 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
 #endif
         save_session(t);
 #endif
+    t->handshake_done = 1;
+    if (nk_set_nonblock(t->fd, 1) != 0) {
+        snprintf(err, errlen, "mbedtls: cannot set nonblock");
+        goto fail;
+    }
     return t;
 
 fail:
     mbedtls_ssl_free(&t->ssl);
     mbedtls_ssl_config_free(&t->conf);
     mbedtls_x509_crt_free(&t->ca);
+    if (t->io_lock_init)
+        pthread_mutex_destroy(&t->io_lock);
     free(t);
     return NULL;
 }
@@ -421,20 +532,28 @@ ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len)
 {
     if (!t)
         return -1;
+    if (len == 0)
+        return 0;
     for (;;) {
+        pthread_mutex_lock(&t->io_lock);
         int rc = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
-        if (rc > 0)
-            return rc;
-        if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
-            return 0;
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
 #if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
         if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
             save_session(t);
+            pthread_mutex_unlock(&t->io_lock);
             continue;
         }
 #endif
+        pthread_mutex_unlock(&t->io_lock);
+        if (rc > 0)
+            return rc;
+        if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+            return 0;
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (tls_poll_wait(t->fd, rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN) != 0)
+                return -1;
+            continue;
+        }
         return -1;
     }
 }
@@ -443,30 +562,52 @@ ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len)
 {
     if (!t)
         return -1;
+    if (len == 0)
+        return 0;
     for (;;) {
+        pthread_mutex_lock(&t->io_lock);
         int rc = mbedtls_ssl_write(&t->ssl, (const unsigned char *)buf, len);
-        if (rc > 0)
-            return rc;
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
 #if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
         if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
             save_session(t);
+            pthread_mutex_unlock(&t->io_lock);
             continue;
         }
 #endif
+        pthread_mutex_unlock(&t->io_lock);
+        if (rc > 0)
+            return rc;
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (tls_poll_wait(t->fd, rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN) != 0)
+                return -1;
+            continue;
+        }
         return -1;
     }
+}
+
+int nk_tls_lib_pending(const nk_tls_impl *t)
+{
+    if (!t)
+        return 0;
+    nk_tls_impl *mt = (nk_tls_impl *)t;
+    pthread_mutex_lock(&mt->io_lock);
+    int has = mbedtls_ssl_get_bytes_avail(&mt->ssl) > 0;
+    pthread_mutex_unlock(&mt->io_lock);
+    return has;
 }
 
 void nk_tls_lib_close(nk_tls_impl *t)
 {
     if (!t)
         return;
+    pthread_mutex_lock(&t->io_lock);
     mbedtls_ssl_close_notify(&t->ssl);
     mbedtls_ssl_free(&t->ssl);
+    pthread_mutex_unlock(&t->io_lock);
     mbedtls_ssl_config_free(&t->conf);
     mbedtls_x509_crt_free(&t->ca);
+    pthread_mutex_destroy(&t->io_lock);
     free(t);
 }
 

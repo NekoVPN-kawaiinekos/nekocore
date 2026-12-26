@@ -3,7 +3,20 @@
 
 #include <errno.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+static void sleep_ms_capped(int ms)
+{
+    if (ms <= 0)
+        return;
+    if (ms > 5000)
+        ms = 5000;
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
 
 /* ================================================================== */
 /* RFC 7693 BLAKE2b-256 (unkeyed, 32-byte digest)                     */
@@ -230,6 +243,7 @@ nk_udpmask *nk_udpmask_new(const nk_udp_mask_spec *specs, size_t count)
             if (nk_sha256(pw, strlen(pw), digest) != 0)
                 goto fail;
             l->aead = nk_aead_ctx_new(NK_AEAD_AES128GCM, digest);
+            nk_memzero(digest, sizeof(digest));
             if (!l->aead)
                 goto fail;
             m->overhead += 12 + 16;
@@ -283,6 +297,8 @@ void nk_udpmask_free(nk_udpmask *m)
     if (!m)
         return;
     for (size_t i = 0; i < m->count; i++) {
+        if (m->layers[i].psk_buf)
+            nk_memzero(m->layers[i].psk_buf, m->layers[i].psk_len + 8);
         free(m->layers[i].psk_buf);
         nk_aead_ctx_free(m->layers[i].aead);
     }
@@ -313,7 +329,8 @@ void nk_udpmask_send_noise(nk_udpmask *m, int fd)
                     len = 1500;
                 if (len > 0) {
                     uint8_t buf[1500];
-                    nk_rand_bytes(buf, (size_t)len);
+                    if (nk_rand_bytes(buf, (size_t)len) != 0)
+                        continue;
                     int lo = it->range_min >= 0 && it->range_min <= 255 ? it->range_min : 0;
                     int hi = it->range_max >= lo && it->range_max <= 255 ? it->range_max : 255;
                     if (lo != 0 || hi != 255) {
@@ -326,8 +343,7 @@ void nk_udpmask_send_noise(nk_udpmask *m, int fd)
             }
             if (it->delay_max > 0) {
                 int ms = nk_range_rand(it->delay_min > 0 ? it->delay_min : 0, it->delay_max);
-                if (ms > 0)
-                    usleep((useconds_t)ms * 1000u);
+                sleep_ms_capped(ms);
             }
         }
     }
@@ -338,53 +354,56 @@ static ssize_t encode_one(udpmask_layer *l, const uint8_t *in, size_t inlen, uin
 {
     switch (l->type) {
     case NK_UDP_MASK_SALAMANDER: {
-        if (inlen + 8 > outcap)
+        if (outcap < 8 || inlen > outcap - 8)
             return -1;
-        nk_rand_bytes(out, 8);
+        if (nk_rand_bytes(out, 8) != 0)
+            return -1;
         memcpy(l->psk_buf + l->psk_len, out, 8);
         uint8_t key[32];
         nk_blake2b256(l->psk_buf, l->psk_len + 8, key);
         for (size_t i = 0; i < inlen; i++)
             out[8 + i] = in[i] ^ key[i & 31u];
+        nk_memzero(key, sizeof(key));
         return (ssize_t)(inlen + 8);
     }
     case NK_UDP_MASK_MKCP_ORIG: {
-        size_t total = inlen + 6;
-        size_t padded = (total + 3u) & ~3u;
-        if (padded > outcap || inlen > 65535)
+        if (inlen > 65535 || outcap < 6 || inlen > outcap - 6)
             return -1;
+        size_t total = inlen + 6;
         out[4] = (uint8_t)(inlen >> 8);
         out[5] = (uint8_t)(inlen & 0xff);
-        memcpy(out + 6, in, inlen);
+        if (inlen)
+            memcpy(out + 6, in, inlen);
         uint32_t sum = fnv1a_32(out + 4, inlen + 2);
         out[0] = (uint8_t)(sum >> 24);
         out[1] = (uint8_t)(sum >> 16);
         out[2] = (uint8_t)(sum >> 8);
         out[3] = (uint8_t)(sum & 0xff);
-        if (padded > total)
-            memset(out + total, 0, padded - total);
-        for (size_t i = 4; i < padded; i++)
+        for (size_t i = 4; i < total; i++)
             out[i] ^= out[i - 4];
         return (ssize_t)total;
     }
     case NK_UDP_MASK_MKCP_AES128GCM: {
-        if (inlen + 12 + 16 > outcap)
+        if (outcap < 28 || inlen > outcap - 28)
             return -1;
-        nk_rand_bytes(out, 12);
+        if (nk_rand_bytes(out, 12) != 0)
+            return -1;
         size_t clen = 0;
         if (nk_aead_ctx_seal(l->aead, out, NULL, 0, in, inlen, out + 12, &clen) != 0)
             return -1;
         return (ssize_t)(12 + clen);
     }
     case NK_UDP_MASK_HEADER_DNS:
-        if (inlen + l->dns_len > outcap)
+        if (outcap < l->dns_len || inlen > outcap - l->dns_len)
             return -1;
         memcpy(out, l->dns_hdr, l->dns_len);
-        nk_rand_bytes(out, 2);
-        memcpy(out + l->dns_len, in, inlen);
+        if (nk_rand_bytes(out, 2) != 0)
+            return -1;
+        if (inlen)
+            memcpy(out + l->dns_len, in, inlen);
         return (ssize_t)(inlen + l->dns_len);
     case NK_UDP_MASK_HEADER_DTLS: {
-        if (inlen + 13 > outcap)
+        if (outcap < 13 || inlen > outcap - 13)
             return -1;
         out[0] = 23;
         out[1] = 254;
@@ -407,26 +426,28 @@ static ssize_t encode_one(udpmask_layer *l, const uint8_t *in, size_t inlen, uin
         return (ssize_t)(inlen + 13);
     }
     case NK_UDP_MASK_HEADER_SRTP:
-        if (inlen + 4 > outcap)
+        if (outcap < 4 || inlen > outcap - 4)
             return -1;
         l->srtp_num++;
         out[0] = (uint8_t)(l->srtp_hdr >> 8);
         out[1] = (uint8_t)(l->srtp_hdr & 0xff);
         out[2] = (uint8_t)(l->srtp_num >> 8);
         out[3] = (uint8_t)(l->srtp_num & 0xff);
-        memcpy(out + 4, in, inlen);
+        if (inlen)
+            memcpy(out + 4, in, inlen);
         return (ssize_t)(inlen + 4);
     case NK_UDP_MASK_HEADER_UTP:
-        if (inlen + 4 > outcap)
+        if (outcap < 4 || inlen > outcap - 4)
             return -1;
         out[0] = (uint8_t)(l->utp_cid >> 8);
         out[1] = (uint8_t)(l->utp_cid & 0xff);
         out[2] = 1;
         out[3] = 0;
-        memcpy(out + 4, in, inlen);
+        if (inlen)
+            memcpy(out + 4, in, inlen);
         return (ssize_t)(inlen + 4);
     case NK_UDP_MASK_HEADER_WECHAT:
-        if (inlen + 13 > outcap)
+        if (outcap < 13 || inlen > outcap - 13)
             return -1;
         l->wechat_sn++;
         out[0] = 0xa1;
@@ -442,16 +463,18 @@ static ssize_t encode_one(udpmask_layer *l, const uint8_t *in, size_t inlen, uin
         out[10] = 0x30;
         out[11] = 0x22;
         out[12] = 0x30;
-        memcpy(out + 13, in, inlen);
+        if (inlen)
+            memcpy(out + 13, in, inlen);
         return (ssize_t)(inlen + 13);
     case NK_UDP_MASK_HEADER_WG:
-        if (inlen + 4 > outcap)
+        if (outcap < 4 || inlen > outcap - 4)
             return -1;
         out[0] = 0x04;
         out[1] = 0x00;
         out[2] = 0x00;
         out[3] = 0x00;
-        memcpy(out + 4, in, inlen);
+        if (inlen)
+            memcpy(out + 4, in, inlen);
         return (ssize_t)(inlen + 4);
     case NK_UDP_MASK_NOISE:
         if (inlen > outcap)
@@ -476,19 +499,17 @@ static ssize_t decode_one(udpmask_layer *l, const uint8_t *in, size_t inlen, uin
         size_t n = inlen - 8;
         for (size_t i = 0; i < n; i++)
             out[i] = in[8 + i] ^ key[i & 31u];
+        nk_memzero(key, sizeof(key));
         return (ssize_t)n;
     }
     case NK_UDP_MASK_MKCP_ORIG: {
         if (inlen < 6)
             return -1;
-        size_t padded = (inlen + 3u) & ~3u;
         uint8_t tmp[2048];
-        if (padded > sizeof(tmp) || inlen - 6 > outcap)
+        if (inlen > sizeof(tmp) || inlen - 6 > outcap)
             return -1;
         memcpy(tmp, in, inlen);
-        if (padded > inlen)
-            memset(tmp + inlen, 0, padded - inlen);
-        for (size_t i = padded; i-- > 4;)
+        for (size_t i = inlen; i-- > 4;)
             tmp[i] ^= tmp[i - 4];
         uint32_t want = ((uint32_t)tmp[0] << 24) | ((uint32_t)tmp[1] << 16) |
                         ((uint32_t)tmp[2] << 8) | tmp[3];
@@ -497,7 +518,8 @@ static ssize_t decode_one(udpmask_layer *l, const uint8_t *in, size_t inlen, uin
         size_t plen = ((size_t)tmp[4] << 8) | tmp[5];
         if (plen != inlen - 6)
             return -1;
-        memcpy(out, tmp + 6, plen);
+        if (plen)
+            memcpy(out, tmp + 6, plen);
         return (ssize_t)plen;
     }
     case NK_UDP_MASK_MKCP_AES128GCM: {
@@ -552,7 +574,7 @@ ssize_t nk_udpmask_encode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_
     const uint8_t *src = in;
     size_t slen = inlen;
     for (size_t i = 0; i < m->count; i++) {
-        uint8_t *dst = (i == m->count - 1) ? out : ((i & 1u) ? out : tmp);
+        uint8_t *dst = (i & 1u) ? out : tmp;
         size_t dcap = (dst == out) ? outcap : sizeof(tmp);
         ssize_t n = encode_one(&m->layers[i], src, slen, dst, dcap);
         if (n < 0)
@@ -585,7 +607,7 @@ ssize_t nk_udpmask_decode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_
     size_t slen = inlen;
     for (size_t step = 0; step < m->count; step++) {
         size_t idx = m->count - 1 - step;
-        uint8_t *dst = (step == m->count - 1) ? out : ((step & 1u) ? out : tmp);
+        uint8_t *dst = (step & 1u) ? out : tmp;
         size_t dcap = (dst == out) ? outcap : sizeof(tmp);
         ssize_t n = decode_one(&m->layers[idx], src, slen, dst, dcap);
         if (n < 0)
@@ -627,7 +649,7 @@ ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec 
 {
     const uint8_t *p = (const uint8_t *)buf;
     if (!spec || !spec->enabled || !st)
-        return send(fd, p, len, NK_MSG_NOSIGNAL);
+        return send_raw_all(fd, p, len);
 
     st->writes++;
     int len_min = spec->len_from > 0 ? spec->len_from : 10;
@@ -641,10 +663,10 @@ ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec 
 
     if (spec->tlshello) {
         if (st->writes != 1 || len <= 5 || p[0] != 22)
-            return send(fd, p, len, NK_MSG_NOSIGNAL);
+            return send_raw_all(fd, p, len);
         size_t rlen = 5u + (((size_t)p[3] << 8) | p[4]);
         if (len < rlen)
-            return send(fd, p, len, NK_MSG_NOSIGNAL);
+            return send_raw_all(fd, p, len);
         const uint8_t *data = p + 5;
         size_t dlen = rlen - 5;
         size_t from = 0;
@@ -669,8 +691,7 @@ ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec 
             splits++;
             if (from < dlen && del_max > 0) {
                 int ms = nk_range_rand(del_min, del_max);
-                if (ms > 0)
-                    usleep((useconds_t)ms * 1000u);
+                sleep_ms_capped(ms);
             }
         }
         if (len > rlen && send_raw_all(fd, p + rlen, len - rlen) < 0)
@@ -679,8 +700,9 @@ ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec 
     }
 
     if (spec->packets_from > 0 &&
-        (st->writes < (uint64_t)spec->packets_from || st->writes > (uint64_t)spec->packets_to))
-        return send(fd, p, len, NK_MSG_NOSIGNAL);
+        (spec->packets_to < spec->packets_from || st->writes < (uint64_t)spec->packets_from ||
+         st->writes > (uint64_t)spec->packets_to))
+        return send_raw_all(fd, p, len);
 
     size_t from = 0;
     int splits = 0;
@@ -697,8 +719,7 @@ ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec 
         splits++;
         if (from < len && del_max > 0) {
             int ms = nk_range_rand(del_min, del_max);
-            if (ms > 0)
-                usleep((useconds_t)ms * 1000u);
+            sleep_ms_capped(ms);
         }
     }
     return (ssize_t)len;

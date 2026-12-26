@@ -58,13 +58,31 @@ static size_t literal(uint8_t *p, const char *name, const char *value)
     return pos + v;
 }
 
+static void fill_ascii_pad(uint8_t *dst, size_t len)
+{
+    static const char alpha[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint8_t rnd[256];
+    size_t pos = 0;
+    while (pos < len) {
+        size_t chunk = len - pos > sizeof(rnd) ? sizeof(rnd) : len - pos;
+        if (nk_rand_bytes(rnd, chunk) != 0) {
+            memset(dst + pos, 'x', chunk);
+        } else {
+            for (size_t i = 0; i < chunk; i++)
+                dst[pos + i] = (uint8_t)alpha[rnd[i] % (sizeof(alpha) - 1)];
+        }
+        pos += chunk;
+    }
+}
+
 size_t hy2_auth_request(uint8_t buf[HY2_AUTH_CAP], const char *auth)
 {
-    if (!auth || !*auth || strlen(auth) > 1024)
+    if (!auth || !*auth || strlen(auth) > 1024 || nk_has_ctl(auth))
         return 0;
+    size_t plen = (size_t)nk_range_rand(64, 256);
     char pad[257];
-    memset(pad, 'x', sizeof(pad) - 1);
-    pad[256] = 0;
+    fill_ascii_pad((uint8_t *)pad, plen);
+    pad[plen] = 0;
     buf[0] = 1; /* HEADERS */
     buf[3] = buf[4] = 0; /* required insert count and base */
     size_t n = 5;
@@ -158,7 +176,7 @@ size_t hy2_tcp_request(uint8_t *buf, const char *address)
     size_t n = put_int(buf, 0x401);
     n += hy2_put_address(buf + n, address);
     n += put_int(buf + n, 64);
-    memset(buf + n, 'x', 64);
+    fill_ascii_pad(buf + n, 64);
     return n + 64;
 }
 

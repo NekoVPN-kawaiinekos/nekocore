@@ -12,6 +12,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef BYTE_ORDER
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define BYTE_ORDER BIG_ENDIAN
+#else
+#define BYTE_ORDER LITTLE_ENDIAN
+#endif
+#endif
+
+#ifdef NDEBUG
+#define LWIP_NOASSERT
+#endif
+
 #define LWIP_PLATFORM_DIAG(x) do { printf x; } while (0)
 #define LWIP_PLATFORM_ASSERT(x) \
     do { \

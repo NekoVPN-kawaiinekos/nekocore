@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 
 typedef struct {
@@ -90,6 +92,10 @@ static nk_json *parse_string(json_parser *jp)
     const char *start = jp->p;
     int escapes = 0;
     while (jp->p < jp->end && *jp->p != '"') {
+        if ((unsigned char)*jp->p < 0x20u) {
+            jp_fail(jp, "unescaped control character");
+            return NULL;
+        }
         if (*jp->p == '\\') {
             escapes = 1;
             jp->p++;
@@ -157,15 +163,29 @@ static nk_json *parse_string(json_parser *jp)
             }
             unsigned cp = (unsigned)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
             s += 4;
-            if (cp >= 0xD800 && cp <= 0xDBFF && se - s >= 6 && s[0] == '\\' && s[1] == 'u') {
-                int g0 = hexval(s[2]), g1 = hexval(s[3]), g2 = hexval(s[4]), g3 = hexval(s[5]);
-                if (g0 >= 0 && g1 >= 0 && g2 >= 0 && g3 >= 0) {
-                    unsigned lo = (unsigned)((g0 << 12) | (g1 << 8) | (g2 << 4) | g3);
-                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        s += 6;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if (se - s >= 6 && s[0] == '\\' && s[1] == 'u') {
+                    int g0 = hexval(s[2]), g1 = hexval(s[3]), g2 = hexval(s[4]), g3 = hexval(s[5]);
+                    if (g0 >= 0 && g1 >= 0 && g2 >= 0 && g3 >= 0) {
+                        unsigned lo = (unsigned)((g0 << 12) | (g1 << 8) | (g2 << 4) | g3);
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            s += 6;
+                        } else {
+                            jp_fail(jp, "unpaired surrogate");
+                            return NULL;
+                        }
+                    } else {
+                        jp_fail(jp, "bad \\u escape");
+                        return NULL;
                     }
+                } else {
+                    jp_fail(jp, "unpaired surrogate");
+                    return NULL;
                 }
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                jp_fail(jp, "unpaired surrogate");
+                return NULL;
             }
             o += utf8_put(out + o, cp);
             break;
@@ -200,8 +220,9 @@ static nk_json *parse_number(json_parser *jp)
     memcpy(tmp, start, n);
     tmp[n] = '\0';
     char *endp = NULL;
+    errno = 0;
     double d = strtod(tmp, &endp);
-    if (!endp || *endp) {
+    if (!endp || *endp || !isfinite(d)) {
         jp_fail(jp, "bad number");
         return NULL;
     }
@@ -228,6 +249,10 @@ static nk_json *parse_array(json_parser *jp)
         if (!item)
             return NULL;
         if (v->u.array.count == cap) {
+            if (cap > SIZE_MAX / 2 / sizeof(nk_json *)) {
+                jp_fail(jp, "out of memory");
+                return NULL;
+            }
             size_t ncap = cap ? cap * 2 : 4;
             nk_json **ni = (nk_json **)nk_arena_alloc(jp->a, ncap * sizeof(*ni));
             if (!ni) {
@@ -287,6 +312,10 @@ static nk_json *parse_object(json_parser *jp)
         if (!val)
             return NULL;
         if (v->u.object.count == cap) {
+            if (cap > SIZE_MAX / 2 / sizeof(nk_json *)) {
+                jp_fail(jp, "out of memory");
+                return NULL;
+            }
             size_t ncap = cap ? cap * 2 : 4;
             nk_json **nk = (nk_json **)nk_arena_alloc(jp->a, ncap * sizeof(*nk));
             nk_json **nv = (nk_json **)nk_arena_alloc(jp->a, ncap * sizeof(*nv));
@@ -386,7 +415,7 @@ const nk_json *nk_json_get(const nk_json *obj, const char *key)
     if (!obj || obj->type != NK_JSON_OBJECT || !key)
         return NULL;
     size_t klen = strlen(key);
-    for (size_t i = 0; i < obj->u.object.count; i++) {
+    for (size_t i = obj->u.object.count; i-- > 0;) {
         const nk_json *k = obj->u.object.keys[i];
         if (k->u.string.len == klen && !memcmp(k->u.string.ptr, key, klen))
             return obj->u.object.values[i];
@@ -414,18 +443,22 @@ int nk_json_int(const nk_json *v, int def)
 {
     if (!v)
         return def;
-    if (v->type == NK_JSON_NUMBER)
+    if (v->type == NK_JSON_NUMBER) {
+        if (!isfinite(v->u.number) || v->u.number < (double)INT_MIN || v->u.number > (double)INT_MAX)
+            return def;
         return (int)v->u.number;
+    }
     if (v->type == NK_JSON_STRING) {
         char tmp[32];
         size_t n = v->u.string.len;
-        if (n >= sizeof(tmp))
+        if (n == 0 || n >= sizeof(tmp) || memchr(v->u.string.ptr, '\0', n))
             return def;
         memcpy(tmp, v->u.string.ptr, n);
         tmp[n] = '\0';
         char *end = NULL;
+        errno = 0;
         long l = strtol(tmp, &end, 10);
-        if (end && *end == '\0')
+        if (errno == 0 && end == tmp + n && l >= INT_MIN && l <= INT_MAX)
             return (int)l;
     }
     return def;

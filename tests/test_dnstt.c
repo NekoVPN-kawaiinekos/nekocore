@@ -242,6 +242,8 @@ static void *mock_server_main(void *arg)
                     size_t jlen = 0;
                     for (size_t i = 0; i < nlab - dom_labels; i++) {
                         size_t ll = strlen(labels[i]);
+                        if (jlen + ll >= sizeof(joined))
+                            break;
                         memcpy(joined + jlen, labels[i], ll);
                         jlen += ll;
                     }
@@ -376,6 +378,7 @@ int main(void)
         const uint8_t src[] = "hello dnstt & noizdns!";
         char b32[128], b36[128];
         uint8_t dec[128];
+        CHECK(nk_dnstt_encode_base32(src, 0, b32, 0) == 0);
         CHECK(nk_dnstt_encode_base32(src, sizeof(src) - 1, b32, sizeof(b32)) > 0);
         CHECK(nk_dnstt_decode_base32(b32, dec, sizeof(dec)) == (ssize_t)(sizeof(src) - 1));
         CHECK(memcmp(dec, src, sizeof(src) - 1) == 0);
@@ -403,6 +406,10 @@ int main(void)
         CHECK(plen == strlen(msg) && memcmp(pt, msg, plen) == 0);
         ct[0] ^= 1;
         CHECK(nk_noise_nk_decrypt(&srv, ct, clen, pt, &plen) != 0);
+        /* Failed decrypt must not advance rx_nonce: next valid packet must still decrypt */
+        CHECK(nk_noise_nk_encrypt(&cli, (const uint8_t *)"second", 6, ct, &clen) == 0);
+        CHECK(nk_noise_nk_decrypt(&srv, ct, clen, pt, &plen) == 0);
+        CHECK(plen == 6 && memcmp(pt, "second", 6) == 0);
         nk_noise_nk_free(&cli);
         nk_noise_nk_free(&srv);
     }

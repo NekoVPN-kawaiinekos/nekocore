@@ -2,10 +2,17 @@
 /* Deterministic tests for multiplexed HTTP/2 stream-one (h2mux). */
 #include "nk_internal.h"
 
-#include <assert.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#define REQUIRE(cond)                                                               \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+            exit(1);                                                                \
+        }                                                                           \
+    } while (0)
 
 typedef struct {
     int peer_fds[4];
@@ -22,7 +29,7 @@ static int mock_dial(void *ctx, int *fd, nk_tls **tls, char *err, size_t errlen)
         return -1;
     }
     pthread_mutex_lock(&d->lock);
-    assert(d->dials < 4);
+    REQUIRE(d->dials < 4);
     d->peer_fds[d->dials++] = pair[1];
     pthread_mutex_unlock(&d->lock);
     *fd = pair[0];
@@ -34,15 +41,15 @@ static uint32_t read_frame(int fd, uint8_t *type, uint8_t *flags, uint32_t *sid,
                            unsigned char *payload, size_t cap)
 {
     unsigned char hdr[9];
-    assert(nk_read_full(fd, hdr, 9) == 0);
+    REQUIRE(nk_read_full(fd, hdr, 9) == 0);
     uint32_t len = ((uint32_t)hdr[0] << 16) | ((uint32_t)hdr[1] << 8) | hdr[2];
     *type = hdr[3];
     *flags = hdr[4];
     *sid = (((uint32_t)hdr[5] & 0x7F) << 24) | ((uint32_t)hdr[6] << 16) |
            ((uint32_t)hdr[7] << 8) | hdr[8];
-    assert(len <= cap);
+    REQUIRE(len <= cap);
     if (len)
-        assert(nk_read_full(fd, payload, len) == 0);
+        REQUIRE(nk_read_full(fd, payload, len) == 0);
     return len;
 }
 
@@ -59,23 +66,23 @@ static void write_frame(int fd, uint8_t type, uint8_t flags, uint32_t sid,
     hdr[6] = (unsigned char)(sid >> 16);
     hdr[7] = (unsigned char)(sid >> 8);
     hdr[8] = (unsigned char)sid;
-    assert(nk_write_all(fd, hdr, 9) == 0);
+    REQUIRE(nk_write_all(fd, hdr, 9) == 0);
     if (len)
-        assert(nk_write_all(fd, payload, len) == 0);
+        REQUIRE(nk_write_all(fd, payload, len) == 0);
 }
 
 static void expect_preface(int peer)
 {
     char preface[24];
-    assert(nk_read_full(peer, preface, 24) == 0);
-    assert(memcmp(preface, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0);
+    REQUIRE(nk_read_full(peer, preface, 24) == 0);
+    REQUIRE(memcmp(preface, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0);
     uint8_t type, flags;
     uint32_t sid;
     unsigned char buf[64];
     uint32_t len = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 4 && flags == 0 && sid == 0 && len == 6);
+    REQUIRE(type == 4 && flags == 0 && sid == 0 && len == 6);
     len = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 8 && flags == 0 && sid == 0 && len == 4);
+    REQUIRE(type == 8 && flags == 0 && sid == 0 && len == 4);
 }
 
 static nk_outbound make_ob(void)
@@ -102,7 +109,7 @@ static void *open_worker(void *arg)
     open_job *j = (open_job *)arg;
     char err[128];
     j->stream = nk_h2mux_open(j->mux, err, sizeof(err));
-    assert(j->stream != NULL);
+    REQUIRE(j->stream != NULL);
     return NULL;
 }
 
@@ -115,7 +122,7 @@ static void test_multiplex_and_rst(void)
     pthread_mutex_init(&d.lock, NULL);
 
     nk_h2mux *m = nk_h2mux_new_custom(&ob, NULL, 6, mock_dial, &d);
-    assert(m != NULL);
+    REQUIRE(m != NULL);
 
     /* Open 3 streams concurrently on cold start -> must coalesce into 1 dial. */
     pthread_t th[3];
@@ -123,11 +130,11 @@ static void test_multiplex_and_rst(void)
     for (int i = 0; i < 3; i++) {
         jobs[i].mux = m;
         jobs[i].stream = NULL;
-        assert(pthread_create(&th[i], NULL, open_worker, &jobs[i]) == 0);
+        REQUIRE(pthread_create(&th[i], NULL, open_worker, &jobs[i]) == 0);
     }
     for (int i = 0; i < 3; i++)
-        assert(pthread_join(th[i], NULL) == 0);
-    assert(d.dials == 1);
+        REQUIRE(pthread_join(th[i], NULL) == 0);
+    REQUIRE(d.dials == 1);
 
     int peer = d.peer_fds[0];
     expect_preface(peer);
@@ -138,7 +145,7 @@ static void test_multiplex_and_rst(void)
     unsigned char buf[4096];
     for (uint32_t want_sid = 1; want_sid <= 5; want_sid += 2) {
         read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-        assert(type == 1 && (flags & 0x4) && sid == want_sid);
+        REQUIRE(type == 1 && (flags & 0x4) && sid == want_sid);
     }
 
     /* Send peer SETTINGS + PING, expect both ACKs. */
@@ -146,19 +153,19 @@ static void test_multiplex_and_rst(void)
     write_frame(peer, 4, 0, 0, peer_settings, sizeof(peer_settings));
     write_frame(peer, 6, 0, 0, "12345678", 8);
     read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 4 && flags == 1 && sid == 0);
+    REQUIRE(type == 4 && flags == 1 && sid == 0);
     uint32_t plen = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 6 && flags == 1 && sid == 0 && plen == 8 && !memcmp(buf, "12345678", 8));
+    REQUIRE(type == 6 && flags == 1 && sid == 0 && plen == 8 && !memcmp(buf, "12345678", 8));
 
     /* Find which job got which stream by writing distinct tags and reading them. */
     char err[128];
     nk_h2mux_stream *by_sid[6] = { 0 };
     for (int i = 0; i < 3; i++) {
         char tag[4] = { (char)('A' + i), 0, 0, 0 };
-        assert(nk_h2mux_write(jobs[i].stream, tag, 1, err, sizeof(err)) == 0);
+        REQUIRE(nk_h2mux_write(jobs[i].stream, tag, 1, err, sizeof(err)) == 0);
         plen = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-        assert(type == 0 && plen == 1 && buf[0] == (unsigned char)('A' + i));
-        assert(sid == 1 || sid == 3 || sid == 5);
+        REQUIRE(type == 0 && plen == 1 && buf[0] == (unsigned char)('A' + i));
+        REQUIRE(sid == 1 || sid == 3 || sid == 5);
         by_sid[sid] = jobs[i].stream;
     }
 
@@ -168,7 +175,7 @@ static void test_multiplex_and_rst(void)
     write_frame(peer, 1, 0x4, 3, dummy_hdr, 1);
     write_frame(peer, 1, 0x4, 5, dummy_hdr, 1);
     for (uint32_t s = 1; s <= 5; s += 2)
-        assert(nk_h2mux_wait_headers(by_sid[s], err, sizeof(err)) == 0);
+        REQUIRE(nk_h2mux_wait_headers(by_sid[s], err, sizeof(err)) == 0);
 
     /* Interleaved padded DATA on stream 1 and plain DATA on stream 5. */
     unsigned char padded[4] = { 1, 'X', 'Y', 0 };
@@ -179,26 +186,26 @@ static void test_multiplex_and_rst(void)
     unsigned char rst_err[4] = { 0, 0, 0, 8 };
     write_frame(peer, 3, 0, 3, rst_err, 4);
     char rbuf[32];
-    assert(nk_h2mux_read(by_sid[3], rbuf, sizeof(rbuf)) < 0);
-    assert(nk_h2mux_read(by_sid[1], rbuf, sizeof(rbuf)) == 2 && !memcmp(rbuf, "XY", 2));
-    assert(nk_h2mux_read(by_sid[5], rbuf, sizeof(rbuf)) == 5 && !memcmp(rbuf, "hello", 5));
+    REQUIRE(nk_h2mux_read(by_sid[3], rbuf, sizeof(rbuf)) < 0);
+    REQUIRE(nk_h2mux_read(by_sid[1], rbuf, sizeof(rbuf)) == 2 && !memcmp(rbuf, "XY", 2));
+    REQUIRE(nk_h2mux_read(by_sid[5], rbuf, sizeof(rbuf)) == 5 && !memcmp(rbuf, "hello", 5));
 
     /* Local abort + close on stream 5 sends RST_STREAM(CANCEL) without harming stream 1. */
     nk_h2mux_abort(by_sid[5]);
     nk_h2mux_close(by_sid[5]);
     plen = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 3 && sid == 5 && plen == 4);
+    REQUIRE(type == 3 && sid == 5 && plen == 4);
 
     /* Stream 1 still works! Finish it with END_STREAM. */
     write_frame(peer, 0, 0x1, 1, "!", 1);
-    assert(nk_h2mux_read(by_sid[1], rbuf, sizeof(rbuf)) == 1 && rbuf[0] == '!');
-    assert(nk_h2mux_read(by_sid[1], rbuf, sizeof(rbuf)) == 0);
+    REQUIRE(nk_h2mux_read(by_sid[1], rbuf, sizeof(rbuf)) == 1 && rbuf[0] == '!');
+    REQUIRE(nk_h2mux_read(by_sid[1], rbuf, sizeof(rbuf)) == 0);
 
     nk_h2mux_close(by_sid[3]);
     nk_h2mux_close(by_sid[1]);
     /* Closing stream 1 after remote_eof sends clean DATA(END_STREAM). */
     plen = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 0 && (flags & 0x1) && sid == 1 && plen == 0);
+    REQUIRE(type == 0 && (flags & 0x1) && sid == 1 && plen == 0);
 
     nk_h2mux_free(m);
     close(peer);
@@ -215,13 +222,13 @@ static void test_window_credit_and_goaway(void)
 
     /* max_conns=6 -> local_stream_win=64 KiB, conn_wu_thresh=128 KiB */
     nk_h2mux *m = nk_h2mux_new_custom(&ob, NULL, 6, mock_dial, &d);
-    assert(m != NULL);
+    REQUIRE(m != NULL);
 
     char err[128];
     nk_h2mux_stream *s1 = nk_h2mux_open(m, err, sizeof(err));
     nk_h2mux_stream *s3 = nk_h2mux_open(m, err, sizeof(err));
     nk_h2mux_stream *s5 = nk_h2mux_open(m, err, sizeof(err));
-    assert(s1 && s3 && s5 && d.dials == 1);
+    REQUIRE(s1 && s3 && s5 && d.dials == 1);
 
     int peer1 = d.peer_fds[0];
     expect_preface(peer1);
@@ -231,7 +238,7 @@ static void test_window_credit_and_goaway(void)
     unsigned char buf[4096];
     for (uint32_t w = 1; w <= 5; w += 2) {
         read_frame(peer1, &type, &flags, &sid, buf, sizeof(buf));
-        assert(type == 1 && sid == w);
+        REQUIRE(type == 1 && sid == w);
     }
 
     /* Send 64 KiB unread to s1, 64 KiB unread to s3 (128 KiB total).
@@ -245,7 +252,7 @@ static void test_window_credit_and_goaway(void)
     /* Send a PING so we know reader has processed all 8 DATA frames. */
     write_frame(peer1, 6, 0, 0, "syncping", 8);
     read_frame(peer1, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 6 && flags == 1 && !memcmp(buf, "syncping", 8));
+    REQUIRE(type == 6 && flags == 1 && !memcmp(buf, "syncping", 8));
 
     nk_h2mux_close(s1);
     nk_h2mux_close(s3);
@@ -257,47 +264,47 @@ static void test_window_credit_and_goaway(void)
         if (type == 8 && sid == 0 && len == 4) {
             uint32_t inc = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
                            ((uint32_t)buf[2] << 8) | buf[3];
-            assert(inc == 131072u);
+            REQUIRE(inc == 131072u);
             got_conn_wu = 1;
         } else if (type == 3 && sid == 1) {
             got_rst1 = 1;
         } else if (type == 3 && sid == 3) {
             got_rst3 = 1;
         } else {
-            assert(!"unexpected frame");
+            REQUIRE(!"unexpected frame");
         }
     }
-    assert(got_conn_wu && got_rst1 && got_rst3);
+    REQUIRE(got_conn_wu && got_rst1 && got_rst3);
 
     /* Now test GOAWAY(last_stream_id = 5) while s5 is still open and s7 is opened after. */
     nk_h2mux_stream *s7 = nk_h2mux_open(m, err, sizeof(err));
-    assert(s7 && d.dials == 1);
+    REQUIRE(s7 && d.dials == 1);
     read_frame(peer1, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 1 && sid == 7);
+    REQUIRE(type == 1 && sid == 7);
 
     unsigned char goaway[8] = { 0, 0, 0, 5, 0, 0, 0, 0 };
     write_frame(peer1, 7, 0, 0, goaway, sizeof(goaway));
 
     /* s7 (> 5) must fail immediately. */
     char rbuf[16];
-    assert(nk_h2mux_read(s7, rbuf, sizeof(rbuf)) < 0);
+    REQUIRE(nk_h2mux_read(s7, rbuf, sizeof(rbuf)) < 0);
     nk_h2mux_close(s7);
 
     /* s5 (<= 5) must still receive data cleanly on conn 1. */
     unsigned char ok_hdr[1] = { 0x88 };
     write_frame(peer1, 1, 0x4, 5, ok_hdr, 1);
     write_frame(peer1, 0, 0x1, 5, "drain", 5);
-    assert(nk_h2mux_wait_headers(s5, err, sizeof(err)) == 0);
-    assert(nk_h2mux_read(s5, rbuf, sizeof(rbuf)) == 5 && !memcmp(rbuf, "drain", 5));
-    assert(nk_h2mux_read(s5, rbuf, sizeof(rbuf)) == 0);
+    REQUIRE(nk_h2mux_wait_headers(s5, err, sizeof(err)) == 0);
+    REQUIRE(nk_h2mux_read(s5, rbuf, sizeof(rbuf)) == 5 && !memcmp(rbuf, "drain", 5));
+    REQUIRE(nk_h2mux_read(s5, rbuf, sizeof(rbuf)) == 0);
 
     /* Opening a new stream after GOAWAY must dial conn #2 seamlessly! */
     nk_h2mux_stream *s_new = nk_h2mux_open(m, err, sizeof(err));
-    assert(s_new && d.dials == 2);
+    REQUIRE(s_new && d.dials == 2);
     int peer2 = d.peer_fds[1];
     expect_preface(peer2);
     read_frame(peer2, &type, &flags, &sid, buf, sizeof(buf));
-    assert(type == 1 && sid == 1);
+    REQUIRE(type == 1 && sid == 1);
 
     nk_h2mux_close(s5);
     nk_h2mux_close(s_new);

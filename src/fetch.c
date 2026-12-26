@@ -3,6 +3,8 @@
 
 #include <errno.h>
 #include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 /* Tiny HTTPS/HTTP GET used by the `sub` command. */
 
@@ -17,6 +19,8 @@ typedef struct {
 static int split_url(const char *url, fetch_url *u)
 {
     memset(u, 0, sizeof(*u));
+    if (!url || nk_has_ctl_or_space(url))
+        return -1;
     const char *sep = strstr(url, "://");
     if (!sep)
         return -1;
@@ -26,12 +30,14 @@ static int split_url(const char *url, fetch_url *u)
     memcpy(u->scheme, url, sl);
     const char *p = sep + 3;
     size_t alen = strcspn(p, "/?#");
-    if (alen >= sizeof(u->authority) || strpbrk(p, "\r\n") ||
+    if (!alen || alen >= sizeof(u->authority) ||
         (strcmp(u->scheme, "https") && strcmp(u->scheme, "http")))
         return -1;
     memcpy(u->authority, p, alen);
     int def = !strcmp(u->scheme, "https") ? 443 : 80;
     if (nk_parse_hostport(u->authority, u->host, &u->port, def) != 0)
+        return -1;
+    if (u->port < 1 || u->port > 65535 || !u->host[0])
         return -1;
     p += alen;
     size_t len = strcspn(p, "#");
@@ -47,6 +53,15 @@ int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_f
     fetch_url u;
     if (split_url(url, &u) != 0) {
         snprintf(err, errlen, "invalid subscription URL");
+        return -1;
+    }
+    if (ua && nk_has_ctl(ua)) {
+        snprintf(err, errlen, "invalid user-agent");
+        return -1;
+    }
+    if (device && (nk_has_ctl(device->hwid) || nk_has_ctl(device->version) ||
+                   nk_has_ctl(device->model) || nk_has_ctl_or_space(device->connect_host))) {
+        snprintf(err, errlen, "invalid device header");
         return -1;
     }
     int https = !strcmp(u.scheme, "https");
@@ -67,6 +82,11 @@ int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_f
     const char *dial = (device && device->connect_host[0]) ? device->connect_host : u.host;
     if (nk_hconn_open(&c, dial, u.port, https ? &tls : NULL, 0, err, errlen) < 0)
         return -1;
+    {
+        struct timeval tv = { 15, 0 };
+        setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
 
     int rc = -1;
     if (nk_hconn_printf(&c, err, errlen,
@@ -89,8 +109,14 @@ int nk_fetch_url(const char *url, const char *ua, int insecure, const char *ca_f
         goto out;
     }
     unsigned char buf[8192];
+    size_t total = 0;
     ssize_t n;
     while ((n = nk_hconn_read_body(&c, buf, sizeof(buf))) > 0) {
+        total += (size_t)n;
+        if (total > (16u << 20)) {
+            snprintf(err, errlen, "subscription response too large");
+            goto out;
+        }
         if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
             snprintf(err, errlen, "write output: %s", strerror(errno));
             goto out;
@@ -112,8 +138,8 @@ int nk_fetch_api(const char *path, const char *connect_host, const char *bearer,
                  const char *method, const void *body, size_t body_len, FILE *out,
                  char *err, size_t errlen)
 {
-    if (!path || !*path || strlen(path) > 512 || strpbrk(path, " \t\r\n#") ||
-        strstr(path, "..") || path[0] == '/') {
+    if (!path || !*path || strlen(path) > 512 || nk_has_ctl_or_space(path) ||
+        strchr(path, '#') || strstr(path, "..") || path[0] == '/') {
         snprintf(err, errlen, "invalid API path");
         return -1;
     }
@@ -122,8 +148,12 @@ int nk_fetch_api(const char *path, const char *connect_host, const char *bearer,
         snprintf(err, errlen, "invalid API method");
         return -1;
     }
-    if (bearer && strpbrk(bearer, "\r\n")) {
+    if (bearer && nk_has_ctl(bearer)) {
         snprintf(err, errlen, "invalid bearer token");
+        return -1;
+    }
+    if (connect_host && nk_has_ctl_or_space(connect_host)) {
+        snprintf(err, errlen, "invalid connect host");
         return -1;
     }
     static const char *api_host = "app.kawaiinekos.com";
@@ -137,6 +167,11 @@ int nk_fetch_api(const char *path, const char *connect_host, const char *bearer,
     tls.verify = 1;
     if (nk_hconn_open(&c, dial, 443, &tls, 0, err, errlen) < 0)
         return -1;
+    {
+        struct timeval tv = { 15, 0 };
+        setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
 
     int rc = -1;
     if (nk_hconn_printf(&c, err, errlen,

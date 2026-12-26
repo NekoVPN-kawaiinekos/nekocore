@@ -2,11 +2,14 @@
 #include "nk_internal.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 struct nk_tls_impl {
@@ -14,9 +17,12 @@ struct nk_tls_impl {
     SSL_CTX *ctx;
     int owns_ctx;
     int fd;
+    int handshake_done;
+    pthread_mutex_t io_lock;
+    int io_lock_init;
     const nk_tcp_frag_spec *frag;
     nk_tcp_frag_state frag_st;
-    char cache_key[320];
+    char cache_key[65]; /* SHA-256 hex digest of (verify, sni, alpn, ca_file) */
 };
 
 static BIO_METHOD *g_frag_bio_meth;
@@ -27,7 +33,11 @@ static int ossl_frag_write(BIO *b, const char *buf, int len)
     if (!t || len <= 0)
         return 0;
     BIO_clear_retry_flags(b);
-    ssize_t n = nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, buf, (size_t)len);
+    ssize_t n;
+    if (t->handshake_done && (!t->frag || t->frag->tlshello))
+        n = send(t->fd, buf, (size_t)len, NK_MSG_NOSIGNAL);
+    else
+        n = nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, buf, (size_t)len);
     if (n < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             BIO_set_retry_write(b);
@@ -63,15 +73,6 @@ static long ossl_frag_ctrl(BIO *b, int cmd, long num, void *ptr)
 
 static BIO_METHOD *frag_bio_method(void)
 {
-    if (!g_frag_bio_meth) {
-        BIO_METHOD *m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "nk_frag");
-        if (m) {
-            BIO_meth_set_write(m, ossl_frag_write);
-            BIO_meth_set_read(m, ossl_frag_read);
-            BIO_meth_set_ctrl(m, ossl_frag_ctrl);
-            g_frag_bio_meth = m;
-        }
-    }
     return g_frag_bio_meth;
 }
 
@@ -79,10 +80,50 @@ static BIO_METHOD *frag_bio_method(void)
 #define NK_SESS_PER_KEY 4
 
 typedef struct {
-    char key[320];
+    char key[65];
     SSL_SESSION *sess;
     uint64_t stamp;
 } ossl_sess_slot;
+
+static void make_cache_key(char out[65], const nk_tls_cfg *cfg)
+{
+    out[0] = '\0';
+    if (!cfg->verify || !cfg->sni || !*cfg->sni)
+        return;
+    const char *sni = cfg->sni;
+    const char *alpn = cfg->alpn ? cfg->alpn : "";
+    const char *ca = cfg->ca_file ? cfg->ca_file : "";
+    size_t sl = strlen(sni), al = strlen(alpn), cl = strlen(ca);
+    size_t total = 2 + 1 + sl + 1 + al + 1 + cl;
+    uint8_t stack_buf[512];
+    uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(total);
+    if (!buf)
+        return;
+    size_t o = 0;
+    buf[o++] = '1';
+    buf[o++] = cfg->max_tls12 ? '2' : '3';
+    buf[o++] = '\0';
+    memcpy(buf + o, sni, sl);
+    o += sl;
+    buf[o++] = '\0';
+    memcpy(buf + o, alpn, al);
+    o += al;
+    buf[o++] = '\0';
+    memcpy(buf + o, ca, cl);
+    o += cl;
+    uint8_t digest[32];
+    int ok = nk_sha256(buf, o, digest) == 0;
+    if (buf != stack_buf)
+        free(buf);
+    if (!ok)
+        return;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[digest[i] >> 4];
+        out[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    out[64] = '\0';
+}
 
 static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
 static ossl_sess_slot g_sess_cache[NK_SESS_CACHE_CAP];
@@ -162,11 +203,19 @@ static void configure_session_cache(SSL_CTX *ctx)
 static void init_shared_ctx(void)
 {
     g_ssl_ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+    BIO_METHOD *m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "nk_frag");
+    if (m) {
+        BIO_meth_set_write(m, ossl_frag_write);
+        BIO_meth_set_read(m, ossl_frag_read);
+        BIO_meth_set_ctrl(m, ossl_frag_ctrl);
+        g_frag_bio_meth = m;
+    }
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx)
         return;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE |
+                              SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     configure_session_cache(ctx);
     if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
         SSL_CTX_free(ctx);
@@ -178,19 +227,54 @@ static void init_shared_ctx(void)
 static void tls_error(char *err, size_t errlen, const char *what)
 {
     unsigned long e = ERR_get_error();
-    if (e)
-        snprintf(err, errlen, "%s: %s", what, ERR_error_string(e, NULL));
-    else
+    if (e) {
+        char ebuf[128];
+        ERR_error_string_n(e, ebuf, sizeof(ebuf));
+        snprintf(err, errlen, "%s: %s", what, ebuf);
+    } else {
         snprintf(err, errlen, "%s: TLS error", what);
+    }
+}
+
+static int tls_poll_wait(int fd, short events)
+{
+    struct timeval tv;
+    socklen_t tvlen = sizeof(tv);
+    int opt = (events & POLLOUT) ? SO_SNDTIMEO : SO_RCVTIMEO;
+    int timeout_ms = -1;
+    if (getsockopt(fd, SOL_SOCKET, opt, &tv, &tvlen) == 0 &&
+        (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+        int64_t ms = (int64_t)tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000;
+        timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
+    }
+    struct pollfd pfd = { fd, events, 0 };
+    for (;;) {
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return -1;
+        return 0;
+    }
 }
 
 nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
 {
+    if (cfg->verify && (!cfg->sni || !*cfg->sni)) {
+        snprintf(err, errlen, "tls: verification requires a server hostname");
+        return NULL;
+    }
     nk_tls_impl *t = (nk_tls_impl *)calloc(1, sizeof(*t));
     if (!t) {
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
+    if (pthread_mutex_init(&t->io_lock, NULL) != 0) {
+        free(t);
+        snprintf(err, errlen, "tls: mutex init failed");
+        return NULL;
+    }
+    t->io_lock_init = 1;
     pthread_once(&g_ssl_ctx_once, init_shared_ctx);
     if (!cfg->ca_file || !*cfg->ca_file) {
         if (g_shared_ctx) {
@@ -207,7 +291,8 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         }
         t->owns_ctx = 1;
         SSL_CTX_set_min_proto_version(t->ctx, TLS1_2_VERSION);
-        SSL_CTX_set_mode(t->ctx, SSL_MODE_AUTO_RETRY);
+        SSL_CTX_set_mode(t->ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE |
+                                     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         configure_session_cache(t->ctx);
         if (cfg->verify) {
             if (cfg->ca_file && *cfg->ca_file) {
@@ -237,16 +322,15 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         while (*p && o + 1 < sizeof(wire)) {
             const char *comma = strchr(p, ',');
             size_t n = comma ? (size_t)(comma - p) : strlen(p);
-            if (n > 255 || o + 1 + n > sizeof(wire))
-                break;
-            wire[o++] = (unsigned char)n;
-            memcpy(wire + o, p, n);
-            o += n;
-            p += n;
-            if (*p == ',')
-                p++;
+            if (n > 0 && n <= 255 && o + 1 + n <= sizeof(wire)) {
+                wire[o++] = (unsigned char)n;
+                memcpy(wire + o, p, n);
+                o += n;
+            }
+            p = comma ? comma + 1 : p + strlen(p);
         }
-        SSL_set_alpn_protos(t->ssl, wire, (unsigned)o);
+        if (o > 0)
+            SSL_set_alpn_protos(t->ssl, wire, (unsigned)o);
     }
     t->fd = fd;
     t->frag = cfg->tcp_frag;
@@ -263,25 +347,49 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
     } else {
         SSL_set_fd(t->ssl, fd);
     }
-    if (cfg->sni && *cfg->sni)
+    int is_ip = cfg->sni && *cfg->sni && nk_ip_is_literal(cfg->sni);
+    if (cfg->sni && *cfg->sni && !is_ip)
         SSL_set_tlsext_host_name(t->ssl, cfg->sni);
-    if (cfg->verify && cfg->sni && *cfg->sni) {
+    if (cfg->verify) {
         X509_VERIFY_PARAM *param = SSL_get0_param(t->ssl);
-        X509_VERIFY_PARAM_set1_host(param, cfg->sni, 0);
+        int ok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, cfg->sni)
+                       : X509_VERIFY_PARAM_set1_host(param, cfg->sni, 0);
+        if (ok != 1) {
+            tls_error(err, errlen, "set verify target");
+            goto fail;
+        }
     }
-    if (cfg->sni && *cfg->sni && g_ssl_ex_idx >= 0) {
-        snprintf(t->cache_key, sizeof(t->cache_key), "%d|%s|%s|%s", cfg->verify ? 1 : 0, cfg->sni,
-                 cfg->alpn ? cfg->alpn : "", cfg->ca_file ? cfg->ca_file : "");
-        SSL_set_ex_data(t->ssl, g_ssl_ex_idx, t);
-        SSL_SESSION *cached = sess_cache_pop(t->cache_key);
-        if (cached) {
-            SSL_set_session(t->ssl, cached);
-            SSL_SESSION_free(cached);
+    if (cfg->verify && cfg->sni && *cfg->sni && g_ssl_ex_idx >= 0) {
+        make_cache_key(t->cache_key, cfg);
+        if (t->cache_key[0]) {
+            SSL_set_ex_data(t->ssl, g_ssl_ex_idx, t);
+            SSL_SESSION *cached = sess_cache_pop(t->cache_key);
+            if (cached) {
+                SSL_set_session(t->ssl, cached);
+                SSL_SESSION_free(cached);
+            }
         }
     }
 
-    if (SSL_connect(t->ssl) != 1) {
+    ERR_clear_error();
+    for (;;) {
+        int rc = SSL_connect(t->ssl);
+        if (rc == 1)
+            break;
+        int e = SSL_get_error(t->ssl, rc);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            if (tls_poll_wait(t->fd, e == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN) != 0) {
+                snprintf(err, errlen, "handshake: timeout or I/O error");
+                goto fail;
+            }
+            continue;
+        }
         tls_error(err, errlen, "handshake");
+        goto fail;
+    }
+    t->handshake_done = 1;
+    if (nk_set_nonblock(t->fd, 1) != 0) {
+        snprintf(err, errlen, "tls: cannot set nonblock");
         goto fail;
     }
     return t;
@@ -294,6 +402,8 @@ fail:
     }
     if (t->owns_ctx && t->ctx)
         SSL_CTX_free(t->ctx);
+    if (t->io_lock_init)
+        pthread_mutex_destroy(&t->io_lock);
     free(t);
     return NULL;
 }
@@ -302,15 +412,26 @@ ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len)
 {
     if (!t)
         return -1;
+    if (len == 0)
+        return 0;
+    int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
     for (;;) {
-        int n = SSL_read(t->ssl, buf, (int)len);
-        if (n > 0)
+        pthread_mutex_lock(&t->io_lock);
+        ERR_clear_error();
+        int n = SSL_read(t->ssl, buf, chunk);
+        if (n > 0) {
+            pthread_mutex_unlock(&t->io_lock);
             return n;
+        }
         int e = SSL_get_error(t->ssl, n);
+        pthread_mutex_unlock(&t->io_lock);
         if (e == SSL_ERROR_ZERO_RETURN)
             return 0;
-        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            if (tls_poll_wait(t->fd, e == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN) != 0)
+                return -1;
             continue;
+        }
         return -1;
     }
 }
@@ -319,29 +440,59 @@ ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len)
 {
     if (!t)
         return -1;
+    if (len == 0)
+        return 0;
+    int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
     for (;;) {
-        int n = SSL_write(t->ssl, buf, (int)len);
-        if (n > 0)
+        pthread_mutex_lock(&t->io_lock);
+        ERR_clear_error();
+        int n = SSL_write(t->ssl, buf, chunk);
+        if (n > 0) {
+            pthread_mutex_unlock(&t->io_lock);
             return n;
+        }
         int e = SSL_get_error(t->ssl, n);
-        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
+        pthread_mutex_unlock(&t->io_lock);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            if (tls_poll_wait(t->fd, e == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN) != 0)
+                return -1;
             continue;
+        }
         return -1;
     }
+}
+
+int nk_tls_lib_pending(const nk_tls_impl *t)
+{
+    if (!t || !t->ssl)
+        return 0;
+    nk_tls_impl *mt = (nk_tls_impl *)t;
+    pthread_mutex_lock(&mt->io_lock);
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+    int has = SSL_has_pending(mt->ssl) > 0;
+#else
+    int has = SSL_pending(mt->ssl) > 0;
+#endif
+    pthread_mutex_unlock(&mt->io_lock);
+    return has;
 }
 
 void nk_tls_lib_close(nk_tls_impl *t)
 {
     if (!t)
         return;
+    pthread_mutex_lock(&t->io_lock);
     if (t->ssl) {
         if (g_ssl_ex_idx >= 0)
             SSL_set_ex_data(t->ssl, g_ssl_ex_idx, NULL);
         SSL_shutdown(t->ssl);
         SSL_free(t->ssl);
+        t->ssl = NULL;
     }
+    pthread_mutex_unlock(&t->io_lock);
     if (t->owns_ctx && t->ctx)
         SSL_CTX_free(t->ctx);
+    pthread_mutex_destroy(&t->io_lock);
     free(t);
 }
 

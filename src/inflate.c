@@ -110,7 +110,8 @@ static int out_reserve(out_buf *o, size_t extra)
         return -1;
     if (o->len + extra <= o->cap)
         return 0;
-    size_t ncap = o->cap ? o->cap * 2 : 4096;
+    size_t ncap = o->cap ? (o->cap > o->max_out / 2 ? o->max_out : o->cap * 2)
+                         : (o->max_out < 4096 ? o->max_out : 4096);
     while (ncap < o->len + extra) {
         if (ncap > o->max_out / 2) {
             ncap = o->max_out;

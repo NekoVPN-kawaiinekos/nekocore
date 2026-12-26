@@ -14,6 +14,9 @@
 #define KCP_RTO_MAX 60000u
 #define KCP_PROBE_INIT 7000u
 #define KCP_PROBE_LIMIT 120000u
+#define KCP_MAX_SND_QUE 2048u
+#define KCP_MAX_ACKCAP 4096u
+#define KCP_DEAD_LINK 20u
 
 typedef struct kcp_seg {
     struct kcp_seg *next;
@@ -28,6 +31,7 @@ typedef struct kcp_seg {
     uint32_t rto;
     uint32_t xmit;
     uint32_t len;
+    uint32_t cap;
     uint8_t data[];
 } kcp_seg;
 
@@ -41,6 +45,7 @@ struct nk_kcp {
     uint32_t current, interval, ts_flush;
     uint32_t probe, ts_probe, probe_wait;
     int updated;
+    int dead_link;
 
     kcp_seg *snd_queue_head, *snd_queue_tail;
     uint32_t nsnd_que;
@@ -90,11 +95,15 @@ static uint32_t get_u32_le(const uint8_t *p)
            ((uint32_t)p[3] << 24);
 }
 
-static kcp_seg *seg_new(size_t len)
+static kcp_seg *seg_new(size_t cap, size_t len)
 {
-    kcp_seg *s = (kcp_seg *)calloc(1, sizeof(*s) + len);
-    if (s)
+    if (cap < len)
+        cap = len;
+    kcp_seg *s = (kcp_seg *)calloc(1, sizeof(*s) + cap);
+    if (s) {
         s->len = (uint32_t)len;
+        s->cap = (uint32_t)cap;
+    }
     return s;
 }
 
@@ -170,37 +179,38 @@ void nk_kcp_free(nk_kcp *k)
     free(k);
 }
 
+int nk_kcp_dead(const nk_kcp *k)
+{
+    return k ? k->dead_link : 1;
+}
+
+uint32_t nk_kcp_waitsnd(const nk_kcp *k)
+{
+    return k ? k->nsnd_que + k->nsnd_buf : 0;
+}
+
 int nk_kcp_send(nk_kcp *k, const uint8_t *data, size_t len)
 {
     if (!k || !data || !len)
         return 0;
-    /* Stream mode: coalesce into tail of snd_queue if space allows */
-    if (k->snd_queue_tail && k->snd_queue_tail->len < k->mss) {
-        uint32_t room = k->mss - k->snd_queue_tail->len;
-        size_t take = len < room ? len : room;
-        kcp_seg *old = k->snd_queue_tail;
-        kcp_seg *ns = seg_new(old->len + take);
-        if (!ns)
-            return -1;
-        memcpy(ns->data, old->data, old->len);
-        memcpy(ns->data + old->len, data, take);
-        if (k->snd_queue_head == old) {
-            k->snd_queue_head = ns;
-        } else {
-            kcp_seg *p = k->snd_queue_head;
-            while (p && p->next != old)
-                p = p->next;
-            if (p)
-                p->next = ns;
-        }
-        k->snd_queue_tail = ns;
-        free(old);
+    size_t tail_room = 0;
+    if (k->snd_queue_tail && k->snd_queue_tail->len < k->snd_queue_tail->cap)
+        tail_room = k->snd_queue_tail->cap - k->snd_queue_tail->len;
+    size_t rem_after_tail = len > tail_room ? len - tail_room : 0;
+    size_t need_segs = rem_after_tail ? (rem_after_tail + k->mss - 1) / k->mss : 0;
+    if (k->nsnd_que > KCP_MAX_SND_QUE || need_segs > (size_t)(KCP_MAX_SND_QUE - k->nsnd_que))
+        return -1;
+    /* Stream mode: coalesce in O(1) into tail of snd_queue if space allows */
+    if (tail_room > 0) {
+        size_t take = len < tail_room ? len : tail_room;
+        memcpy(k->snd_queue_tail->data + k->snd_queue_tail->len, data, take);
+        k->snd_queue_tail->len += (uint32_t)take;
         data += take;
         len -= take;
     }
     while (len > 0) {
         size_t take = len > k->mss ? k->mss : len;
-        kcp_seg *s = seg_new(take);
+        kcp_seg *s = seg_new(k->mss, take);
         if (!s)
             return -1;
         memcpy(s->data, data, take);
@@ -246,8 +256,12 @@ ssize_t nk_kcp_recv(nk_kcp *k, uint8_t *buf, size_t len)
 
 static void ack_push(nk_kcp *k, uint32_t sn, uint32_t ts)
 {
+    if (k->ackcount >= KCP_MAX_ACKCAP)
+        return;
     if (k->ackcount >= k->ackcap) {
         uint32_t ncap = k->ackcap ? k->ackcap * 2 : 32;
+        if (ncap > KCP_MAX_ACKCAP || ncap < k->ackcap)
+            ncap = KCP_MAX_ACKCAP;
         uint32_t *na = (uint32_t *)realloc(k->acklist, (size_t)ncap * 2 * sizeof(uint32_t));
         if (!na)
             return;
@@ -263,24 +277,26 @@ static void update_ack(nk_kcp *k, int32_t rtt)
 {
     if (rtt < 0)
         return;
+    uint32_t urtt = (uint32_t)rtt;
+    if (urtt > KCP_RTO_MAX)
+        urtt = KCP_RTO_MAX;
     if (k->rx_srtt == 0) {
-        k->rx_srtt = (uint32_t)rtt;
-        k->rx_rttval = (uint32_t)rtt / 2;
+        k->rx_srtt = urtt;
+        k->rx_rttval = urtt / 2;
     } else {
-        int32_t delta = rtt - (int32_t)k->rx_srtt;
-        if (delta < 0)
-            delta = -delta;
-        k->rx_rttval = (3 * k->rx_rttval + (uint32_t)delta) / 4;
-        k->rx_srtt = (7 * k->rx_srtt + (uint32_t)rtt) / 8;
+        uint32_t delta = urtt >= k->rx_srtt ? urtt - k->rx_srtt : k->rx_srtt - urtt;
+        k->rx_rttval = (uint32_t)((3ULL * k->rx_rttval + delta) / 4ULL);
+        k->rx_srtt = (uint32_t)((7ULL * k->rx_srtt + urtt) / 8ULL);
         if (k->rx_srtt < 1)
             k->rx_srtt = 1;
     }
-    uint32_t rto = k->rx_srtt + (k->interval > 4 * k->rx_rttval ? k->interval : 4 * k->rx_rttval);
+    uint64_t rtt4 = 4ULL * k->rx_rttval;
+    uint64_t rto = (uint64_t)k->rx_srtt + (k->interval > rtt4 ? k->interval : rtt4);
     if (rto < k->rx_minrto)
         rto = k->rx_minrto;
     if (rto > KCP_RTO_MAX)
         rto = KCP_RTO_MAX;
-    k->rx_rto = rto;
+    k->rx_rto = (uint32_t)rto;
 }
 
 static void parse_una(nk_kcp *k, uint32_t una)
@@ -293,10 +309,11 @@ static void parse_una(nk_kcp *k, uint32_t una)
     k->snd_una = k->snd_buf_head ? k->snd_buf_head->sn : k->snd_nxt;
 }
 
-static void parse_ack(nk_kcp *k, uint32_t sn)
+static int parse_ack(nk_kcp *k, uint32_t sn)
 {
     if (time_diff(sn, k->snd_una) < 0 || time_diff(sn, k->snd_nxt) >= 0)
-        return;
+        return 0;
+    int matched = 0;
     kcp_seg *prev = NULL, *cur = k->snd_buf_head;
     while (cur) {
         if (cur->sn == sn) {
@@ -308,6 +325,7 @@ static void parse_ack(nk_kcp *k, uint32_t sn)
                 k->snd_buf_tail = prev;
             k->nsnd_buf--;
             free(cur);
+            matched = 1;
             break;
         }
         if (time_diff(sn, cur->sn) < 0)
@@ -316,6 +334,7 @@ static void parse_ack(nk_kcp *k, uint32_t sn)
         cur = cur->next;
     }
     k->snd_una = k->snd_buf_head ? k->snd_buf_head->sn : k->snd_nxt;
+    return matched;
 }
 
 static void parse_data(nk_kcp *k, kcp_seg *seg)
@@ -383,14 +402,13 @@ int nk_kcp_input(nk_kcp *k, const uint8_t *data, size_t size)
         parse_una(k, una);
 
         if (cmd == KCP_CMD_ACK) {
-            if (time_diff(k->current, ts) >= 0)
+            if (parse_ack(k, sn) && time_diff(k->current, ts) >= 0)
                 update_ack(k, time_diff(k->current, ts));
-            parse_ack(k, sn);
         } else if (cmd == KCP_CMD_PUSH) {
             if (time_diff(sn, k->rcv_nxt + k->rcv_wnd) < 0) {
                 ack_push(k, sn, ts);
                 if (time_diff(sn, k->rcv_nxt) >= 0) {
-                    kcp_seg *seg = seg_new(len);
+                    kcp_seg *seg = seg_new(len, len);
                     if (!seg)
                         return -1;
                     seg->conv = conv;
@@ -517,12 +535,15 @@ void nk_kcp_flush(nk_kcp *k)
         } else if (time_diff(k->current, s->resendts) >= 0) {
             need = 1;
             s->xmit++;
+            if (s->xmit >= KCP_DEAD_LINK)
+                k->dead_link = 1;
             s->rto += k->rx_rto;
             if (s->rto > KCP_RTO_MAX)
                 s->rto = KCP_RTO_MAX;
             s->resendts = k->current + s->rto;
         }
         if (need) {
+            s->conv = k->conv;
             s->ts = k->current;
             s->wnd = wnd;
             s->una = k->rcv_nxt;
@@ -531,7 +552,7 @@ void nk_kcp_flush(nk_kcp *k)
                 k->output(buf, pos, k->user);
                 pos = 0;
             }
-            pos += encode_seg(buf + pos, s->conv, s->cmd, s->frg, s->wnd, s->ts, s->sn, s->una,
+            pos += encode_seg(buf + pos, k->conv, s->cmd, s->frg, s->wnd, s->ts, s->sn, s->una,
                               s->len);
             if (s->len) {
                 memcpy(buf + pos, s->data, s->len);

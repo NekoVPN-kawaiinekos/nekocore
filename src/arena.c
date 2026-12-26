@@ -7,6 +7,7 @@ typedef struct nk_arena_block {
     struct nk_arena_block *next;
     size_t used;
     size_t cap;
+    size_t pad; /* keeps sizeof(nk_arena_block) aligned to 16 on 32- and 64-bit */
     /* data follows */
 } nk_arena_block;
 
@@ -20,6 +21,8 @@ struct nk_arena {
 
 static nk_arena_block *arena_block_new(size_t cap)
 {
+    if (cap > SIZE_MAX - sizeof(nk_arena_block))
+        return NULL;
     nk_arena_block *b = (nk_arena_block *)malloc(sizeof(*b) + cap);
     if (!b)
         return NULL;
@@ -58,7 +61,7 @@ void nk_arena_free(nk_arena *a)
 
 void *nk_arena_alloc(nk_arena *a, size_t size)
 {
-    if (!a || size == 0)
+    if (!a || size == 0 || size > SIZE_MAX - (NK_ARENA_ALIGN - 1) - sizeof(nk_arena_block))
         return NULL;
     size = (size + (NK_ARENA_ALIGN - 1)) & ~(size_t)(NK_ARENA_ALIGN - 1);
 
@@ -70,8 +73,13 @@ void *nk_arena_alloc(nk_arena *a, size_t size)
         nk_arena_block *nb = arena_block_new(cap);
         if (!nb)
             return NULL;
-        nb->next = a->head;
-        a->head = nb;
+        if (size > a->block_size && a->head) {
+            nb->next = a->head->next;
+            a->head->next = nb;
+        } else {
+            nb->next = a->head;
+            a->head = nb;
+        }
         b = nb;
     }
     void *p = (char *)(b + 1) + b->used;
@@ -89,6 +97,8 @@ void *nk_arena_calloc(nk_arena *a, size_t size)
 
 char *nk_arena_strndup(nk_arena *a, const char *s, size_t n)
 {
+    if (!a || n == SIZE_MAX)
+        return NULL;
     char *p = (char *)nk_arena_alloc(a, n + 1);
     if (!p)
         return NULL;

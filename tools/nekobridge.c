@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <strings.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -20,7 +21,7 @@
 #error "nekobridge requires mbedTLS 3.6 with TLS 1.3 and threading"
 #endif
 
-#define WORKERS 4
+#define WORKERS 16
 #define SETUP_MS 10000
 #define IDLE_MS 60000
 
@@ -131,6 +132,22 @@ static int handshake(endpoint *ep, int remote)
     return 0;
 }
 
+static void send_close_notify(endpoint *ep)
+{
+    int64_t end = now_ms() + 1000;
+    for (;;) {
+        int rc = mbedtls_ssl_close_notify(&ep->ssl);
+        if (rc == 0)
+            return;
+        short ev = want(rc);
+        if (!ev)
+            return;
+        struct pollfd p = {ep->net.fd, ev, 0};
+        if (wait_for(&p, 1, end))
+            return;
+    }
+}
+
 /* A single worker owns both TLS contexts. Drain buffered records before
  * polling and retain the exact write arguments across WANT_READ/WANT_WRITE. */
 static void relay(endpoint ep[2])
@@ -140,35 +157,42 @@ static void relay(endpoint ep[2])
     for (;;) {
         struct pollfd p[2] = {{ep[0].net.fd, 0, 0}, {ep[1].net.fd, 0, 0}};
         int progress = 0;
-        /* Give each direction first use of its socket on alternate passes.
-         * Otherwise a continuous upload can starve an early response. */
+        /* Give each direction first use of its socket on alternate passes, and
+         * allow reading into an empty buffer even while the opposite direction
+         * is backpressured on write so early responses cannot deadlock uploads. */
         for (int j = 0; j < 2; j++) {
             int i = first ^ j;
             endpoint *to = &ep[i], *from = &ep[1 - i];
-            int rc;
             if (from->len) {
-                rc = mbedtls_ssl_write(&to->ssl, from->data + from->pos, from->len);
+                int rc = mbedtls_ssl_write(&to->ssl, from->data + from->pos, from->len);
                 if (rc > 0) {
                     from->pos += (size_t)rc;
                     from->len -= (size_t)rc;
+                    progress = 1;
+                } else {
+                    short ev = want(rc);
+                    if (!ev)
+                        return;
+                    p[i].events |= ev;
                 }
-            } else if (!to->len) {
-                rc = mbedtls_ssl_read(&to->ssl, to->data, sizeof(to->data));
+            }
+            if (!to->len) {
+                int rc = mbedtls_ssl_read(&to->ssl, to->data, sizeof(to->data));
                 if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-                    mbedtls_ssl_close_notify(&from->ssl);
+                    send_close_notify(from);
                     return;
                 }
                 if (rc > 0) {
                     to->len = (size_t)rc;
                     to->pos = 0;
+                    progress = 1;
+                } else {
+                    short ev = want(rc);
+                    if (!ev)
+                        return;
+                    p[i].events |= ev;
                 }
-            } else {
-                continue;
             }
-            if (rc > 0)
-                progress = 1;
-            else if (!(p[i].events = want(rc)))
-                return;
         }
         if (progress) {
             first ^= 1;
@@ -184,11 +208,19 @@ static void relay(endpoint ep[2])
     }
 }
 
+static void set_setup_timeout(int fd)
+{
+    struct timeval tv = { SETUP_MS / 1000, (SETUP_MS % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
 static void serve(int client)
 {
     static const char denied[] = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     static const char failed[] = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     static const char ok[] = "HTTP/1.1 200 Connection established\r\n\r\n";
+    set_setup_timeout(client);
     if (read_head(client, 0)) {
         nk_write_all(client, denied, sizeof(denied) - 1);
         return;
@@ -203,6 +235,7 @@ static void serve(int client)
     mbedtls_ssl_init(&ep[1].ssl);
     if (upstream < 0)
         goto bad_gateway;
+    set_setup_timeout(upstream);
     if (site.via) {
         char req[640];
         int n = snprintf(req, sizeof(req), "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n",

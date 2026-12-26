@@ -55,6 +55,8 @@ static int read_varint_msg(nk_grpc *g, uint64_t *val)
         if (read_exact(&g->c, &b, 1) != 0)
             return -1;
         g->msg_left--;
+        if (i == 9 && b > 1)
+            return -1;
         v |= (uint64_t)(b & 0x7fu) << shift;
         if (!(b & 0x80u)) {
             *val = v;
@@ -98,21 +100,11 @@ void nk_grpc_free(nk_grpc *g)
 
 int nk_grpc_fd(const nk_grpc *g)
 {
-    return g && g->open ? g->c.fd : -1;
+    return g && g->c.fd >= 0 ? g->c.fd : -1;
 }
 
 int nk_grpc_open(nk_grpc *g, char *err, size_t errlen)
 {
-    const nk_tls_cfg *tcfg = g->ob->security == NK_SEC_NONE ? NULL : &g->tls;
-    if (nk_hconn_open(&g->c, g->ob->addr, g->ob->port, tcfg, 1, err, errlen) < 0)
-        return -1;
-    g->open = 1;
-    g->c.label = "grpc";
-    if (nk_h2_enable_duplex(&g->c) != 0) {
-        snprintf(err, errlen, "grpc: cannot enable duplex HTTP/2");
-        return -1;
-    }
-
     const char *svc = g->ob->grpc_service && *g->ob->grpc_service ? g->ob->grpc_service : "GunService";
     while (*svc == '/')
         svc++;
@@ -121,6 +113,20 @@ int nk_grpc_open(nk_grpc *g, char *err, size_t errlen)
                                                                            : g->ob->addr;
     char auth[272], head[2048];
     format_authority(raw_auth, auth, sizeof(auth));
+    if (nk_has_ctl_or_space(svc) || nk_has_ctl_or_space(auth)) {
+        snprintf(err, errlen, "grpc: invalid control/space character in service or authority");
+        return -1;
+    }
+
+    const nk_tls_cfg *tcfg = g->ob->security == NK_SEC_NONE ? NULL : &g->tls;
+    if (nk_hconn_open(&g->c, g->ob->addr, g->ob->port, tcfg, 1, err, errlen) < 0)
+        return -1;
+    g->c.label = "grpc";
+    if (nk_h2_enable_duplex(&g->c) != 0) {
+        snprintf(err, errlen, "grpc: cannot enable duplex HTTP/2");
+        return -1;
+    }
+
     int n = snprintf(head, sizeof(head),
                      "POST /%s/%s HTTP/1.1\r\n"
                      "Host: %s\r\n"
@@ -132,7 +138,10 @@ int nk_grpc_open(nk_grpc *g, char *err, size_t errlen)
         snprintf(err, errlen, "grpc: request headers too large");
         return -1;
     }
-    return nk_hconn_send_head(&g->c, head, (size_t)n, 1, err, errlen);
+    if (nk_hconn_send_head(&g->c, head, (size_t)n, 1, err, errlen) < 0)
+        return -1;
+    g->open = 1;
+    return 0;
 }
 
 int nk_grpc_write(nk_grpc *g, const void *data, size_t len, char *err, size_t errlen)
@@ -143,6 +152,10 @@ int nk_grpc_write(nk_grpc *g, const void *data, size_t len, char *err, size_t er
     }
     if (!len)
         return 0;
+    if (len > UINT32_MAX - 16u) {
+        snprintf(err, errlen, "grpc frame too large");
+        return -1;
+    }
     uint8_t var[10];
     size_t vlen = put_varint(var, (uint64_t)len);
     size_t pb_len = 1 + vlen + len;
@@ -170,12 +183,13 @@ int nk_grpc_write(nk_grpc *g, const void *data, size_t len, char *err, size_t er
 
 static ssize_t grpc_read_payload(nk_grpc *g, void *buf, size_t len)
 {
+    int empty_frames = 0;
     for (;;) {
         if (g->hunk_left > 0) {
             size_t want = len < g->hunk_left ? len : g->hunk_left;
             ssize_t n = nk_hconn_read_body(&g->c, buf, want);
             if (n <= 0)
-                return n;
+                return -1; /* premature EOF mid-message is an error */
             g->hunk_left -= (uint32_t)n;
             g->msg_left -= (uint32_t)n;
             return n;
@@ -189,8 +203,13 @@ static ssize_t grpc_read_payload(nk_grpc *g, void *buf, size_t len)
                 return -1;
             if (fh[0] != 0)
                 return -1; /* compressed gRPC frames unsupported */
-            g->msg_left = ((uint32_t)fh[1] << 24) | ((uint32_t)fh[2] << 16) |
-                          ((uint32_t)fh[3] << 8) | fh[4];
+            uint32_t mlen = ((uint32_t)fh[1] << 24) | ((uint32_t)fh[2] << 16) |
+                            ((uint32_t)fh[3] << 8) | fh[4];
+            if (mlen > 16u * 1024u * 1024u)
+                return -1;
+            if (mlen == 0 && ++empty_frames > 32)
+                return -1;
+            g->msg_left = mlen;
             continue;
         }
         /* Parse next protobuf field inside gRPC message */

@@ -443,6 +443,34 @@ int main(void)
     }
 #endif
 
+    /* Regression checks: type confusion, missing fields, CRLF, NULL err, port bounds */
+    {
+        const char *bad_outs = "{\"outbounds\":{\"a\":1}}";
+        nk_config *c = nk_config_load_string(bad_outs, strlen(bad_outs), NULL);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 0);
+        nk_config_free(c);
+
+        CHECK(nk_config_load_string(NULL, 0, &err) == NULL);
+        CHECK(nk_config_load_string("not-a-valid-config!!!", 21, NULL) == NULL);
+
+        const char *bad_links =
+            "vless://@1.2.3.4:443?type=xhttp#NoUUID\n"
+            "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@:443?type=xhttp#NoHost\n"
+            "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@1.2.3.4:443?type=xhttp&host=bad%0d%0aX:1#CRLF\n";
+        c = nk_config_load_string(bad_links, strlen(bad_links), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 0);
+        nk_config_free(c);
+
+        const char *bad_port =
+            "{\"inbounds\":[{\"port\":70000,\"protocol\":\"socks\"}],"
+            "\"outbounds\":[{\"tag\":\"bad\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":70000,"
+            "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]}}]}";
+        c = nk_config_load_string(bad_port, strlen(bad_port), &err);
+        CHECK(c != NULL && c->profiles[0].ninbounds == 0 && nk_config_outbound_count(c, 0) == 0);
+        nk_config_free(c);
+    }
+
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

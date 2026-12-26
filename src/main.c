@@ -20,8 +20,11 @@ static nk_runtime *g_rt;
 static void on_signal(int sig)
 {
     (void)sig;
-    if (g_rt)
-        nk_runtime_stop(g_rt);
+    int saved = errno;
+    nk_runtime *rt = __atomic_load_n(&g_rt, __ATOMIC_ACQUIRE);
+    if (rt)
+        nk_runtime_stop(rt);
+    errno = saved;
 }
 
 static void usage(FILE *out)
@@ -51,7 +54,6 @@ static int cmd_version(void)
 {
     printf("nekocore %s\n", NK_VERSION);
     printf("tls backend: %s\n", nk_tls_backend());
-    printf("built: %s %s\n", __DATE__, __TIME__);
     return 0;
 }
 
@@ -219,7 +221,10 @@ static nk_config *receive_tun(const char *name, nk_run_opts *opts, nk_error *err
     struct iovec iov = { &version, 1 };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
                           .msg_control = ancillary.bytes, .msg_controllen = sizeof(ancillary) };
-    ssize_t received = recvmsg(fd, &msg, 0);
+    ssize_t received;
+    do {
+        received = recvmsg(fd, &msg, 0);
+    } while (received < 0 && errno == EINTR);
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     if (received != 1 || (version != 1 && version != 2) || (msg.msg_flags & MSG_CTRUNC) || !cmsg ||
         cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
@@ -279,6 +284,19 @@ static int open_tun_device(const char *ifname, char *err, size_t errlen)
 }
 #endif
 
+static int parse_int_arg(const char *s, long lo, long hi, int *out)
+{
+    if (!s || !*s)
+        return -1;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || !end || end == s || *end != '\0' || v < lo || v > hi)
+        return -1;
+    *out = (int)v;
+    return 0;
+}
+
 static int cmd_run(int argc, char **argv)
 {
     const char *config = NULL;
@@ -306,37 +324,54 @@ static int cmd_run(int argc, char **argv)
             listen = argv[++i];
         else if (!strcmp(argv[i], "-t") && i + 1 < argc)
             tag = argv[++i];
-        else if (!strcmp(argv[i], "-p") && i + 1 < argc)
-            profile = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 0, INT32_MAX, &profile) != 0) {
+                fprintf(stderr, "nekocore: invalid profile index\n");
+                return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--ca") && i + 1 < argc)
             ca = argv[++i];
         else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc)
             asset_dir = argv[++i];
         else if (!strcmp(argv[i], "--insecure"))
             insecure = 1;
-        else if (!strcmp(argv[i], "--max-conns") && i + 1 < argc)
-            max_conns = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-conns") && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 1, 65535, &max_conns) != 0) {
+                fprintf(stderr, "nekocore: invalid --max-conns\n");
+                return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--http1"))
             http1 = 1;
         else if (!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test"))
             test_only = 1;
-        else if (!strcmp(argv[i], "--gid") && i + 1 < argc)
-            gid = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--tun-fd") && i + 1 < argc) {
-            char *end;
-            long value = strtol(argv[++i], &end, 10);
-            if (*end || value <= 0 || value > INT32_MAX)
+        else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 1, INT32_MAX, &gid) != 0) {
+                fprintf(stderr, "nekocore: invalid --gid\n");
                 return 1;
-            tun_fd = (int)value;
+            }
+        }
+        else if (!strcmp(argv[i], "--tun-fd") && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 1, INT32_MAX, &tun_fd) != 0) {
+                fprintf(stderr, "nekocore: invalid --tun-fd\n");
+                return 1;
+            }
         }
         else if (!strcmp(argv[i], "--mtu") && i + 1 < argc) {
-            tun_mtu = atoi(argv[++i]);
+            if (parse_int_arg(argv[++i], 1280, 1500, &tun_mtu) != 0) {
+                fprintf(stderr, "nekocore: invalid --mtu (must be 1280..1500)\n");
+                return 1;
+            }
         }
         else if (!strcmp(argv[i], "--mark") && i + 1 < argc) {
-            char *end;
+            char *end = NULL;
+            errno = 0;
             unsigned long v = strtoul(argv[++i], &end, 0);
-            if (*end || v > UINT32_MAX)
+            if (errno || !end || end == argv[i] || *end != '\0' || v > UINT32_MAX) {
+                fprintf(stderr, "nekocore: invalid --mark\n");
                 return 1;
+            }
             fwmark = (uint32_t)v;
         }
 #ifdef __linux__
@@ -432,9 +467,9 @@ static int cmd_run(int argc, char **argv)
     if (!tun_socket)
         sigaction(SIGTERM, &sa, NULL);
 
-    g_rt = rt;
+    __atomic_store_n(&g_rt, rt, __ATOMIC_RELEASE);
     int rc = nk_runtime_run(rt);
-    g_rt = NULL;
+    __atomic_store_n(&g_rt, NULL, __ATOMIC_RELEASE);
     nk_runtime_free(rt);
     nk_config_free(cfg);
     if (owned_tun_fd >= 0)

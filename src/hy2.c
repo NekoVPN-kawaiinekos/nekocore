@@ -368,6 +368,8 @@ static void release_flow(session *s, flow *f)
 {
     if (f->req.fd < 0)
         return;
+    if (s->conn && f->tcp && f->tcp->rx_len)
+        ngtcp2_conn_extend_max_offset(s->conn, f->tcp->rx_len);
     if (s->conn && f->stream >= 0) {
         ngtcp2_conn_set_stream_user_data(s->conn, f->stream, NULL);
         ngtcp2_conn_shutdown_stream(s->conn, 0, f->stream, 0);
@@ -605,7 +607,7 @@ static int transmit(nk_hy2 *c)
             out = wire;
         }
         if (send(c->s.fd, out, (size_t)outlen, NK_MSG_NOSIGNAL) != outlen && errno != EAGAIN &&
-            errno != EINTR)
+            errno != EWOULDBLOCK && errno != EINTR && errno != EMSGSIZE && errno != ENOBUFS)
             return -1;
     }
     if (sent == IO_BATCH)
@@ -639,8 +641,11 @@ static void service_flow(session *s, flow *f, int events)
                 break;
             }
         }
-        if (drained && f->stream >= 0)
-            grant(s->conn, f->stream, drained);
+        if (drained) {
+            if (f->stream >= 0)
+                ngtcp2_conn_extend_max_stream_offset(s->conn, f->stream, drained);
+            ngtcp2_conn_extend_max_offset(s->conn, drained);
+        }
     }
     if (b && b->fin && !b->rx_len)
         f->dead = 1;
@@ -663,7 +668,7 @@ static void service_flow(session *s, flow *f, int events)
                     break;
                 }
             }
-        } else {
+        } else if (f->udp && !f->udp->len) {
             udp_buf *u = f->udp;
             ssize_t n = recv(f->req.fd, u->tx, MAX_UDP, 0);
             if (n > 0) {
@@ -712,7 +717,11 @@ static int tick(nk_hy2 *c)
         return errno == EINTR ? 0 : -1;
     if (p[0].revents) {
         request req;
-        if (recv(c->control[1], &req, sizeof(req), 0) != sizeof(req) || req.fd < 0)
+        ssize_t rn;
+        do {
+            rn = recv(c->control[1], &req, sizeof(req), 0);
+        } while (rn < 0 && errno == EINTR);
+        if (rn != (ssize_t)sizeof(req) || req.fd < 0)
             return 1;
         if (accept_flow(c, &req))
             return -1;
@@ -794,7 +803,8 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
 
 void nk_hy2_stop(nk_hy2 *c)
 {
-    shutdown(c->control[0], SHUT_WR);
+    if (c)
+        shutdown(c->control[0], SHUT_WR);
 }
 
 void nk_hy2_free(nk_hy2 *c)

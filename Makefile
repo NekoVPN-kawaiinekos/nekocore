@@ -6,26 +6,47 @@
 #   make test            build and run unit tests
 #   make install         install the CLI
 
-CC      ?= cc
-TLS     ?= openssl
-PREFIX  ?= /usr/local
-BUILD   ?= build
+CC         ?= cc
+PKG_CONFIG ?= pkg-config
+TLS        ?= openssl
+PREFIX     ?= /usr/local
+BUILD      ?= build
+HARDEN     ?= 1
+NO_PIE     ?= 0
 
-CFLAGS  ?= -O2 -g
-CFLAGS  += -std=c99 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include
-LDFLAGS += -pthread
+CFLAGS     ?= -O2 -g
+override CFLAGS += -std=c99 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter \
+                   -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include
+override LDFLAGS += -pthread
+
+ifeq ($(HARDEN),1)
+override CFLAGS += -fstack-protector-strong -Wformat -Wformat-security -ffile-prefix-map=$(CURDIR)=.
+ifeq ($(filter -O0,$(CFLAGS)),)
+override CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+endif
+ifeq ($(NO_PIE),0)
+ifeq ($(filter -static,$(LDFLAGS)),)
+override CFLAGS  += -fPIE
+override LDFLAGS += -pie -Wl,-z,relro,-z,now,-z,noexecstack
+endif
+endif
+endif
 
 ifeq ($(TLS),openssl)
-CFLAGS  += -DNK_TLS_OPENSSL
-TLS_LIBS := $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto)
-TLS_SRC  := src/tls_openssl.c src/tls13.c
+override CFLAGS += -DNK_TLS_OPENSSL
+TLS_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags openssl 2>/dev/null)
+TLS_LIBS   ?= $(shell $(PKG_CONFIG) --libs openssl 2>/dev/null || echo -lssl -lcrypto)
+TLS_SRC    := src/tls_openssl.c src/tls13.c
 else ifeq ($(TLS),mbedtls)
-CFLAGS  += -DNK_TLS_MBEDTLS
-TLS_LIBS := $(shell pkg-config --libs mbedtls 2>/dev/null || echo -lmbedtls) -lmbedx509 -lmbedcrypto
-TLS_SRC  := src/tls_mbedtls.c src/tls13.c
+override CFLAGS += -DNK_TLS_MBEDTLS
+TLS_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags mbedtls 2>/dev/null)
+TLS_LIBS   ?= $(shell $(PKG_CONFIG) --libs mbedtls 2>/dev/null || echo -lmbedtls) -lmbedx509 -lmbedcrypto
+TLS_SRC    := src/tls_mbedtls.c src/tls13.c
 else
 $(error TLS must be openssl or mbedtls)
 endif
+
+override CFLAGS += $(TLS_CFLAGS)
 
 OUT := $(BUILD)/$(TLS)
 ifeq ($(QUIC),1)
@@ -36,7 +57,9 @@ OUT := $(OUT)-hy2
 Q := $(OUT)/quic
 override CFLAGS += -DNK_HY2 -DPTLS_HAVE_LOG=0 -I$(Q)/ngtcp2/lib/includes -I$(Q)/ngtcp2/crypto/includes -I$(Q)/picotls/include -I$(Q)/nghttp3/lib/includes
 override LDFLAGS += -Wl,--gc-sections
-TLS_LIBS := $(Q)/libquic.a $(TLS_LIBS) -lm
+LINK_LIBS := $(Q)/libquic.a $(TLS_LIBS) -lm
+else
+LINK_LIBS := $(TLS_LIBS)
 endif
 
 LWIP_SRC := $(wildcard third_party/lwip/src/core/*.c) $(wildcard third_party/lwip/src/core/ipv4/*.c) \
@@ -62,18 +85,19 @@ $(OUT)/%.o: %.c
 
 $(LIB): $(OBJ)
 	@mkdir -p $(dir $@)
+	rm -f $@
 	$(AR) rcs $@ $^
 
 $(BIN): $(LIB) $(OUT)/main.o
-	$(CC) $(CFLAGS) $(OUT)/main.o $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
+	$(CC) $(CFLAGS) $(OUT)/main.o $(LIB) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 $(OUT)/main.o: src/main.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/test_%: tests/test_%.c $(LIB)
+$(OUT)/test_%: tests/test_%.c $(LIB) include/nk.h src/nk_internal.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t"; $$t || exit 1; done
@@ -124,8 +148,8 @@ install-server: $(SERVER_BIN)
 ifeq ($(TLS),mbedtls)
 bridge: $(OUT)/nekobridge
 
-$(OUT)/nekobridge: tools/nekobridge.c src/mbed_env.h $(LIB)
-	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(TLS_LIBS) -o $@
+$(OUT)/nekobridge: tools/nekobridge.c src/mbed_env.h include/nk.h src/nk_internal.h $(LIB)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 bridge-test: bridge
 	python3 tests/bridge_integration.py $(OUT)/nekobridge
@@ -143,13 +167,14 @@ reality-test: $(BIN)
 	python3 tests/reality_integration.py $(BIN)
 
 ifeq ($(QUIC),1)
+QUIC_CFLAGS := $(filter-out -std=c99 -Werror,$(CFLAGS))
 $(OBJ) $(OUT)/main.o: | $(Q)/.ready
 $(Q)/.ready: scripts/prepare-quic.sh
 	sh $< $(Q)
 	touch $@
 $(Q)/libquic.a: $(Q)/.ready scripts/quic.mk
-	$(MAKE) -f scripts/quic.mk Q="$(Q)" CFLAGS="$(CFLAGS)" $@
-$(BIN) $(TEST_BIN): $(Q)/libquic.a
+	$(MAKE) -f scripts/quic.mk Q="$(Q)" CC="$(CC)" AR="$(AR)" CFLAGS="$(QUIC_CFLAGS)" $@
+$(BIN) $(TEST_BIN) $(OUT)/nekobridge: $(Q)/libquic.a
 
 .PHONY: hy2-test
 hy2-test: $(BIN)

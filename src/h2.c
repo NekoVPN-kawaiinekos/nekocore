@@ -39,6 +39,7 @@
 struct nk_h2_duplex {
     pthread_mutex_t lock;
     pthread_cond_t credit;
+    int mono_clock;
     int closed;
 };
 
@@ -51,7 +52,18 @@ int nk_h2_enable_duplex(nk_hconn *c)
         free(d);
         return -1;
     }
-    if (pthread_cond_init(&d->credit, NULL)) {
+    pthread_condattr_t attr;
+    int has_attr = (pthread_condattr_init(&attr) == 0);
+    if (has_attr) {
+#if defined(CLOCK_MONOTONIC)
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0)
+            d->mono_clock = 1;
+#endif
+    }
+    int rc = pthread_cond_init(&d->credit, has_attr ? &attr : NULL);
+    if (has_attr)
+        pthread_condattr_destroy(&attr);
+    if (rc) {
         pthread_mutex_destroy(&d->lock);
         free(d);
         return -1;
@@ -217,13 +229,66 @@ static int read_frame(nk_hconn *c)
     return 0;
 }
 
+/* Send connection and/or stream WINDOW_UPDATE frames once unacked bytes cross
+ * the threshold. Caller must hold c->duplex->lock if c->duplex is non-NULL. */
+static int maybe_send_window_updates_locked(nk_hconn *c)
+{
+    int send_conn = c->h2_recv_conn_unacked >= H2_WINDOW_UPDATE_THRESH;
+    int send_stream = !c->h2_stream_done && c->h2_stream != 0 &&
+                      c->h2_recv_stream_unacked >= H2_WINDOW_UPDATE_THRESH;
+    if (!send_conn && !send_stream)
+        return 0;
+    unsigned char wbuf[26];
+    size_t wlen = 0;
+    if (send_conn) {
+        uint32_t inc = c->h2_recv_conn_unacked;
+        if (inc > 0x7FFFFFFFu)
+            inc = 0x7FFFFFFFu;
+        c->h2_recv_conn_unacked -= inc;
+        put_frame_hdr(wbuf + wlen, H2_FRAME_WINDOW, 0, 0, 4);
+        wlen += 9;
+        wbuf[wlen++] = (unsigned char)(inc >> 24);
+        wbuf[wlen++] = (unsigned char)(inc >> 16);
+        wbuf[wlen++] = (unsigned char)(inc >> 8);
+        wbuf[wlen++] = (unsigned char)inc;
+    }
+    if (send_stream) {
+        uint32_t inc = c->h2_recv_stream_unacked;
+        if (inc > 0x7FFFFFFFu)
+            inc = 0x7FFFFFFFu;
+        c->h2_recv_stream_unacked -= inc;
+        put_frame_hdr(wbuf + wlen, H2_FRAME_WINDOW, 0, c->h2_stream, 4);
+        wlen += 9;
+        wbuf[wlen++] = (unsigned char)(inc >> 24);
+        wbuf[wlen++] = (unsigned char)(inc >> 16);
+        wbuf[wlen++] = (unsigned char)(inc >> 8);
+        wbuf[wlen++] = (unsigned char)inc;
+    }
+    if (raw_write(c, wbuf, wlen) != 0) {
+        c->h2_stream_done = 1;
+        if (c->duplex) {
+            c->duplex->closed = 1;
+            pthread_cond_signal(&c->duplex->credit);
+        }
+        return -1;
+    }
+    return 0;
+}
+
 /* Handles one frame. Returns -1 on a fatal connection/stream error. */
 static int process_frame(nk_hconn *c, int *have_data)
 {
     *have_data = 0;
     switch (c->h2_frame_type) {
     case H2_FRAME_SETTINGS:
-        if (!(c->h2_frame_flags & H2_FLAG_ACK)) {
+        if (c->h2_frame_sid != 0)
+            return -1;
+        if (c->h2_frame_flags & H2_FLAG_ACK) {
+            if (c->h2_frame_len != 0)
+                return -1;
+        } else {
+            if (c->h2_frame_len % 6 != 0)
+                return -1;
             for (uint32_t i = 0; i + 6 <= c->h2_frame_len; i += 6) {
                 uint16_t id = (uint16_t)((c->h2_frame[i] << 8) | c->h2_frame[i + 1]);
                 uint32_t val = be32(c->h2_frame + i + 2);
@@ -248,17 +313,21 @@ static int process_frame(nk_hconn *c, int *have_data)
         }
         break;
     case H2_FRAME_PING:
-        if (!(c->h2_frame_flags & H2_FLAG_ACK) && c->h2_frame_len >= 8 &&
+        if (c->h2_frame_sid != 0 || c->h2_frame_len != 8)
+            return -1;
+        if (!(c->h2_frame_flags & H2_FLAG_ACK) &&
             send_frame(c, H2_FRAME_PING, H2_FLAG_ACK, 0, c->h2_frame, 8))
             return -1;
         break;
     case H2_FRAME_WINDOW: {
-        if (c->h2_frame_len < 4)
-            break;
+        if (c->h2_frame_len != 4)
+            return -1;
         int32_t inc = (int32_t)(be32(c->h2_frame) & 0x7FFFFFFF);
+        if (!inc)
+            return -1;
         if (c->h2_frame_sid == 0 || c->h2_frame_sid == c->h2_stream) {
             int32_t *window = c->h2_frame_sid ? &c->h2_peer_stream_window : &c->h2_peer_window;
-            if (!inc || *window > INT32_MAX - inc)
+            if (*window > INT32_MAX - inc)
                 return -1;
             *window += inc;
         }
@@ -278,18 +347,27 @@ static int process_frame(nk_hconn *c, int *have_data)
         break;
     case H2_FRAME_HEADERS:
         if (c->h2_frame_sid == c->h2_stream) {
-            c->h2_headers_done = 1;
+            if (c->h2_frame_flags & H2_FLAG_END_HEADERS)
+                c->h2_headers_done = 1;
             if (c->h2_frame_flags & H2_FLAG_END_STREAM)
                 c->h2_stream_done = 1;
         }
         break;
+    case H2_FRAME_CONT:
+        if (c->h2_frame_sid == c->h2_stream) {
+            if (c->h2_frame_flags & H2_FLAG_END_HEADERS)
+                c->h2_headers_done = 1;
+        }
+        break;
     case H2_FRAME_DATA:
+        if (c->h2_frame_sid == 0)
+            return -1;
         if (c->h2_frame_sid == c->h2_stream) {
             if (c->h2_frame_flags & H2_FLAG_END_STREAM)
                 c->h2_stream_done = 1;
             if (c->h2_frame_flags & H2_FLAG_PADDED) {
                 if (c->h2_frame_len < 1)
-                    break;
+                    return -1;
                 uint32_t pad = c->h2_frame[0];
                 if (pad + 1 > c->h2_frame_len)
                     return -1;
@@ -303,7 +381,16 @@ static int process_frame(nk_hconn *c, int *have_data)
             if (c->h2_frame_flow) {
                 c->h2_recv_conn_unacked += c->h2_frame_flow;
                 c->h2_recv_stream_unacked += c->h2_frame_flow;
+                c->h2_frame_flow = 0;
+                if (maybe_send_window_updates_locked(c) < 0)
+                    return -1;
             }
+        } else if (c->h2_frame_flow) {
+            /* Foreign-stream DATA still consumes connection flow control. */
+            c->h2_recv_conn_unacked += c->h2_frame_flow;
+            c->h2_frame_flow = 0;
+            if (maybe_send_window_updates_locked(c) < 0)
+                return -1;
         }
         break;
     default:
@@ -427,6 +514,8 @@ static int parse_head(const char *head, size_t len, head_parts *hp)
         return -1;
     hp->path = p2;
     hp->path_len = (size_t)(sp2 - p2);
+    if (!hp->method_len || !hp->path_len)
+        return -1;
 
     hp->headers = line_end + 2 <= end ? line_end + 2 : end;
     hp->headers_len = (size_t)(end - hp->headers);
@@ -439,15 +528,17 @@ static int parse_head(const char *head, size_t len, head_parts *hp)
         if (le == l)
             break;
         const char *colon = memchr(l, ':', (size_t)(le - l));
-        if (colon) {
-            size_t nl = (size_t)(colon - l);
-            if (nl == 4 && !strncasecmp(l, "host", 4)) {
-                const char *v = colon + 1;
-                while (v < le && *v == ' ')
-                    v++;
-                hp->authority = v;
-                hp->authority_len = (size_t)(le - v);
-            }
+        if (!colon)
+            return -1;
+        size_t nl = (size_t)(colon - l);
+        if (nl == 0)
+            return -1;
+        if (!hp->authority && nl == 4 && !strncasecmp(l, "host", 4)) {
+            const char *v = colon + 1;
+            while (v < le && *v == ' ')
+                v++;
+            hp->authority = v;
+            hp->authority_len = (size_t)(le - v);
         }
         l = le + 2 <= end ? le + 2 : end;
     }
@@ -493,6 +584,10 @@ static int encode_head(const head_parts *hp, int is_tls, unsigned char **out, si
         l = le + 2 <= end ? le + 2 : end;
     }
 
+    if (need > (size_t)INT_MAX - 64) {
+        snprintf(err, errlen, "h2: header block too large");
+        return -1;
+    }
     if (need + 64 > *cap) {
         size_t ncap = need + 64;
         unsigned char *nb = (unsigned char *)realloc(*out, ncap);
@@ -551,6 +646,10 @@ int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, cha
     if (blen < 0)
         return -1;
 
+    if (c->h2_next_stream == 0 || c->h2_next_stream > 0x7FFFFFFEu) {
+        snprintf(err, errlen, "h2: stream id exhausted");
+        return -1;
+    }
     c->h2_stream = c->h2_next_stream;
     c->h2_next_stream += 2;
     c->h2_peer_stream_window = c->h2_init_window;
@@ -589,7 +688,11 @@ static int send_data(nk_hconn *c, const void *data, size_t len, char *err, size_
         if (c->duplex) {
             struct nk_h2_duplex *d = c->duplex;
             struct timespec deadline;
+#if defined(CLOCK_MONOTONIC)
+            clock_gettime(d->mono_clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &deadline);
+#else
             clock_gettime(CLOCK_REALTIME, &deadline);
+#endif
             deadline.tv_sec += 5;
             while (!d->closed && (c->h2_peer_window <= 0 || c->h2_peer_stream_window <= 0)) {
                 if (pthread_cond_timedwait(&d->credit, &d->lock, &deadline)) {
@@ -611,6 +714,10 @@ static int send_data(nk_hconn *c, const void *data, size_t len, char *err, size_
                 int have_data = 0;
                 if (read_frame(c) < 0 || process_frame(c, &have_data) < 0) {
                     snprintf(err, errlen, "h2: stream reset while sending");
+                    return -1;
+                }
+                if (have_data) {
+                    snprintf(err, errlen, "h2: unexpected response data while uploading");
                     return -1;
                 }
                 if (c->h2_stream_done) {
@@ -653,7 +760,12 @@ int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t
 
 int nk_h2_end_stream(nk_hconn *c, char *err, size_t errlen)
 {
-    if (send_frame(c, H2_FRAME_DATA, H2_FLAG_END_STREAM, c->h2_stream, NULL, 0) < 0) {
+    if (c->duplex)
+        pthread_mutex_lock(&c->duplex->lock);
+    int rc = send_frame(c, H2_FRAME_DATA, H2_FLAG_END_STREAM, c->h2_stream, NULL, 0);
+    if (c->duplex)
+        pthread_mutex_unlock(&c->duplex->lock);
+    if (rc < 0) {
         snprintf(err, errlen, "h2: send end stream failed");
         return -1;
     }
@@ -674,6 +786,8 @@ int nk_h2_read_response(nk_hconn *c, char *err, size_t errlen)
 
 ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)
 {
+    if (!len)
+        return 0;
     for (;;) {
         if (c->h2_frame_type == H2_FRAME_DATA && c->h2_frame_sid == c->h2_stream &&
             c->h2_frame_off < c->h2_frame_len) {
@@ -684,42 +798,14 @@ ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)
             c->h2_frame_off += (uint32_t)n;
             if (c->h2_frame_off == c->h2_frame_len) {
                 uint32_t v = c->h2_frame_flow;
+                c->h2_frame_flow = 0;
+                if (c->duplex)
+                    pthread_mutex_lock(&c->duplex->lock);
                 c->h2_recv_conn_unacked += v;
                 c->h2_recv_stream_unacked += v;
-                int send_conn = c->h2_recv_conn_unacked >= H2_WINDOW_UPDATE_THRESH;
-                int send_stream = !c->h2_stream_done &&
-                                  c->h2_recv_stream_unacked >= H2_WINDOW_UPDATE_THRESH;
-                if (send_conn || send_stream) {
-                    unsigned char wbuf[26];
-                    size_t wlen = 0;
-                    if (send_conn) {
-                        uint32_t inc = c->h2_recv_conn_unacked;
-                        c->h2_recv_conn_unacked = 0;
-                        put_frame_hdr(wbuf + wlen, H2_FRAME_WINDOW, 0, 0, 4);
-                        wlen += 9;
-                        wbuf[wlen++] = (unsigned char)(inc >> 24);
-                        wbuf[wlen++] = (unsigned char)(inc >> 16);
-                        wbuf[wlen++] = (unsigned char)(inc >> 8);
-                        wbuf[wlen++] = (unsigned char)inc;
-                    }
-                    if (send_stream) {
-                        uint32_t inc = c->h2_recv_stream_unacked;
-                        c->h2_recv_stream_unacked = 0;
-                        put_frame_hdr(wbuf + wlen, H2_FRAME_WINDOW, 0, c->h2_stream, 4);
-                        wlen += 9;
-                        wbuf[wlen++] = (unsigned char)(inc >> 24);
-                        wbuf[wlen++] = (unsigned char)(inc >> 16);
-                        wbuf[wlen++] = (unsigned char)(inc >> 8);
-                        wbuf[wlen++] = (unsigned char)inc;
-                    }
-                    if (c->duplex)
-                        pthread_mutex_lock(&c->duplex->lock);
-                    int rc = raw_write(c, wbuf, wlen);
-                    if (c->duplex)
-                        pthread_mutex_unlock(&c->duplex->lock);
-                    if (rc)
-                        c->h2_stream_done = 1;
-                }
+                (void)maybe_send_window_updates_locked(c);
+                if (c->duplex)
+                    pthread_mutex_unlock(&c->duplex->lock);
             }
             return (ssize_t)n;
         }
@@ -730,9 +816,18 @@ ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)
     }
 }
 
-void nk_h2_drain(nk_hconn *c)
+int nk_h2_drain(nk_hconn *c)
 {
     unsigned char tmp[1024];
-    while (nk_h2_read_body(c, tmp, sizeof(tmp)) > 0)
-        ;
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = nk_h2_read_body(c, tmp, sizeof(tmp));
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            return 0;
+        total += (size_t)n;
+        if (total > 1024u * 1024u)
+            return -1;
+    }
 }

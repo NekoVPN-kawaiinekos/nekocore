@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifdef NK_HY2
 #include "hy2_tls.h"
+#include <mbedtls/ecp.h>
 #include <mbedtls/md.h>
 #include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
@@ -30,9 +31,16 @@ static int verify_signature(void *ctx, uint16_t algorithm, ptls_iovec_t data, pt
         goto done;
     size_t n = mbedtls_md_get_size(info);
     if (ec) {
-        if (mbedtls_pk_can_do(&leaf->pk, MBEDTLS_PK_ECDSA) &&
-            mbedtls_pk_get_bitlen(&leaf->pk) == n * 8)
-            rc = mbedtls_pk_verify(&leaf->pk, md, hash, n, sig.base, sig.len);
+        mbedtls_ecp_group_id want_grp = algorithm == signatures[0] ? MBEDTLS_ECP_DP_SECP256R1
+                                                                   : MBEDTLS_ECP_DP_SECP384R1;
+        if (mbedtls_pk_can_do(&leaf->pk, MBEDTLS_PK_ECDSA)) {
+            mbedtls_ecp_group grp;
+            mbedtls_ecp_group_init(&grp);
+            if (mbedtls_ecp_export(mbedtls_pk_ec(leaf->pk), &grp, NULL, NULL) == 0 &&
+                grp.id == want_grp)
+                rc = mbedtls_pk_verify(&leaf->pk, md, hash, n, sig.base, sig.len);
+            mbedtls_ecp_group_free(&grp);
+        }
     } else {
         mbedtls_pk_rsassa_pss_options opts = { md, (int)n };
         rc = mbedtls_pk_verify_ext(MBEDTLS_PK_RSASSA_PSS, &opts, &leaf->pk, md,
@@ -81,6 +89,8 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref)
 
 int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file)
 {
+    if (!name || !*name)
+        return -1;
     static ptls_key_exchange_algorithm_t *groups[] = {
         &ptls_mbedtls_x25519, &ptls_mbedtls_secp256r1, NULL
     };
@@ -91,7 +101,8 @@ int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *c
     t->name = name;
     mbedtls_x509_crt_init(&t->custom);
     if (ca_file && *ca_file) {
-        if (mbedtls_x509_crt_parse_file(&t->custom, ca_file))
+        int rc = mbedtls_x509_crt_parse_file(&t->custom, ca_file);
+        if (rc < 0 || !t->custom.raw.p)
             return -1;
         t->roots = &t->custom;
     } else if (!(t->roots = nk_mbed_system_ca())) {

@@ -8,8 +8,7 @@
 
 int randombytes(uint8_t *out, size_t outlen)
 {
-    nk_rand_bytes(out, outlen);
-    return 0;
+    return nk_rand_bytes(out, outlen);
 }
 
 int nk_mlkem768_keypair(uint8_t ek[NK_MLKEM768_EK], uint8_t dk[NK_MLKEM768_DK])

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  openssl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev pkg-config valgrind
+      - name: Build and test (OpenSSL, -Werror)
+        run: make CFLAGS="-O2 -g -Werror" -j"$(nproc)" all test
+      - name: Build and test (-DNDEBUG)
+        run: make clean && make CFLAGS="-O2 -DNDEBUG -Werror" -j"$(nproc)" test
+      - name: Build and test (UBSan)
+        run: make clean && make CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all -Werror" -j"$(nproc)" test
+      - name: Build and test (16-limb X25519)
+        run: make clean && make CFLAGS="-O1 -g -DNK_X25519_FORCE_16LIMB -Werror" -j"$(nproc)" test
+      - name: Valgrind leak and memory check
+        run: |
+          make clean
+          make CFLAGS="-O1 -g" -j"$(nproc)" test
+          for t in build/openssl/test_*; do
+            echo "valgrind $t"
+            valgrind --leak-check=full --show-leak-kinds=definite,indirect --error-exitcode=1 "$t"
+          done
+
+  mbedtls:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: apt-get update && apt-get install -y gcc libc6-dev make libmbedtls-dev pkg-config python3 openssl
+      - name: Build and test (mbedTLS 3.6 + nekobridge, -Werror)
+        run: make TLS=mbedtls CFLAGS="-O2 -g -Werror" -j"$(nproc)" all test bridge bridge-test
+      - name: Build and test (mbedTLS, UBSan)
+        run: make clean && make TLS=mbedtls CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all -Werror" -j"$(nproc)" test
+      - name: Build and test (mbedTLS, 16-limb X25519)
+        run: make clean && make TLS=mbedtls CFLAGS="-O2 -g -DNK_X25519_FORCE_16LIMB -Werror" -j"$(nproc)" test

@@ -43,17 +43,18 @@ esac
 # Wrapper scripts so Make and sub-makes can pass simple CC/AR/RANLIB paths.
 WRAP=$BUILD/bin
 mkdir -p "$WRAP"
+ZIG_Q=$(printf '%q' "$ZIG")
 cat > "$WRAP/cc" <<EOF
 #!/usr/bin/env bash
-exec "$ZIG" cc -target $ZIG_TARGET $CPU_FLAGS "\$@"
+exec $ZIG_Q cc -target $ZIG_TARGET $CPU_FLAGS "\$@"
 EOF
 cat > "$WRAP/ar" <<EOF
 #!/usr/bin/env bash
-exec "$ZIG" ar "\$@"
+exec $ZIG_Q ar "\$@"
 EOF
 cat > "$WRAP/ranlib" <<EOF
 #!/usr/bin/env bash
-exec "$ZIG" ranlib "\$@"
+exec $ZIG_Q ranlib "\$@"
 EOF
 chmod +x "$WRAP/cc" "$WRAP/ar" "$WRAP/ranlib"
 
@@ -67,8 +68,11 @@ JOBS=$(nproc 2>/dev/null || echo 4)
 SRC=$BUILD/mbedtls-$MBEDTLS_VERSION
 if [ ! -d "$SRC" ]; then
     echo "== fetching mbedTLS $MBEDTLS_VERSION"
-    curl -fsSL "$MBEDTLS_URL" -o "$BUILD/mbedtls.tar.bz2"
-    echo "$MBEDTLS_SHA256  $BUILD/mbedtls.tar.bz2" | sha256sum -c -
+    TAR_TMP="$BUILD/mbedtls.tar.bz2.$$"
+    trap 'rm -f "$TAR_TMP"' EXIT
+    curl -fsSL "$MBEDTLS_URL" -o "$TAR_TMP"
+    echo "$MBEDTLS_SHA256  $TAR_TMP" | sha256sum -c -
+    mv "$TAR_TMP" "$BUILD/mbedtls.tar.bz2"
     tar xjf "$BUILD/mbedtls.tar.bz2" -C "$BUILD"
 fi
 
@@ -88,9 +92,16 @@ NK_BUILD=$BUILD/nk
 if [[ -n ${NEKOCORE_ANDROID_LEGACY_CA:-} ]]; then
     NK_BUILD=$BUILD/nk-lite
     mkdir -p "$NK_BUILD"
-    python3 - "$NEKOCORE_ANDROID_LEGACY_CA" "$NK_BUILD/android_ca.h" <<'PYTHON'
-import pathlib, ssl, sys
+    python3 - "$NEKOCORE_ANDROID_LEGACY_CA" "$NK_BUILD/android_ca.h" "${NEKOCORE_ANDROID_LEGACY_CA_SHA256:-}" <<'PYTHON'
+import hashlib, pathlib, ssl, sys
 der = ssl.PEM_cert_to_DER_cert(pathlib.Path(sys.argv[1]).read_text())
+if not der:
+    raise SystemExit("empty legacy CA certificate")
+pin = sys.argv[3].strip().lower()
+if pin:
+    got = hashlib.sha256(der).hexdigest()
+    if got != pin:
+        raise SystemExit(f"legacy CA SHA-256 mismatch: got {got}, expected {pin}")
 header = pathlib.Path(sys.argv[2])
 text = "static const unsigned char legacy_ca[] = {" + ",".join(map(str, der)) + "};\n"
 if not header.exists() or header.read_text() != text:
@@ -108,9 +119,13 @@ fi
 TARGET=$OUT/libnekocore_ics.so
 echo "== building ${TARGET##*/} (static musl, QUIC=$QUIC_FLAG) for $ABI"
 make -C "$HERE" -j"$JOBS" all QUIC="$QUIC_FLAG" TLS=mbedtls BUILD="$NK_BUILD" \
+    NO_PIE=1 PKG_CONFIG=false \
     CC="$CC" AR="$AR" \
-    CFLAGS="$FLAGS -std=c99 -D_GNU_SOURCE -DNK_TLS_MBEDTLS $THREAD_FLAGS -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include -I$SRC/include" \
+    TLS_CFLAGS="-I$SRC/include" \
+    TLS_LIBS="-lmbedtls -lmbedx509 -lmbedcrypto" \
+    CFLAGS="$FLAGS $THREAD_FLAGS" \
     LDFLAGS="$LINK_FLAGS -L$SRC/library"
 
-cp "$NK_BUILD/mbedtls$suffix/nekocore" "$TARGET"
+cp "$NK_BUILD/mbedtls$suffix/nekocore" "$TARGET.tmp.$$"
+mv "$TARGET.tmp.$$" "$TARGET"
 echo "== wrote $TARGET ($(du -h "$TARGET" | cut -f1))"

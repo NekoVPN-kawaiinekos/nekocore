@@ -7,6 +7,7 @@ SOURCES := $(wildcard $(Q)/ngtcp2/lib/*.c) $(Q)/ngtcp2/crypto/shared.c \
            $(QPACK:%=$(Q)/nghttp3/lib/nghttp3_%.c)
 OBJECTS := $(SOURCES:%.c=%.o)
 $(Q)/libquic.a: $(OBJECTS)
+	rm -f $@
 	$(AR) rcs $@ $^
 $(Q)/%.o: $(Q)/%.c $(Q)/.ready scripts/quic.mk
 	$(CC) $(CFLAGS) -std=gnu11 -DNDEBUG -DPTLS_HAVE_LOG=0 -DHAVE_UNISTD_H=1 -DHAVE_ARPA_INET_H=1 -DHAVE_NETINET_IN_H=1 \

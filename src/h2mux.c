@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -121,6 +122,7 @@ struct nk_h2mux {
     h2mux_conn *current;
     h2mux_conn *conns;
     int dialing;
+    int dial_fd;
     int stopped;
     int live_conns;
     int live_readers;
@@ -384,7 +386,7 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
                 uint16_t id = (uint16_t)((frame[i] << 8) | frame[i + 1]);
                 uint32_t val = be32(frame + i + 2);
                 if (id == 3) { /* MAX_CONCURRENT_STREAMS */
-                    c->peer_max_streams = val > 0 ? val : 1;
+                    c->peer_max_streams = val;
                 } else if (id == 4) { /* INITIAL_WINDOW_SIZE */
                     if (val > INT32_MAX) {
                         err = 1;
@@ -740,8 +742,23 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         fd = nk_tcp_connect(m->ob->addr, m->ob->port, 10000, err, errlen);
         if (fd < 0)
             return NULL;
+        struct timeval hs_tv = { 10, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
+        pthread_mutex_lock(&m->lock);
+        if (m->stopped) {
+            pthread_mutex_unlock(&m->lock);
+            close(fd);
+            snprintf(err, errlen, "h2mux: stopped");
+            return NULL;
+        }
+        m->dial_fd = fd;
+        pthread_mutex_unlock(&m->lock);
         tls = nk_tls_connect(fd, &m->tls, err, errlen);
         if (!tls) {
+            pthread_mutex_lock(&m->lock);
+            m->dial_fd = -1;
+            pthread_mutex_unlock(&m->lock);
             close(fd);
             return NULL;
         }
@@ -779,21 +796,26 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
     c->refcnt = 2; /* 1 for caller, 1 for reader_main */
     pthread_mutex_init(&c->write_lock, NULL);
     pthread_mutex_init(&c->state_lock, NULL);
-    pthread_cond_init(&c->tx_cond, NULL);
-
-    if (send_h2_preface(c, err, errlen) < 0) {
-        if (c->tls)
-            nk_tls_close(c->tls);
-        close(c->fd);
-        pthread_cond_destroy(&c->tx_cond);
-        pthread_mutex_destroy(&c->state_lock);
-        pthread_mutex_destroy(&c->write_lock);
-        free(c);
-        return NULL;
+    {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__)
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+#endif
+        pthread_cond_init(&c->tx_cond, &ca);
+        pthread_condattr_destroy(&ca);
     }
 
+    int pref_rc = send_h2_preface(c, err, errlen);
+    if (!m->dial_fn) {
+        struct timeval no_tv = { 0, 0 };
+        setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
+        setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &no_tv, sizeof(no_tv));
+    }
     pthread_mutex_lock(&m->lock);
-    if (m->stopped) {
+    m->dial_fd = -1;
+    if (pref_rc < 0 || m->stopped) {
+        int was_stopped = m->stopped;
         pthread_mutex_unlock(&m->lock);
         if (c->tls)
             nk_tls_close(c->tls);
@@ -802,7 +824,8 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         pthread_mutex_destroy(&c->state_lock);
         pthread_mutex_destroy(&c->write_lock);
         free(c);
-        snprintf(err, errlen, "h2mux: stopped");
+        if (pref_rc >= 0 && was_stopped)
+            snprintf(err, errlen, "h2mux: stopped");
         return NULL;
     }
     c->next = m->conns;
@@ -880,6 +903,7 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
         h2mux_conn *fresh = dial_conn(m, err, errlen);
         pthread_mutex_lock(&m->lock);
         m->dialing = 0;
+        m->dial_fd = -1;
         if (fresh && !m->stopped) {
             /* Give m->current its own ref; caller keeps fresh's initial ref. */
             pthread_mutex_lock(&fresh->state_lock);
@@ -888,6 +912,8 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
             m->current = fresh;
         }
         pthread_cond_broadcast(&m->dial_cond);
+        if (m->live_conns == 0 && m->live_readers == 0)
+            pthread_cond_broadcast(&m->done_cond);
         int stopped = m->stopped;
         pthread_mutex_unlock(&m->lock);
 
@@ -1053,6 +1079,7 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
     if (m->post_size < 512)
         m->post_size = 512;
 
+    m->dial_fd = -1;
     pthread_mutex_init(&m->lock, NULL);
     pthread_cond_init(&m->dial_cond, NULL);
     pthread_cond_init(&m->done_cond, NULL);
@@ -1078,6 +1105,8 @@ void nk_h2mux_stop(nk_h2mux *m)
     m->stopped = 1;
     drop_cur = m->current;
     m->current = NULL;
+    if (m->dial_fd >= 0)
+        shutdown(m->dial_fd, SHUT_RDWR);
     pthread_cond_broadcast(&m->dial_cond);
     for (h2mux_conn *c = m->conns; c; c = c->next)
         conn_fail(c);
@@ -1091,7 +1120,7 @@ void nk_h2mux_free(nk_h2mux *m)
         return;
     nk_h2mux_stop(m);
     pthread_mutex_lock(&m->lock);
-    while (m->live_conns > 0 || m->live_readers > 0)
+    while (m->live_conns > 0 || m->live_readers > 0 || m->dialing)
         pthread_cond_wait(&m->done_cond, &m->lock);
     pthread_mutex_unlock(&m->lock);
     pthread_cond_destroy(&m->done_cond);
@@ -1265,7 +1294,11 @@ int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, 
         while (!s->aborted && !s->reset && !c->dead &&
                (c->peer_conn_window <= 0 || s->peer_stream_window <= 0)) {
             if (!have_deadline) {
+#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__)
+                clock_gettime(CLOCK_MONOTONIC, &deadline);
+#else
                 clock_gettime(CLOCK_REALTIME, &deadline);
+#endif
                 deadline.tv_sec += H2MUX_TX_TIMEOUT_SEC;
                 have_deadline = 1;
             }
@@ -1279,6 +1312,23 @@ int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, 
             pthread_mutex_unlock(&c->state_lock);
             snprintf(err, errlen, "h2mux: stream closed");
             return -1;
+        }
+        pthread_mutex_unlock(&c->state_lock);
+
+        /* Reserve window & verify stream state under write_lock -> state_lock
+         * so reader_main cannot emit RST_STREAM before our DATA hits the wire. */
+        pthread_mutex_lock(&c->write_lock);
+        pthread_mutex_lock(&c->state_lock);
+        if (s->aborted || s->reset || c->dead) {
+            pthread_mutex_unlock(&c->state_lock);
+            pthread_mutex_unlock(&c->write_lock);
+            snprintf(err, errlen, "h2mux: stream closed");
+            return -1;
+        }
+        if (c->peer_conn_window <= 0 || s->peer_stream_window <= 0) {
+            pthread_mutex_unlock(&c->state_lock);
+            pthread_mutex_unlock(&c->write_lock);
+            continue;
         }
         uint32_t max_data = c->peer_max_frame;
         if (c->tls && max_data == 16384u)
@@ -1294,7 +1344,6 @@ int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, 
         s->peer_stream_window -= (int32_t)n;
         pthread_mutex_unlock(&c->state_lock);
 
-        pthread_mutex_lock(&c->write_lock);
         int rc = send_frame_locked(c, H2_FRAME_DATA, 0, s->sid, p, (uint32_t)n);
         pthread_mutex_unlock(&c->write_lock);
         if (rc < 0) {

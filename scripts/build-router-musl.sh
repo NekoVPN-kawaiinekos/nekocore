@@ -58,17 +58,18 @@ esac
 
 WRAP=$BUILD/bin
 mkdir -p "$WRAP"
+ZIG_Q=$(printf '%q' "$ZIG")
 cat > "$WRAP/cc" <<EOF
 #!/usr/bin/env bash
-exec "$ZIG" cc -target $ZIG_TARGET $CPU_FLAGS "\$@"
+exec $ZIG_Q cc -target $ZIG_TARGET $CPU_FLAGS "\$@"
 EOF
 cat > "$WRAP/ar" <<EOF
 #!/usr/bin/env bash
-exec "$ZIG" ar "\$@"
+exec $ZIG_Q ar "\$@"
 EOF
 cat > "$WRAP/ranlib" <<EOF
 #!/usr/bin/env bash
-exec "$ZIG" ranlib "\$@"
+exec $ZIG_Q ranlib "\$@"
 EOF
 chmod +x "$WRAP/cc" "$WRAP/ar" "$WRAP/ranlib"
 
@@ -82,8 +83,11 @@ JOBS=$(nproc 2>/dev/null || echo 4)
 SRC=$BUILD/mbedtls-$MBEDTLS_VERSION
 if [ ! -d "$SRC" ]; then
     echo "== fetching mbedTLS $MBEDTLS_VERSION"
-    curl -fsSL "$MBEDTLS_URL" -o "$BUILD/mbedtls.tar.bz2"
-    echo "$MBEDTLS_SHA256  $BUILD/mbedtls.tar.bz2" | sha256sum -c -
+    TAR_TMP="$BUILD/mbedtls.tar.bz2.$$"
+    trap 'rm -f "$TAR_TMP"' EXIT
+    curl -fsSL "$MBEDTLS_URL" -o "$TAR_TMP"
+    echo "$MBEDTLS_SHA256  $TAR_TMP" | sha256sum -c -
+    mv "$TAR_TMP" "$BUILD/mbedtls.tar.bz2"
     tar xjf "$BUILD/mbedtls.tar.bz2" -C "$BUILD"
 fi
 
@@ -104,9 +108,13 @@ NK_BUILD=$BUILD/nk
 TARGET=$OUT/nekocore-$ARCH
 echo "== building ${TARGET##*/} (static musl, QUIC=$QUIC_FLAG) for $ARCH"
 make -C "$HERE" -j"$JOBS" all QUIC="$QUIC_FLAG" TLS=mbedtls BUILD="$NK_BUILD" \
+    PKG_CONFIG=false \
     CC="$CC" AR="$AR" \
-    CFLAGS="$FLAGS -std=c99 -D_GNU_SOURCE -DNK_TLS_MBEDTLS $THREAD_FLAGS -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include -I$SRC/include" \
+    TLS_CFLAGS="-I$SRC/include" \
+    TLS_LIBS="-lmbedtls -lmbedx509 -lmbedcrypto" \
+    CFLAGS="$FLAGS $THREAD_FLAGS" \
     LDFLAGS="$LINK_FLAGS -L$SRC/library"
 
-cp "$NK_BUILD/mbedtls$suffix/nekocore" "$TARGET"
+cp "$NK_BUILD/mbedtls$suffix/nekocore" "$TARGET.tmp.$$"
+mv "$TARGET.tmp.$$" "$TARGET"
 echo "== wrote $TARGET ($(du -h "$TARGET" | cut -f1))"

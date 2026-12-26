@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -118,10 +119,9 @@ static int dns_query_server(const char *server_ip, const char *host, int port, i
         return -1;
 
     uint8_t req[512];
-    uint16_t txid = (uint16_t)(nk_rand32() & 0xffffu);
     memset(req, 0, 12);
-    req[0] = (uint8_t)(txid >> 8);
-    req[1] = (uint8_t)(txid & 0xff);
+    if (nk_rand_bytes(req, 2) != 0)
+        return -1;
     req[2] = 0x01; /* RD */
     req[5] = 1;    /* QDCOUNT = 1 */
     int qlen = dns_encode_qname(host, req + 12, sizeof(req) - 16);
@@ -134,7 +134,7 @@ static int dns_query_server(const char *server_ip, const char *host, int port, i
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0)
         return -1;
-    if (protect_outbound(fd) != 0) {
+    if (protect_outbound(fd) != 0 || connect(fd, (struct sockaddr *)&srv, sizeof(srv)) != 0) {
         close(fd);
         return -1;
     }
@@ -142,13 +142,22 @@ static int dns_query_server(const char *server_ip, const char *host, int port, i
     uint8_t resp[512];
     ssize_t got = -1;
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (sendto(fd, req, rlen, 0, (struct sockaddr *)&srv, sizeof(srv)) != (ssize_t)rlen)
+        if (send(fd, req, rlen, NK_MSG_NOSIGNAL) != (ssize_t)rlen)
             continue;
         struct pollfd pfd = { fd, POLLIN, 0 };
-        if (poll(&pfd, 1, 1500) <= 0)
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 1500);
+        } while (pr < 0 && errno == EINTR);
+        if (pr <= 0)
             continue;
-        got = recv(fd, resp, sizeof(resp), 0);
-        if (got >= 12 && resp[0] == req[0] && resp[1] == req[1] && (resp[2] & 0x80))
+        do {
+            got = recv(fd, resp, sizeof(resp), 0);
+        } while (got < 0 && errno == EINTR);
+        if (got >= (ssize_t)rlen && resp[0] == req[0] && resp[1] == req[1] &&
+            (resp[2] & 0x80) && !(resp[2] & 0x02) &&
+            resp[4] == 0 && resp[5] == 1 &&
+            memcmp(resp + 12, req + 12, rlen - 12) == 0)
             break;
         got = -1;
     }
@@ -280,26 +289,50 @@ static pthread_mutex_t protect_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void nk_set_protect_socket(int fd)
 {
+    pthread_mutex_lock(&protect_lock);
     protect_socket = fd;
+    pthread_mutex_unlock(&protect_lock);
 }
 
 void nk_set_outbound_mark(uint32_t mark)
 {
-    outbound_mark = mark;
+    __atomic_store_n(&outbound_mark, mark, __ATOMIC_RELAXED);
+}
+
+int nk_control_notify_ready(int control)
+{
+    if (control < 0)
+        return 0;
+    pthread_mutex_lock(&protect_lock);
+    int rc = nk_write_all(control, "\1", 1);
+    pthread_mutex_unlock(&protect_lock);
+    return rc;
+}
+
+static uint64_t net_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 static int protect_outbound(int fd)
 {
 #if defined(__linux__) && defined(SO_MARK)
-    if (outbound_mark != 0) {
-        if (setsockopt(fd, SOL_SOCKET, SO_MARK, &outbound_mark, sizeof(outbound_mark)) != 0) {
-            NK_LOGW("SO_MARK 0x%x: %s", outbound_mark, strerror(errno));
+    uint32_t mark = __atomic_load_n(&outbound_mark, __ATOMIC_RELAXED);
+    if (mark != 0) {
+        if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) {
+            NK_LOGW("SO_MARK 0x%x: %s", mark, strerror(errno));
             return -1;
         }
     }
 #endif
-    if (protect_socket < 0)
+    pthread_mutex_lock(&protect_lock);
+    int ps = protect_socket;
+    if (ps < 0) {
+        pthread_mutex_unlock(&protect_lock);
         return 0;
+    }
     union {
         struct cmsghdr align;
         unsigned char bytes[CMSG_SPACE(sizeof(int))];
@@ -314,12 +347,39 @@ static int protect_outbound(int fd)
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
 
-    struct pollfd pfd = { protect_socket, POLLIN, 0 };
-    pthread_mutex_lock(&protect_lock);
-    if (sendmsg(protect_socket, &msg, NK_MSG_NOSIGNAL) != 1 ||
-        poll(&pfd, 1, 5000) <= 0 || recv(protect_socket, &reply, 1, 0) != 1) {
+    ssize_t sn;
+    do {
+        sn = sendmsg(ps, &msg, NK_MSG_NOSIGNAL);
+    } while (sn < 0 && errno == EINTR);
+    int ok = 0;
+    if (sn == 1) {
+        uint64_t deadline = net_mono_ms() + 5000ULL;
+        int pr = 0;
+        for (;;) {
+            uint64_t now = net_mono_ms();
+            if (now >= deadline) {
+                pr = 0;
+                break;
+            }
+            struct pollfd pfd = { ps, POLLIN, 0 };
+            pr = poll(&pfd, 1, (int)(deadline - now));
+            if (pr < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr > 0) {
+            ssize_t rn;
+            do {
+                rn = recv(ps, &reply, 1, 0);
+            } while (rn < 0 && errno == EINTR);
+            if (rn == 1)
+                ok = 1;
+        }
+    }
+    if (!ok) {
         /* Do not let a late acknowledgement authorize the next socket. */
-        shutdown(protect_socket, SHUT_RDWR);
+        shutdown(ps, SHUT_RDWR);
+        reply = 0;
     }
     pthread_mutex_unlock(&protect_lock);
     return reply == 1 ? 0 : -1;
@@ -468,24 +528,54 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
         close(fd);
         return -2;
     }
-    nk_set_nonblock(fd, 1);
+    if (nk_set_nonblock(fd, 1) != 0) {
+        *last_errno = errno;
+        close(fd);
+        return -1;
+    }
     int rc = connect(fd, addr, addrlen);
     if (rc == 0) {
-        nk_set_nonblock(fd, 0);
+        if (nk_set_nonblock(fd, 0) != 0) {
+            *last_errno = errno;
+            close(fd);
+            return -1;
+        }
         return fd;
     }
-    if (errno == EINPROGRESS) {
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        rc = poll(&pfd, 1, timeout_ms);
+    if (errno == EINPROGRESS || errno == EINTR) {
+        uint64_t deadline = timeout_ms > 0 ? net_mono_ms() + (uint64_t)timeout_ms : 0;
+        for (;;) {
+            int rem = -1;
+            if (timeout_ms >= 0) {
+                uint64_t now = net_mono_ms();
+                if (now >= deadline) {
+                    rc = 0;
+                    break;
+                }
+                uint64_t diff = deadline - now;
+                rem = diff > (uint64_t)INT_MAX ? INT_MAX : (int)diff;
+            }
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            rc = poll(&pfd, 1, rem);
+            if (rc < 0 && errno == EINTR)
+                continue;
+            break;
+        }
         if (rc > 0) {
             int soerr = 0;
             socklen_t slen = sizeof(soerr);
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen);
-            if (soerr == 0) {
-                nk_set_nonblock(fd, 0);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0) {
+                *last_errno = errno;
+            } else if (soerr == 0) {
+                if (nk_set_nonblock(fd, 0) != 0) {
+                    *last_errno = errno;
+                    close(fd);
+                    return -1;
+                }
                 return fd;
+            } else {
+                *last_errno = soerr;
             }
-            *last_errno = soerr;
         } else {
             *last_errno = rc == 0 ? ETIMEDOUT : errno;
         }

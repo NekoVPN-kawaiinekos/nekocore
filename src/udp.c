@@ -21,6 +21,7 @@ typedef struct {
     struct sockaddr_storage client;
     socklen_t clientlen;
     nk_link *xh;
+    int direct_fd;
     pthread_t down;
     int down_started;
     int stop;
@@ -39,6 +40,8 @@ struct udp_ctx {
     const nk_outbound *ob;
     nk_tls_cfg tls;
     int h2;
+    const nk_router *router;
+    const char *in_tag;
     volatile int *stop;
     udp_sess sess[UDP_MAX_SESS];
     unsigned long tick;
@@ -128,27 +131,78 @@ out:
     return NULL;
 }
 
-static void sess_stop(udp_sess *s)
+static void *udp_direct_down_main(void *arg)
 {
-    if (!s || !s->xh)
-        return;
+    udp_sess *s = (udp_sess *)arg;
+    uint8_t pkt[UDP_ASSEMBLY];
+    while (!nk_is_stopped(&s->stop)) {
+        struct pollfd pf = { s->direct_fd, POLLIN, 0 };
+        int pr = poll(&pf, 1, 500);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        ssize_t n = recv(s->direct_fd, pkt, sizeof(pkt), 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        send_reply(s, pkt, (size_t)n);
+    }
     nk_set_stopped(&s->stop);
-    nk_link_abort(s->xh);
-    if (s->down_started)
-        pthread_join(s->down, NULL);
-    nk_link_free(s->xh);
-    memset(s, 0, sizeof(*s));
+    return NULL;
 }
 
-static int sess_start(udp_ctx *c, udp_sess *s, const char *host, int port,
+static void sess_stop(udp_sess *s)
+{
+    if (!s || (!s->xh && s->direct_fd < 0))
+        return;
+    nk_set_stopped(&s->stop);
+    if (s->xh)
+        nk_link_abort(s->xh);
+    if (s->direct_fd >= 0)
+        shutdown(s->direct_fd, SHUT_RDWR);
+    if (s->down_started)
+        pthread_join(s->down, NULL);
+    if (s->xh)
+        nk_link_free(s->xh);
+    if (s->direct_fd >= 0)
+        close(s->direct_fd);
+    memset(s, 0, sizeof(*s));
+    s->direct_fd = -1;
+}
+
+static int sess_start(udp_ctx *c, udp_sess *s, const char *host, int port, int direct,
                       const struct sockaddr_storage *src, socklen_t srclen)
 {
     memset(s, 0, sizeof(*s));
+    s->direct_fd = -1;
     s->ctx = c;
     s->client = *src;
     s->clientlen = srclen;
     snprintf(s->host, sizeof(s->host), "%s", host);
     s->port = port;
+    if (direct) {
+        s->direct_fd = nk_udp_connect(host, port);
+        if (s->direct_fd < 0)
+            return -1;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 96 * 1024);
+        int rc = pthread_create(&s->down, &attr, udp_direct_down_main, s);
+        pthread_attr_destroy(&attr);
+        if (rc != 0)
+            goto fail;
+        s->down_started = 1;
+        s->used = ++c->tick;
+        return 0;
+    }
     s->xh = nk_link_new(c->ob, &c->tls, c->h2);
     if (!s->xh)
         return -1;
@@ -169,8 +223,12 @@ static int sess_start(udp_ctx *c, udp_sess *s, const char *host, int port,
     return 0;
 
 fail:
-    nk_link_free(s->xh);
+    if (s->xh)
+        nk_link_free(s->xh);
+    if (s->direct_fd >= 0)
+        close(s->direct_fd);
     memset(s, 0, sizeof(*s));
+    s->direct_fd = -1;
     return -1;
 }
 
@@ -208,17 +266,18 @@ static int same_ip(const struct sockaddr_storage *a, const struct sockaddr_stora
     return 0;
 }
 
-static udp_sess *sess_get(udp_ctx *c, const char *host, int port,
+static udp_sess *sess_get(udp_ctx *c, const char *host, int port, int direct,
                           const struct sockaddr_storage *src, socklen_t srclen)
 {
     udp_sess *s = NULL;
     for (int i = 0; i < UDP_MAX_SESS; i++) {
         udp_sess *cur = &c->sess[i];
-        if (!cur->xh || nk_is_stopped(&cur->stop)) {
+        int active = (cur->xh != NULL || cur->direct_fd >= 0);
+        if (!active || nk_is_stopped(&cur->stop)) {
             s = cur;
             s->used = 0;
         } else if (same_addr(&cur->client, src) && cur->port == port &&
-                   !strcmp(cur->host, host)) {
+                   ((cur->direct_fd >= 0) == (direct != 0)) && !strcmp(cur->host, host)) {
             cur->used = ++c->tick;
             return cur;
         } else if (!s || cur->used < s->used) {
@@ -226,7 +285,16 @@ static udp_sess *sess_get(udp_ctx *c, const char *host, int port,
         }
     }
     sess_stop(s);
-    return sess_start(c, s, host, port, src, srclen) == 0 ? s : NULL;
+    return sess_start(c, s, host, port, direct, src, srclen) == 0 ? s : NULL;
+}
+
+static void sess_reap_dead(udp_ctx *c)
+{
+    for (int i = 0; i < UDP_MAX_SESS; i++) {
+        udp_sess *cur = &c->sess[i];
+        if ((cur->xh || cur->direct_fd >= 0) && nk_is_stopped(&cur->stop))
+            sess_stop(cur);
+    }
 }
 
 static int parse_udp_packet(const uint8_t *p, size_t n, char host[256], int *port,
@@ -249,6 +317,11 @@ static int parse_udp_packet(const uint8_t *p, size_t n, char host[256], int *por
         size_t l = p[o++];
         if (l == 0 || o + l > n)
             return -1;
+        for (size_t i = 0; i < l; i++) {
+            uint8_t ch = p[o + i];
+            if (ch <= 0x20 || ch >= 0x7f || ch == '/' || ch == '\\')
+                return -1;
+        }
         memcpy(host, p + o, l);
         host[l] = '\0';
         o += l;
@@ -263,6 +336,8 @@ static int parse_udp_packet(const uint8_t *p, size_t n, char host[256], int *por
     if (o + 2 > n)
         return -1;
     *port = (p[o] << 8) | p[o + 1];
+    if (*port <= 0)
+        return -1;
     o += 2;
     *data = p + o;
     *dlen = n - o;
@@ -275,9 +350,15 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
     struct sockaddr_storage peer;
     socklen_t pl = sizeof(peer);
     int have_peer = c->tcp_fd >= 0 && getpeername(c->tcp_fd, (struct sockaddr *)&peer, &pl) == 0;
+    if (c->kind == NK_UDP_SOCKS && !have_peer) {
+        snprintf(err, errlen, "udp: cannot determine control peer");
+        return -1;
+    }
+    struct sockaddr_storage locked_client;
+    int has_locked_client = 0;
 
     for (;;) {
-        if (c->stop && *c->stop)
+        if (c->stop && __atomic_load_n(c->stop, __ATOMIC_ACQUIRE))
             break;
         struct pollfd pf[2];
         int nf = 0;
@@ -300,8 +381,10 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
                 continue;
             break;
         }
-        if (r == 0)
+        if (r == 0) {
+            sess_reap_dead(c);
             continue;
+        }
         if (tcp_idx >= 0 && pf[tcp_idx].revents) {
             uint8_t tmp[64];
             ssize_t n = recv(c->tcp_fd, tmp, sizeof(tmp), 0);
@@ -324,20 +407,43 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
                 data = pkt;
                 dlen = (size_t)n;
             } else {
-                if (have_peer && !same_ip(&peer, &src)) {
+                if (!same_ip(&peer, &src)) {
                     NK_LOGW("udp: datagram from unexpected source");
+                    continue;
+                }
+                if (has_locked_client && !same_addr(&locked_client, &src)) {
+                    NK_LOGW("udp: datagram from unexpected client port");
                     continue;
                 }
                 if (parse_udp_packet(pkt, (size_t)n, host, &port, &data, &dlen) != 0)
                     continue;
+                if (!has_locked_client) {
+                    locked_client = src;
+                    has_locked_client = 1;
+                }
             }
-            udp_sess *s = sess_get(c, host, port, &src, sl);
+            int direct = 0;
+            if (nk_router_has_rules(c->router)) {
+                const char *match_ip = nk_ip_is_literal(host) ? host : NULL;
+                int action = nk_router_match(c->router, c->in_tag, 1, host, match_ip, port);
+                if (action == NK_ROUTE_BLOCK)
+                    continue;
+                if (action == NK_ROUTE_DIRECT)
+                    direct = 1;
+            }
+            udp_sess *s = sess_get(c, host, port, direct, &src, sl);
             if (!s)
                 continue;
-            if (nk_link_post_udp(s->xh, c->ubuf, s->hdr, s->sent_header ? 0 : s->hlen, data, dlen))
-                sess_stop(s);
-            else
-                s->sent_header = 1;
+            if (direct) {
+                ssize_t wn = send(s->direct_fd, data, dlen, NK_MSG_NOSIGNAL);
+                if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    sess_stop(s);
+            } else {
+                if (nk_link_post_udp(s->xh, c->ubuf, s->hdr, s->sent_header ? 0 : s->hlen, data, dlen))
+                    sess_stop(s);
+                else
+                    s->sent_header = 1;
+            }
         }
     }
     for (int i = 0; i < UDP_MAX_SESS; i++)
@@ -349,16 +455,21 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
 
 int nk_udp_relay(nk_udp_kind kind, int tcp_fd, int udp_fd, const char *fixed_host,
                  int fixed_port, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-                 volatile int *stop, char *err, size_t errlen)
+                 const nk_router *router, const char *in_tag, volatile int *stop, char *err,
+                 size_t errlen)
 {
     udp_ctx c;
     memset(&c, 0, sizeof(c));
+    for (int i = 0; i < UDP_MAX_SESS; i++)
+        c.sess[i].direct_fd = -1;
     c.kind = kind;
     c.tcp_fd = tcp_fd;
     c.udp_fd = udp_fd;
     c.ob = ob;
     c.tls = *tls;
     c.h2 = h2;
+    c.router = router;
+    c.in_tag = in_tag;
     c.stop = stop;
     if (fixed_host)
         snprintf(c.fixed_host, sizeof(c.fixed_host), "%s", fixed_host);

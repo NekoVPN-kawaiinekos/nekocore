@@ -163,6 +163,9 @@ static void hmac_blake2s(const uint8_t key[32], const uint8_t *data, size_t len,
     uint8_t inner[32];
     blake2s_hash2(ipad, 64, data, len, inner);
     blake2s_hash2(opad, 64, inner, 32, out);
+    nk_memzero(ipad, sizeof(ipad));
+    nk_memzero(opad, sizeof(opad));
+    nk_memzero(inner, sizeof(inner));
 }
 
 static void noise_hkdf2(const uint8_t ck[32], const uint8_t *ikm, size_t ikmlen, uint8_t out1[32],
@@ -176,6 +179,8 @@ static void noise_hkdf2(const uint8_t ck[32], const uint8_t *ikm, size_t ikmlen,
     memcpy(in2, out1, 32);
     in2[32] = 0x02;
     hmac_blake2s(temp_key, in2, 33, out2);
+    nk_memzero(temp_key, sizeof(temp_key));
+    nk_memzero(in2, sizeof(in2));
 }
 
 /* ================================================================== */
@@ -228,7 +233,7 @@ void nk_noise_nk_free(nk_noise_nk *st)
         return;
     nk_aead_ctx_free(st->tx_ctx);
     nk_aead_ctx_free(st->rx_ctx);
-    memset(st, 0, sizeof(*st));
+    nk_memzero(st, sizeof(*st));
 }
 
 static int noise_split(nk_noise_nk *st)
@@ -239,6 +244,10 @@ static int noise_split(nk_noise_nk *st)
     const uint8_t *rxk = st->is_initiator ? k2 : k1;
     st->tx_ctx = nk_aead_ctx_new(NK_AEAD_CHACHA20POLY1305, txk);
     st->rx_ctx = nk_aead_ctx_new(NK_AEAD_CHACHA20POLY1305, rxk);
+    nk_memzero(k1, sizeof(k1));
+    nk_memzero(k2, sizeof(k2));
+    nk_memzero(st->ck, sizeof(st->ck));
+    nk_memzero(st->e_priv, sizeof(st->e_priv));
     st->tx_nonce = 0;
     st->rx_nonce = 0;
     if (!st->tx_ctx || !st->rx_ctx)
@@ -250,59 +259,63 @@ static int noise_split(nk_noise_nk *st)
 /* Client -> Server: e, es, empty payload -> 48 bytes */
 int nk_noise_nk_write_msg1(nk_noise_nk *st, uint8_t out[48])
 {
-    if (!st->is_initiator)
+    if (!st->is_initiator || st->established)
         return -1;
     if (nk_x25519_keypair(st->e_pub, st->e_priv) != 0)
         return -1;
     memcpy(out, st->e_pub, 32);
     noise_mix_hash(st->h, st->e_pub, 32);
 
-    uint8_t dh[32], k[32];
+    uint8_t dh[32], k[32], nonce[12];
+    int rc = -1;
     if (nk_x25519_shared(dh, st->e_priv, st->rs) != 0)
-        return -1;
+        goto done;
     noise_hkdf2(st->ck, dh, 32, st->ck, k);
 
-    uint8_t nonce[12];
     noise_make_nonce(0, nonce);
     size_t clen = 0;
     if (nk_aead_seal(NK_AEAD_CHACHA20POLY1305, k, nonce, st->h, 32, NULL, 0, out + 32, &clen) != 0 ||
         clen != 16)
-        return -1;
+        goto done;
     noise_mix_hash(st->h, out + 32, 16);
-    return 0;
+    rc = 0;
+done:
+    nk_memzero(dh, sizeof(dh));
+    nk_memzero(k, sizeof(k));
+    nk_memzero(nonce, sizeof(nonce));
+    return rc;
 }
 
 /* Server processes msg1 (48B) and writes msg2 (48B), transitioning to transport mode */
 int nk_noise_nk_server_handshake(nk_noise_nk *st, const uint8_t msg1[48], uint8_t msg2[48])
 {
-    if (st->is_initiator)
+    if (st->is_initiator || st->established)
         return -1;
-    uint8_t re[32];
+    uint8_t re[32], dh[32], k[32], nonce[12], dummy[16];
+    int rc = -1;
     memcpy(re, msg1, 32);
     noise_mix_hash(st->h, re, 32);
 
-    uint8_t dh[32], k[32];
     if (nk_x25519_shared(dh, st->s_priv, re) != 0)
-        return -1;
+        goto done;
     noise_hkdf2(st->ck, dh, 32, st->ck, k);
 
-    uint8_t nonce[12], dummy[16];
     noise_make_nonce(0, nonce);
     size_t plen = 0;
     if (nk_aead_open(NK_AEAD_CHACHA20POLY1305, k, nonce, st->h, 32, msg1 + 32, 16, dummy, &plen) !=
             0 ||
         plen != 0)
-        return -1;
+        goto done;
     noise_mix_hash(st->h, msg1 + 32, 16);
 
     /* Server -> Client: e, ee, empty payload */
     if (nk_x25519_keypair(st->e_pub, st->e_priv) != 0)
-        return -1;
+        goto done;
     memcpy(msg2, st->e_pub, 32);
     noise_mix_hash(st->h, st->e_pub, 32);
 
     if (nk_x25519_shared(dh, st->e_priv, re) != 0)
-        return -1;
+        goto done;
     noise_hkdf2(st->ck, dh, 32, st->ck, k);
 
     noise_make_nonce(0, nonce);
@@ -310,52 +323,69 @@ int nk_noise_nk_server_handshake(nk_noise_nk *st, const uint8_t msg1[48], uint8_
     if (nk_aead_seal(NK_AEAD_CHACHA20POLY1305, k, nonce, st->h, 32, NULL, 0, msg2 + 32, &clen) !=
             0 ||
         clen != 16)
-        return -1;
+        goto done;
     noise_mix_hash(st->h, msg2 + 32, 16);
-    return noise_split(st);
+    rc = noise_split(st);
+done:
+    nk_memzero(dh, sizeof(dh));
+    nk_memzero(k, sizeof(k));
+    nk_memzero(nonce, sizeof(nonce));
+    nk_memzero(dummy, sizeof(dummy));
+    return rc;
 }
 
 /* Client processes msg2 (48B) and transitions to transport mode */
 int nk_noise_nk_read_msg2(nk_noise_nk *st, const uint8_t msg2[48])
 {
-    if (!st->is_initiator)
+    if (!st->is_initiator || st->established)
         return -1;
-    uint8_t re[32];
+    uint8_t re[32], dh[32], k[32], nonce[12], dummy[16];
+    int rc = -1;
     memcpy(re, msg2, 32);
     noise_mix_hash(st->h, re, 32);
 
-    uint8_t dh[32], k[32];
     if (nk_x25519_shared(dh, st->e_priv, re) != 0)
-        return -1;
+        goto done;
     noise_hkdf2(st->ck, dh, 32, st->ck, k);
 
-    uint8_t nonce[12], dummy[16];
     noise_make_nonce(0, nonce);
     size_t plen = 0;
     if (nk_aead_open(NK_AEAD_CHACHA20POLY1305, k, nonce, st->h, 32, msg2 + 32, 16, dummy, &plen) !=
             0 ||
         plen != 0)
-        return -1;
+        goto done;
     noise_mix_hash(st->h, msg2 + 32, 16);
-    return noise_split(st);
+    rc = noise_split(st);
+done:
+    nk_memzero(dh, sizeof(dh));
+    nk_memzero(k, sizeof(k));
+    nk_memzero(nonce, sizeof(nonce));
+    nk_memzero(dummy, sizeof(dummy));
+    return rc;
 }
 
 int nk_noise_nk_encrypt(nk_noise_nk *st, const uint8_t *plain, size_t len, uint8_t *out,
                         size_t *outlen)
 {
-    if (!st->established || !st->tx_ctx)
+    if (!st->established || !st->tx_ctx || st->tx_nonce == UINT64_MAX)
         return -1;
     uint8_t nonce[12];
-    noise_make_nonce(st->tx_nonce++, nonce);
-    return nk_aead_ctx_seal(st->tx_ctx, nonce, NULL, 0, plain, len, out, outlen);
+    noise_make_nonce(st->tx_nonce, nonce);
+    int rc = nk_aead_ctx_seal(st->tx_ctx, nonce, NULL, 0, plain, len, out, outlen);
+    if (rc == 0)
+        st->tx_nonce++;
+    return rc;
 }
 
 int nk_noise_nk_decrypt(nk_noise_nk *st, const uint8_t *cipher, size_t len, uint8_t *out,
                         size_t *outlen)
 {
-    if (!st->established || !st->rx_ctx)
+    if (!st->established || !st->rx_ctx || st->rx_nonce == UINT64_MAX)
         return -1;
     uint8_t nonce[12];
-    noise_make_nonce(st->rx_nonce++, nonce);
-    return nk_aead_ctx_open(st->rx_ctx, nonce, NULL, 0, cipher, len, out, outlen);
+    noise_make_nonce(st->rx_nonce, nonce);
+    int rc = nk_aead_ctx_open(st->rx_ctx, nonce, NULL, 0, cipher, len, out, outlen);
+    if (rc == 0)
+        st->rx_nonce++;
+    return rc;
 }

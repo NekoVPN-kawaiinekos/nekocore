@@ -1,11 +1,18 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define REQUIRE(cond)                                                               \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+            exit(1);                                                                \
+        }                                                                           \
+    } while (0)
 
 /* Tiny byte buffer builder for constructing valid protobuf / .srs / .db fixtures. */
 typedef struct {
@@ -21,7 +28,7 @@ static void wb_grow(wbuf *w, size_t n)
     while (nc < w->len + n)
         nc *= 2;
     w->p = (uint8_t *)realloc(w->p, nc);
-    assert(w->p != NULL);
+    REQUIRE(w->p != NULL);
     w->cap = nc;
 }
 
@@ -121,8 +128,8 @@ static void wrap_zlib_stored(const uint8_t *in, size_t len, wbuf *out)
 static void write_file_bytes(const char *path, const uint8_t *data, size_t len)
 {
     FILE *f = fopen(path, "wb");
-    assert(f != NULL);
-    assert(fwrite(data, 1, len, f) == len);
+    REQUIRE(f != NULL);
+    REQUIRE(fwrite(data, 1, len, f) == len);
     fclose(f);
 }
 
@@ -134,14 +141,14 @@ static void test_inflate(void)
 
     uint8_t *out = NULL;
     size_t out_len = 0;
-    assert(nk_zlib_inflate(z.p, z.len, 4096, &out, &out_len) == 0);
-    assert(out_len == strlen(msg));
-    assert(memcmp(out, msg, out_len) == 0);
+    REQUIRE(nk_zlib_inflate(z.p, z.len, 4096, &out, &out_len) == 0);
+    REQUIRE(out_len == strlen(msg));
+    REQUIRE(memcmp(out, msg, out_len) == 0);
     free(out);
 
     /* Corrupt Adler-32 must fail */
     z.p[z.len - 1] ^= 0xff;
-    assert(nk_zlib_inflate(z.p, z.len, 4096, &out, &out_len) != 0);
+    REQUIRE(nk_zlib_inflate(z.p, z.len, 4096, &out, &out_len) != 0);
     free(z.p);
 
     /* Real zlib fixed-Huffman vector for "hello hello hello world" */
@@ -149,9 +156,9 @@ static void test_inflate(void)
         0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40,
         0x22, 0xcb, 0xf3, 0x8b, 0x72, 0x52, 0x00, 0x68, 0x7d, 0x08, 0xc5
     };
-    assert(nk_zlib_inflate(fix_z, sizeof(fix_z), 4096, &out, &out_len) == 0);
-    assert(out_len == 23);
-    assert(memcmp(out, "hello hello hello world", 23) == 0);
+    REQUIRE(nk_zlib_inflate(fix_z, sizeof(fix_z), 4096, &out, &out_len) == 0);
+    REQUIRE(out_len == 23);
+    REQUIRE(memcmp(out, "hello hello hello world", 23) == 0);
     free(out);
 
     /* Real zlib dynamic-Huffman vector (670 bytes) */
@@ -162,10 +169,10 @@ static void test_inflate(void)
         0x46, 0xc6, 0x26, 0xa6, 0x66, 0xe6, 0x16, 0x96, 0x83, 0x89, 0x05, 0x00,
         0x5b, 0x9a, 0xfd, 0x30
     };
-    assert(nk_zlib_inflate(dyn_z, sizeof(dyn_z), 4096, &out, &out_len) == 0);
-    assert(out_len == 670);
-    assert(memcmp(out, "abcdefghijklmnopqrstuvwxyz", 26) == 0);
-    assert(memcmp(out + 660, "0123456789", 10) == 0);
+    REQUIRE(nk_zlib_inflate(dyn_z, sizeof(dyn_z), 4096, &out, &out_len) == 0);
+    REQUIRE(out_len == 670);
+    REQUIRE(memcmp(out, "abcdefghijklmnopqrstuvwxyz", 26) == 0);
+    REQUIRE(memcmp(out + 660, "0123456789", 10) == 0);
     free(out);
 }
 
@@ -205,8 +212,12 @@ static void test_sniff(void)
     wb_raw(&ch, body.p, body.len);
 
     char host[256] = { 0 };
-    assert(nk_sniff_host(ch.p, ch.len, host) == 1);
-    assert(strcmp(host, "ya.ru") == 0);
+    REQUIRE(nk_sniff_host(ch.p, ch.len, host) == 1);
+    REQUIRE(strcmp(host, "ya.ru") == 0);
+
+    /* SNI containing NUL byte must be rejected */
+    ch.p[ch.len - 2] = '\0';
+    REQUIRE(nk_sniff_host(ch.p, ch.len, host) == 0);
 
     free(ext.p);
     free(body.p);
@@ -214,8 +225,14 @@ static void test_sniff(void)
 
     const char *http = "GET /index.html HTTP/1.1\r\nHost: Example.ORG:8080\r\n\r\n";
     memset(host, 0, sizeof(host));
-    assert(nk_sniff_host((const uint8_t *)http, strlen(http), host) == 1);
-    assert(strcmp(host, "Example.ORG") == 0);
+    REQUIRE(nk_sniff_host((const uint8_t *)http, strlen(http), host) == 1);
+    REQUIRE(strcmp(host, "Example.ORG") == 0);
+
+    /* Bracketed IPv6 Host header must strip brackets and port */
+    const char *http6 = "GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n";
+    memset(host, 0, sizeof(host));
+    REQUIRE(nk_sniff_host((const uint8_t *)http6, strlen(http6), host) == 1);
+    REQUIRE(strcmp(host, "2001:db8::1") == 0);
 }
 
 static void build_xray_domain(wbuf *out, uint64_t type, const char *val, const char *attr)
@@ -238,7 +255,7 @@ static void build_xray_domain(wbuf *out, uint64_t type, const char *val, const c
 static void test_xray_dat_and_singbox_files(void)
 {
     char dir[] = "/tmp/nk_geo_test_XXXXXX";
-    assert(mkdtemp(dir) != NULL);
+    REQUIRE(mkdtemp(dir) != NULL);
 
     /* 1. Build Xray geosite.dat with UNUSED, CATEGORY-RU, and CATEGORY-ADS-ALL */
     wbuf gs_list = { 0 };
@@ -387,44 +404,95 @@ static void test_xray_dat_and_singbox_files(void)
     nk_error err;
     memset(&err, 0, sizeof(err));
     nk_config *cfg = nk_config_load_string(cfg_json, strlen(cfg_json), &err);
-    assert(cfg != NULL);
+    REQUIRE(cfg != NULL);
 
     char rerr[256] = { 0 };
     nk_router *rt = nk_router_build(&cfg->profiles[0], dir, rerr, sizeof(rerr));
-    assert(rt != NULL);
-    assert(nk_router_has_rules(rt) == 1);
+    REQUIRE(rt != NULL);
+    REQUIRE(nk_router_has_rules(rt) == 1);
 
     /* Xray geosite: block, @attr, root domain, full, keyword, regex */
-    assert(nk_router_match(rt, "socks-in", 0, "ad.doubleclick.net", NULL, 443) == NK_ROUTE_BLOCK);
-    assert(nk_router_match(rt, "socks-in", 0, "sub.cn-tagged.ru", NULL, 443) == NK_ROUTE_BLOCK);
-    assert(nk_router_match(rt, "socks-in", 0, "yandex.ru", NULL, 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "socks-in", 0, "maps.yandex.ru", NULL, 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "socks-in", 0, "notyandex.ru", NULL, 443) == NK_ROUTE_PROXY);
-    assert(nk_router_match(rt, "socks-in", 0, "only.exact.ru", NULL, 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "socks-in", 0, "sub.only.exact.ru", NULL, 443) == NK_ROUTE_PROXY);
-    assert(nk_router_match(rt, "socks-in", 0, "my-gosuslugi-portal.org", NULL, 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "socks-in", 0, "mail-42.ru", NULL, 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "ad.doubleclick.net", NULL, 443) == NK_ROUTE_BLOCK);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "sub.cn-tagged.ru", NULL, 443) == NK_ROUTE_BLOCK);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "yandex.ru", NULL, 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "maps.yandex.ru", NULL, 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "notyandex.ru", NULL, 443) == NK_ROUTE_PROXY);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "only.exact.ru", NULL, 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "sub.only.exact.ru", NULL, 443) == NK_ROUTE_PROXY);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "my-gosuslugi-portal.org", NULL, 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "mail-42.ru", NULL, 443) == NK_ROUTE_DIRECT);
     /* Unused tag must not have been loaded */
-    assert(nk_router_match(rt, "socks-in", 0, "never-loaded.invalid", NULL, 443) == NK_ROUTE_PROXY);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "never-loaded.invalid", NULL, 443) == NK_ROUTE_PROXY);
 
     /* sing-box legacy geosite.db */
-    assert(nk_router_match(rt, "socks-in", 0, "m.vk.com", NULL, 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "m.vk.com", NULL, 443) == NK_ROUTE_DIRECT);
 
-    /* Xray geoip: private, IPv4 RU, IPv6 RU, IPv4-mapped IPv6, non-RU */
-    assert(nk_router_match(rt, "tun-in", 0, "192.168.1.1", "192.168.1.1", 80) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "tun-in", 0, "77.88.8.8", "77.88.8.8", 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "tun-in", 0, "::ffff:77.88.8.8", "::ffff:77.88.8.8", 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "tun-in", 0, "2a02:6b8::1", "2a02:6b8::1", 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "tun-in", 0, "1.1.1.1", "1.1.1.1", 443) == NK_ROUTE_PROXY);
+    /* Xray geoip: private, NAT64 private, IPv4 RU, IPv6 RU, IPv4-mapped IPv6, non-RU */
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "192.168.1.1", "192.168.1.1", 80) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "64:ff9b::10.0.0.1", "64:ff9b::10.0.0.1", 80) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "77.88.8.8", "77.88.8.8", 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "::ffff:77.88.8.8", "::ffff:77.88.8.8", 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "2a02:6b8::1", "2a02:6b8::1", 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "1.1.1.1", "1.1.1.1", 443) == NK_ROUTE_PROXY);
 
     /* sing-box .srs binary rule-set & .json source rule-set */
-    assert(nk_router_match(rt, "socks-in", 0, "x.tracker-srs.io", NULL, 443) == NK_ROUTE_BLOCK);
-    assert(nk_router_match(rt, "tun-in", 0, "198.18.10.42", "198.18.10.42", 443) == NK_ROUTE_BLOCK);
-    assert(nk_router_match(rt, "socks-in", 0, "api.local-corp.example", "198.51.100.7", 443) == NK_ROUTE_DIRECT);
-    assert(nk_router_match(rt, "socks-in", 0, "google.com", "8.8.8.8", 443) == NK_ROUTE_PROXY);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "x.tracker-srs.io", NULL, 443) == NK_ROUTE_BLOCK);
+    REQUIRE(nk_router_match(rt, "tun-in", 0, "198.18.10.42", "198.18.10.42", 443) == NK_ROUTE_BLOCK);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "api.local-corp.example", "198.51.100.7", 443) == NK_ROUTE_DIRECT);
+    REQUIRE(nk_router_match(rt, "socks-in", 0, "google.com", "8.8.8.8", 443) == NK_ROUTE_PROXY);
 
     nk_router_free(rt);
     nk_config_free(cfg);
+
+    /* Regression: malformed CIDR "1.2.3.4/" must NOT become 0.0.0.0/0 */
+    {
+        const char *bad_cidr =
+            "{\"outbounds\":[{\"tag\":\"p\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"203.0.113.10\",\"port\":443,"
+            "\"users\":[{\"id\":\"11111111-1111-4111-8111-111111111111\"}]}]}}],"
+            "\"routing\":{\"rules\":[{\"ip\":[\"1.2.3.4/\"],\"outboundTag\":\"direct\"}]}}";
+        nk_config *c2 = nk_config_load_string(bad_cidr, strlen(bad_cidr), &err);
+        REQUIRE(c2 != NULL);
+        nk_router *r2 = nk_router_build(&c2->profiles[0], dir, rerr, sizeof(rerr));
+        REQUIRE(r2 != NULL);
+        REQUIRE(nk_router_match(r2, "socks-in", 0, "8.8.8.8", "8.8.8.8", 443) == NK_ROUTE_PROXY);
+        nk_router_free(r2);
+        nk_config_free(c2);
+    }
+
+    /* Regression: malformed .srs with huge rule count must fail cleanly (no OOM/bomb) */
+    {
+        wbuf bomb_plain = { 0 };
+        wb_uvarint(&bomb_plain, 60000); /* claims 60000 rules in 4 bytes */
+        wb_u8(&bomb_plain, 0);
+        wb_u8(&bomb_plain, 0xff);
+        wb_u8(&bomb_plain, 0);
+        wbuf bomb_bin = { 0 };
+        wb_raw(&bomb_bin, "SRS", 3);
+        wb_u8(&bomb_bin, 2);
+        wrap_zlib_stored(bomb_plain.p, bomb_plain.len, &bomb_bin);
+        char bomb_path[256];
+        snprintf(bomb_path, sizeof(bomb_path), "%s/bomb.srs", dir);
+        write_file_bytes(bomb_path, bomb_bin.p, bomb_bin.len);
+        free(bomb_plain.p);
+        free(bomb_bin.p);
+
+        const char *bomb_cfg =
+            "{\"outbounds\":[{\"tag\":\"p\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"203.0.113.10\",\"port\":443,"
+            "\"users\":[{\"id\":\"11111111-1111-4111-8111-111111111111\"}]}]}}],"
+            "\"route\":{\"rule_set\":[{\"tag\":\"b\",\"type\":\"local\",\"path\":\"bomb.srs\"}],"
+            "\"rules\":[{\"rule_set\":[\"b\"],\"action\":\"reject\"}]}}";
+        nk_config *c3 = nk_config_load_string(bomb_cfg, strlen(bomb_cfg), &err);
+        REQUIRE(c3 != NULL);
+        nk_router *r3 = nk_router_build(&c3->profiles[0], dir, rerr, sizeof(rerr));
+        REQUIRE(r3 != NULL);
+        REQUIRE(nk_router_match(r3, "socks-in", 0, "example.com", NULL, 443) == NK_ROUTE_PROXY);
+        nk_router_free(r3);
+        nk_config_free(c3);
+        unlink(bomb_path);
+    }
+
     unlink(gs_path);
     unlink(gi_path);
     unlink(db_path);

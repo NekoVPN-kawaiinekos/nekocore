@@ -71,6 +71,7 @@ typedef struct tcp_sess {
     pthread_mutex_t lock;
     pthread_cond_t rx_cond;
     pthread_cond_t tx_cond;
+    int mono_clock;
     int dead;
     struct tcp_sess *next;
 } tcp_sess;
@@ -113,6 +114,7 @@ struct tun_ctx {
     nk_tls_cfg tls;
     int h2;
     const nk_router *router;
+    const char *tun_tag;
     int post_size;
     size_t tcp_ring_size;
     struct netif netif;
@@ -303,10 +305,20 @@ static void *udp_direct_down_main(void *arg)
     while (!nk_is_stopped(&f->stop)) {
         struct pollfd pf = { f->direct_fd, POLLIN, 0 };
         int pr = poll(&pf, 1, 500);
-        if (pr <= 0)
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
             continue;
         ssize_t n = recv(f->direct_fd, pkt + iplen + 8, max_payload, 0);
-        if (n <= 0)
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            break;
+        }
+        if (n == 0)
             break;
         udp_reply(f, pkt, iplen, (size_t)n);
     }
@@ -330,14 +342,17 @@ static void *udp_up_main(void *arg)
     uint8_t dgram[TUN_MTU];
 
     if (nk_router_has_rules(c->router)) {
-        int action = nk_router_match(c->router, "tun-in", 1, NULL, f->host, f->dst_port);
+        const char *tag = (c->tun_tag && *c->tun_tag) ? c->tun_tag : "tun-in";
+        int action = nk_router_match(c->router, tag, 1, NULL, f->host, f->dst_port);
         if (action == NK_ROUTE_BLOCK)
             goto done;
         if (action == NK_ROUTE_DIRECT) {
             int dfd = nk_udp_connect(f->host, f->dst_port);
             if (dfd < 0)
                 goto done;
+            pthread_mutex_lock(&f->lock);
             f->direct_fd = dfd;
+            pthread_mutex_unlock(&f->lock);
             pthread_attr_t dattr;
             pthread_attr_init(&dattr);
             pthread_attr_setstacksize(&dattr, 96 * 1024);
@@ -358,7 +373,8 @@ static void *udp_up_main(void *arg)
                     f->txq->head = (f->txq->head + 1) % UDP_Q_SLOTS;
                     f->txq->count--;
                     pthread_mutex_unlock(&f->lock);
-                    if (send(dfd, dgram, len, NK_MSG_NOSIGNAL) < 0)
+                    ssize_t wn = send(dfd, dgram, len, NK_MSG_NOSIGNAL);
+                    if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                         break;
                     __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
                 }
@@ -367,8 +383,10 @@ static void *udp_up_main(void *arg)
                 pthread_join(f->down, NULL);
                 f->down_started = 0;
             }
-            close(dfd);
+            pthread_mutex_lock(&f->lock);
             f->direct_fd = -1;
+            pthread_mutex_unlock(&f->lock);
+            close(dfd);
             goto done;
         }
     }
@@ -449,6 +467,8 @@ static void flow_signal_stop(udp_flow *f)
     pthread_mutex_lock(&f->lock);
     if (f->xh)
         nk_link_abort(f->xh);
+    if (f->direct_fd >= 0)
+        shutdown(f->direct_fd, SHUT_RDWR);
     pthread_cond_broadcast(&f->cond);
     pthread_mutex_unlock(&f->lock);
 }
@@ -464,6 +484,7 @@ static void flow_stop(udp_flow *f)
     pthread_cond_destroy(&f->cond);
     free(f->txq);
     memset(f, 0, sizeof(*f));
+    f->direct_fd = -1;
 }
 
 static void flow_reap(tun_ctx *c)
@@ -487,28 +508,41 @@ static void flow_reap(tun_ctx *c)
 static udp_flow *flow_get(tun_ctx *c, const ip_addr_t *src, const ip_addr_t *dst,
                           uint16_t sport, uint16_t dport)
 {
-    /* The workers own a pointer into this fixed array. Recycle a free or
-     * finished slot, or the least recently used live flow, without moving it. */
-    udp_flow *f = NULL;
+    /* The workers own a pointer into this fixed array. Prefer an idle or
+     * already-finished slot so we never stall the TUN loop on pthread_join. */
+    udp_flow *free_slot = NULL;
+    udp_flow *done_slot = NULL;
+    udp_flow *lru_slot = NULL;
     for (int i = 0; i < c->max_udp; i++) {
         udp_flow *cur = &c->flows[i];
         if (!cur->active) {
-            f = cur;
-            f->used = 0;
-        } else if (nk_is_stopped(&cur->stop)) {
-            if (!f || f->active)
-                f = cur;
-        } else if (ip_addr_eq(&cur->src_ip, src) && ip_addr_eq(&cur->dst_ip, dst) &&
-                   cur->src_port == sport && cur->dst_port == dport) {
+            if (!free_slot)
+                free_slot = cur;
+            continue;
+        }
+        if (__atomic_load_n(&cur->worker_done, __ATOMIC_ACQUIRE)) {
+            if (!done_slot)
+                done_slot = cur;
+            continue;
+        }
+        if (!nk_is_stopped(&cur->stop) &&
+            ip_addr_eq(&cur->src_ip, src) && ip_addr_eq(&cur->dst_ip, dst) &&
+            cur->src_port == sport && cur->dst_port == dport) {
             cur->used = ++c->tick;
             return cur;
-        } else if (!f || (f->active && !nk_is_stopped(&f->stop) && cur->used < f->used)) {
-            f = cur;
         }
+        if (!lru_slot || cur->used < lru_slot->used)
+            lru_slot = cur;
     }
-    if (!f)
+    udp_flow *f = free_slot ? free_slot : done_slot;
+    if (!f) {
+        if (lru_slot)
+            flow_signal_stop(lru_slot);
         return NULL;
-    flow_stop(f);
+    }
+    if (f->active)
+        flow_stop(f);
+    f->direct_fd = -1;
     f->ctx = c;
     f->src_ip = *src;
     f->dst_ip = *dst;
@@ -575,7 +609,7 @@ static void sess_signal_stop(tcp_sess *s)
     pthread_mutex_lock(&s->lock);
     if (s->xh)
         nk_link_abort(s->xh);
-    if (s->direct_fd > 0)
+    if (s->direct_fd >= 0)
         shutdown(s->direct_fd, SHUT_RDWR);
     pthread_cond_broadcast(&s->rx_cond);
     pthread_cond_broadcast(&s->tx_cond);
@@ -606,7 +640,11 @@ static int ring_put(tcp_sess *s, const uint8_t *data, size_t len)
         size_t space = s->rx_cap - used;
         if (space == 0) {
             struct timespec ts;
+#if defined(CLOCK_MONOTONIC)
+            clock_gettime(s->mono_clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+#else
             clock_gettime(CLOCK_REALTIME, &ts);
+#endif
             ts.tv_nsec += 100 * 1000 * 1000;
             if (ts.tv_nsec >= 1000000000) {
                 ts.tv_sec++;
@@ -666,7 +704,10 @@ static void *tcp_direct_down_main(void *arg)
     if (!tmp)
         goto out;
     while (!nk_is_stopped(&s->stop)) {
-        ssize_t n = recv(s->direct_fd, tmp, 16384, 0);
+        ssize_t n;
+        do {
+            n = recv(s->direct_fd, tmp, 16384, 0);
+        } while (n < 0 && errno == EINTR);
         if (n <= 0)
             break;
         if (ring_put(s, tmp, (size_t)n) != 0)
@@ -699,7 +740,11 @@ static void *tcp_up_main(void *arg)
         pthread_mutex_lock(&s->lock);
         if (!nk_is_stopped(&s->stop) && s->tx_read == s->tx_write && !s->tx_eof) {
             struct timespec ts;
+#if defined(CLOCK_MONOTONIC)
+            clock_gettime(s->mono_clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+#else
             clock_gettime(CLOCK_REALTIME, &ts);
+#endif
             ts.tv_nsec += 100 * 1000 * 1000;
             if (ts.tv_nsec >= 1000000000) {
                 ts.tv_sec++;
@@ -722,7 +767,8 @@ static void *tcp_up_main(void *arg)
         }
         pthread_mutex_unlock(&s->lock);
 
-        int action = nk_router_match(c->router, "tun-in", 0,
+        const char *tag = (c->tun_tag && *c->tun_tag) ? c->tun_tag : "tun-in";
+        int action = nk_router_match(c->router, tag, 0,
                                      sniffed[0] ? sniffed : s->host, s->host, s->port);
         if (action == NK_ROUTE_BLOCK)
             goto done;
@@ -1024,14 +1070,27 @@ static err_t tcp_accept_cb(void *arg, struct tcp_pcb *pcb, err_t err)
     }
     s->ctx = c;
     s->pcb = pcb;
+    s->direct_fd = -1;
     s->port = pcb->local_port;
     s->rx_cap = c->tcp_ring_size;
     s->tx_cap = TCP_RING_NORM;
     s->rx_ring = (uint8_t *)malloc(s->rx_cap);
     s->tx_ring = (uint8_t *)malloc(s->tx_cap);
     pthread_mutex_init(&s->lock, NULL);
-    pthread_cond_init(&s->rx_cond, NULL);
-    pthread_cond_init(&s->tx_cond, NULL);
+    {
+        pthread_condattr_t cattr;
+        int has_cattr = (pthread_condattr_init(&cattr) == 0);
+        if (has_cattr) {
+#if defined(CLOCK_MONOTONIC)
+            if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0)
+                s->mono_clock = 1;
+#endif
+        }
+        pthread_cond_init(&s->rx_cond, has_cattr ? &cattr : NULL);
+        pthread_cond_init(&s->tx_cond, has_cattr ? &cattr : NULL);
+        if (has_cattr)
+            pthread_condattr_destroy(&cattr);
+    }
     if (!s->rx_ring || !s->tx_ring || !ipaddr_ntoa_r(&pcb->local_ip, s->host, sizeof(s->host)))
         goto fail;
 
@@ -1134,6 +1193,15 @@ static int listen_all(tun_ctx *c)
 
 /* Only unicast addresses that can be passed to a remote proxy without
  * an interface scope. In particular, never forward neighbor discovery. */
+static int tun_unicast4(const ip4_addr_t *ip)
+{
+    uint32_t v = ntohl(ip->addr);
+    uint8_t o0 = (uint8_t)(v >> 24);
+    if (o0 == 0 || o0 == 127 || o0 >= 224)
+        return 0;
+    return 1;
+}
+
 static int tun_unicast6(const ip6_addr_t *ip)
 {
     return !ip6_addr_isany(ip) && !ip6_addr_isloopback(ip) &&
@@ -1194,6 +1262,8 @@ static void handle_packet(tun_ctx *c, const uint8_t *pkt, size_t len)
         proto = pkt[9];
         memcpy(&ip_2_ip4(&src)->addr, pkt + 12, 4);
         memcpy(&ip_2_ip4(&dst)->addr, pkt + 16, 4);
+        if (!tun_unicast4(ip_2_ip4(&src)) || !tun_unicast4(ip_2_ip4(&dst)))
+            return;
     } else if ((pkt[0] >> 4) == 6) {
         if (len < IP6_HLEN || get16(pkt + 4) != len - IP6_HLEN)
             return;
@@ -1234,8 +1304,12 @@ static void handle_packet(tun_ctx *c, const uint8_t *pkt, size_t len)
 /* ------------------------------------------------------------------ */
 
 int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-               const nk_router *router, volatile int *stop, char *err, size_t errlen)
+               const nk_router *router, const char *tun_tag, volatile int *stop, char *err, size_t errlen)
 {
+    if (mtu < 1280 || mtu > TUN_MTU) {
+        snprintf(err, errlen, "tun: invalid MTU %d (must be 1280..%d)", mtu, TUN_MTU);
+        return -1;
+    }
     static int lwip_ready;
     if (!lwip_ready) {
         lwip_init();
@@ -1244,8 +1318,11 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
 
     tun_ctx c;
     memset(&c, 0, sizeof(c));
+    for (int i = 0; i < TUN_MAX_UDP; i++)
+        c.flows[i].direct_fd = -1;
     c.tun_fd = tun_fd;
     c.router = router;
+    c.tun_tag = tun_tag;
     c.max_tcp = max_conns < TUN_MAX_TCP ? max_conns : TUN_MAX_TCP;
     c.max_udp = max_conns < TUN_MAX_UDP ? max_conns : TUN_MAX_UDP;
     c.tcp_ring_size = (max_conns > 0 && max_conns <= 16) ? TCP_RING_LOW : TCP_RING_NORM;
@@ -1282,7 +1359,7 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
         snprintf(err, errlen, "tun: cannot initialize TCP listener");
         goto cleanup_netif;
     }
-    if (control >= 0 && nk_write_all(control, "\1", 1) != 0) {
+    if (control >= 0 && nk_control_notify_ready(control) != 0) {
         snprintf(err, errlen, "tun: supervisor disconnected before startup");
         goto cleanup_netif;
     }
@@ -1291,7 +1368,7 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
     rc = 0;
     uint8_t pkt[TUN_MTU + 128];
     uint32_t last_timer = sys_now();
-    while (!*stop) {
+    while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) {
         struct pollfd pf[] = {
             { tun_fd, POLLIN, 0 }, { c.wake_pipe[0], POLLIN, 0 }, { control, 0, 0 }
         };
