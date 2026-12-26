@@ -140,6 +140,8 @@ typedef struct nk_h2mux_stream nk_h2mux_stream;
 typedef struct nk_udpmask nk_udpmask;
 typedef struct nk_ws nk_ws;
 typedef struct nk_grpc nk_grpc;
+typedef struct nk_dnstt nk_dnstt;
+typedef struct nk_kcp nk_kcp;
 
 typedef struct {
     int enabled;
@@ -165,6 +167,7 @@ typedef struct {
     const nk_tcp_frag_spec *tcp_frag;
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
+    nk_dnstt *dnstt;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
@@ -276,7 +279,14 @@ enum {
     NK_NET_HY2,
     NK_NET_WS,
     NK_NET_HTTPUPGRADE,
-    NK_NET_GRPC
+    NK_NET_GRPC,
+    NK_NET_DNSTT
+};
+
+enum {
+    NK_DNSTT_ENC_BASE32 = 0,
+    NK_DNSTT_ENC_BASE36,
+    NK_DNSTT_ENC_HEX
 };
 
 enum {
@@ -386,6 +396,16 @@ struct nk_outbound {
     nk_udp_mask_spec *udp_masks;
     size_t nudp_masks;
     nk_tcp_frag_spec tcp_frag;
+
+    /* dnstt / noizdns */
+    char *dnstt_domain;
+    char *dnstt_pubkey;
+    char *dnstt_resolver;
+    char *dnstt_doh;
+    char *dnstt_doh_ip;
+    int dnstt_enc;
+    int dnstt_mtu;
+    int dnstt_raw;
 };
 
 enum {
@@ -519,6 +539,59 @@ int nk_grpc_begin_down(nk_grpc *g, char *err, size_t errlen);
 int nk_grpc_fd(const nk_grpc *g);
 ssize_t nk_grpc_read(nk_grpc *g, void *buf, size_t len);
 int nk_grpc_write(nk_grpc *g, const void *data, size_t len, char *err, size_t errlen);
+
+/* DNSTT / NoizDNS: BLAKE2s + Noise NK (dnstt_noise.c), KCP (dnstt_kcp.c), tunnel (dnstt.c) */
+typedef struct {
+    int is_initiator;
+    int established;
+    uint8_t h[32];
+    uint8_t ck[32];
+    uint8_t rs[32];
+    uint8_t s_priv[32], s_pub[32];
+    uint8_t e_priv[32], e_pub[32];
+    struct nk_aead_ctx *tx_ctx;
+    struct nk_aead_ctx *rx_ctx;
+    uint64_t tx_nonce;
+    uint64_t rx_nonce;
+} nk_noise_nk;
+
+void nk_blake2s256(const void *data, size_t len, uint8_t out[32]);
+void nk_noise_nk_init_client(nk_noise_nk *st, const uint8_t server_pub[32]);
+void nk_noise_nk_init_server(nk_noise_nk *st, const uint8_t server_priv[32]);
+void nk_noise_nk_free(nk_noise_nk *st);
+int nk_noise_nk_write_msg1(nk_noise_nk *st, uint8_t out[48]);
+int nk_noise_nk_server_handshake(nk_noise_nk *st, const uint8_t msg1[48], uint8_t msg2[48]);
+int nk_noise_nk_read_msg2(nk_noise_nk *st, const uint8_t msg2[48]);
+int nk_noise_nk_encrypt(nk_noise_nk *st, const uint8_t *plain, size_t len, uint8_t *out,
+                        size_t *outlen);
+int nk_noise_nk_decrypt(nk_noise_nk *st, const uint8_t *cipher, size_t len, uint8_t *out,
+                        size_t *outlen);
+
+typedef int (*nk_kcp_output_fn)(const uint8_t *buf, size_t len, void *user);
+nk_kcp *nk_kcp_new(uint32_t conv, int learn_conv, uint32_t mtu, nk_kcp_output_fn out, void *user);
+void nk_kcp_free(nk_kcp *k);
+int nk_kcp_send(nk_kcp *k, const uint8_t *data, size_t len);
+ssize_t nk_kcp_recv(nk_kcp *k, uint8_t *buf, size_t len);
+int nk_kcp_input(nk_kcp *k, const uint8_t *data, size_t size);
+void nk_kcp_update(nk_kcp *k, uint32_t current);
+void nk_kcp_flush(nk_kcp *k);
+
+size_t nk_dnstt_encode_base32(const uint8_t *in, size_t len, char *out, size_t cap);
+ssize_t nk_dnstt_decode_base32(const char *in, uint8_t *out, size_t cap);
+size_t nk_dnstt_encode_base36(const uint8_t *in, size_t len, char *out, size_t cap);
+ssize_t nk_dnstt_decode_base36(const char *in, uint8_t *out, size_t cap);
+size_t nk_dnstt_dns_capacity(const char *domain, int enc_mode);
+size_t nk_dnstt_effective_mtu(const char *domain, int enc_mode, int custom_mtu);
+ssize_t nk_dnstt_build_query(const uint8_t client_id[8], const uint8_t *kcp_pkt, size_t kcp_len,
+                             int is_poll, int enc_mode, const char *domain, uint8_t *out,
+                             size_t outcap);
+int nk_dnstt_parse_response(const uint8_t *resp, size_t len,
+                            void (*on_pkt)(const uint8_t *pkt, size_t plen, void *ctx), void *ctx);
+
+nk_dnstt *nk_dnstt_new(const nk_outbound *ob, const char *ca_file, int insecure);
+void nk_dnstt_stop(nk_dnstt *d);
+void nk_dnstt_free(nk_dnstt *d);
+int nk_dnstt_open(nk_dnstt *d, const char *host, int port);
 
 /* Destination stream shared by local listeners and the TUN adapter. */
 typedef struct nk_link nk_link;

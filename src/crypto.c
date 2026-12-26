@@ -228,6 +228,7 @@ int nk_aead_seal(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
         goto out;
     if (aadlen && EVP_EncryptUpdate(ctx, NULL, &len, aad, (int)aadlen) != 1)
         goto out;
+    len = 0;
     if (inlen && EVP_EncryptUpdate(ctx, out, &len, in, (int)inlen) != 1)
         goto out;
     total = len;
@@ -265,6 +266,7 @@ int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
         goto out;
     if (aadlen && EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)aadlen) != 1)
         goto out;
+    len = 0;
     if (clen && EVP_DecryptUpdate(ctx, out, &len, in, (int)clen) != 1)
         goto out;
     total = len;
@@ -326,6 +328,7 @@ int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
         return -1;
     if (aadlen && EVP_EncryptUpdate(c->enc, NULL, &len, aad, (int)aadlen) != 1)
         return -1;
+    len = 0;
     if (inlen && EVP_EncryptUpdate(c->enc, out, &len, in, (int)inlen) != 1)
         return -1;
     total = len;
@@ -350,6 +353,7 @@ int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
         return -1;
     if (aadlen && EVP_DecryptUpdate(c->dec, NULL, &len, aad, (int)aadlen) != 1)
         return -1;
+    len = 0;
     if (clen && EVP_DecryptUpdate(c->dec, out, &len, in, (int)clen) != 1)
         return -1;
     total = len;

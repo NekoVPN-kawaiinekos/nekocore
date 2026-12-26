@@ -23,6 +23,7 @@ struct nk_runtime {
     nk_config *cfg;
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
+    nk_dnstt *dnstt;
     const nk_outbound *ob;
     nk_inbound *inbounds;
     size_t ninbounds;
@@ -81,6 +82,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     const nk_outbound *ob = rt->ob;
     p->tls.hy2 = rt->hy2;
     p->tls.h2mux = rt->h2mux;
+    p->tls.dnstt = rt->dnstt;
     p->tls.tcp_frag = ob->tcp_frag.enabled ? &ob->tcp_frag : NULL;
     p->tls.sni = ob->sni && *ob->sni ? ob->sni
                  : ob->xp_host && *ob->xp_host ? ob->xp_host
@@ -701,7 +703,7 @@ static int udp_bind(int tcp_fd, char *err, size_t errlen)
 static int net_supported(int net)
 {
     return net == NK_NET_XHTTP || net == NK_NET_HY2 || net == NK_NET_WS ||
-           net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC;
+           net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC || net == NK_NET_DNSTT;
 }
 
 nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *err)
@@ -791,6 +793,12 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         return NULL;
     }
 #endif
+    if (pick->network == NK_NET_DNSTT &&
+        !(rt->dnstt = nk_dnstt_new(pick, opts->ca_file, rt->insecure))) {
+        nk_err_set(err, "cannot initialize dnstt/noizdns");
+        nk_runtime_free(rt);
+        return NULL;
+    }
     if (pick->network == NK_NET_XHTTP && xo.mode == NK_MODE_STREAM_ONE &&
         pick->security != NK_SEC_NONE && !pick->dl_ob) {
         tls_plan plan;
@@ -865,7 +873,8 @@ int nk_runtime_run(nk_runtime *rt)
     char err[256] = {0};
     tls_plan plan;
     uint8_t uuid[16];
-    if ((!rt->hy2 && nk_uuid_parse(rt->ob->uuid, uuid) != 0) ||
+    int need_uuid = !rt->hy2 && (!rt->dnstt || (rt->ob->uuid && *rt->ob->uuid));
+    if ((need_uuid && nk_uuid_parse(rt->ob->uuid, uuid) != 0) ||
         tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
         NK_LOGE("%s", err[0] ? err : "invalid VLESS UUID");
         return -1;
@@ -957,6 +966,10 @@ finish:
         nk_h2mux_stop(rt->h2mux);
         need_drain = 1;
     }
+    if (rt->dnstt) {
+        nk_dnstt_stop(rt->dnstt);
+        need_drain = 1;
+    }
     if (need_drain) {
         pthread_mutex_lock(&rt->lock);
         for (conn_job *j = rt->jobs; j; j = j->next)
@@ -991,6 +1004,7 @@ void nk_runtime_free(nk_runtime *rt)
     nk_hy2_free(rt->hy2);
 #endif
     nk_h2mux_free(rt->h2mux);
+    nk_dnstt_free(rt->dnstt);
     free(rt->listen_override);
     free(rt->inbounds);
     pthread_cond_destroy(&rt->drained);

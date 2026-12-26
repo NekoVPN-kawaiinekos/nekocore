@@ -583,6 +583,94 @@ static int parse_finalmask_tcp(nk_outbound *ob, const nk_json *fm)
     return 0;
 }
 
+static int is_dnstt_name(const char *s)
+{
+    return s && (!strcasecmp(s, "dnstt") || !strcasecmp(s, "noizdns"));
+}
+
+static int dnstt_enc_from_mode(const char *mode, int default_noiz)
+{
+    if (mode && *mode) {
+        if (!strcasecmp(mode, "base36") || !strcasecmp(mode, "noizdns"))
+            return NK_DNSTT_ENC_BASE36;
+        if (!strcasecmp(mode, "hex"))
+            return NK_DNSTT_ENC_HEX;
+        return NK_DNSTT_ENC_BASE32;
+    }
+    return default_noiz ? NK_DNSTT_ENC_BASE36 : NK_DNSTT_ENC_BASE32;
+}
+
+static int hex64_valid(const char *s)
+{
+    if (!s || strlen(s) != 64)
+        return 0;
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+static int parse_dnstt_opts(nk_outbound *ob, nk_arena *a, const nk_json *ds, int default_noiz)
+{
+    if (!ds || ds->type != NK_JSON_OBJECT)
+        return -1;
+    const char *dom = jstr(ds, "domain");
+    const char *pub = jstr(ds, "pubkey");
+    if (!pub)
+        pub = jstr(ds, "publicKey");
+    if (!dom || !*dom || !hex64_valid(pub))
+        return -1;
+    ob->dnstt_domain = nk_arena_strdup(a, dom);
+    ob->dnstt_pubkey = nk_arena_strdup(a, pub);
+    const char *res = jstr(ds, "resolver");
+    if (res && *res)
+        ob->dnstt_resolver = nk_arena_strdup(a, res);
+    const char *doh = jstr(ds, "dohUrl");
+    if (!doh)
+        doh = jstr(ds, "doh_url");
+    if (!doh)
+        doh = jstr(ds, "doh");
+    if (doh && *doh)
+        ob->dnstt_doh = nk_arena_strdup(a, doh);
+    const char *doh_ip = jstr(ds, "dohIp");
+    if (doh_ip && *doh_ip)
+        ob->dnstt_doh_ip = nk_arena_strdup(a, doh_ip);
+    ob->dnstt_enc = dnstt_enc_from_mode(jstr(ds, "mode"), default_noiz);
+    ob->dnstt_mtu = nk_json_int(nk_json_get(ds, "mtu"), 0);
+    const char *inner = jstr(ds, "inner");
+    if (inner && !strcasecmp(inner, "raw"))
+        ob->dnstt_raw = 1;
+    if (!ob->dnstt_resolver && !ob->dnstt_doh) {
+        if (ob->addr && *ob->addr)
+            ob->dnstt_resolver = nk_arena_printf(
+                a, strchr(ob->addr, ':') ? "[%s]:%d" : "%s:%d", ob->addr, ob->port > 0 ? ob->port : 53);
+        else
+            return -1;
+    }
+    return 0;
+}
+
+static int parse_dnstt_json(nk_outbound *ob, nk_arena *a, const nk_json *o, int default_noiz)
+{
+    memset(ob, 0, sizeof(*ob));
+    ob->tag = jstr_dup(a, o, "tag");
+    if (!ob->tag)
+        ob->tag = nk_arena_strdup(a, default_noiz ? "noizdns" : "dnstt");
+    const nk_json *st = nk_json_get(o, "settings");
+    ob->addr = jstr_dup(a, st, "address");
+    ob->port = nk_json_int(nk_json_get(st, "port"), 53);
+    if (parse_dnstt_opts(ob, a, st, default_noiz) != 0)
+        return -1;
+    if (!ob->addr)
+        ob->addr = ob->dnstt_resolver ? ob->dnstt_resolver : ob->dnstt_domain;
+    ob->network = NK_NET_DNSTT;
+    ob->security = NK_SEC_NONE;
+    outbound_defaults(ob);
+    return 0;
+}
+
 static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
 {
     const nk_json *settings = nk_json_get(o, "settings");
@@ -670,6 +758,8 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         ob->network = NK_NET_HTTPUPGRADE;
     else if (net && !strcmp(net, "grpc"))
         ob->network = NK_NET_GRPC;
+    else if (is_dnstt_name(net))
+        ob->network = NK_NET_DNSTT;
     else
         ob->network = NK_NET_TCP;
 
@@ -727,6 +817,15 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
             ob->grpc_authority = jstr_dup(a, gs, "authority");
             ob->grpc_multi = nk_json_bool(nk_json_get(gs, "multiMode"), 0);
         }
+    } else if (ob->network == NK_NET_DNSTT) {
+        int noiz = net && !strcasecmp(net, "noizdns");
+        const nk_json *ds = nk_json_get(ss, noiz ? "noizdnsSettings" : "dnsttSettings");
+        if (!ds)
+            ds = nk_json_get(ss, "dnsttSettings");
+        if (!ds)
+            ds = nk_json_get(ss, "noizdnsSettings");
+        if (parse_dnstt_opts(ob, a, ds, noiz) != 0)
+            return -1;
     }
     if (parse_finalmask_tcp(ob, nk_json_get(ss, "finalmask")) != 0)
         return -1;
@@ -836,7 +935,7 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
     char *scheme = u.scheme;
     if (!scheme)
         return -1;
-    if (strcmp(scheme, "vless") && !is_hy2(scheme)) {
+    if (strcmp(scheme, "vless") && !is_hy2(scheme) && !is_dnstt_name(scheme)) {
         NK_LOGW("skipping unsupported link scheme %s", scheme);
         return -1;
     }
@@ -848,6 +947,41 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
     ob->tag = nk_arena_printf(a, "link-%lu", (unsigned long)prof->nout);
     ob->addr = u.host;
     ob->port = u.port;
+    if (is_dnstt_name(scheme)) {
+        int noiz = !strcasecmp(scheme, "noizdns");
+        char *pub = nk_uri_userinfo(a, u.userinfo);
+        if (!pub || !*pub)
+            pub = query_get(a, u.query, "pubkey");
+        char *dom = query_get(a, u.query, "domain");
+        if (!dom || !*dom || !hex64_valid(pub))
+            return -1;
+        ob->network = NK_NET_DNSTT;
+        ob->security = NK_SEC_NONE;
+        ob->dnstt_domain = dom;
+        ob->dnstt_pubkey = pub;
+        ob->dnstt_doh = query_get(a, u.query, "doh");
+        if (!ob->dnstt_doh)
+            ob->dnstt_doh = query_get(a, u.query, "doh_url");
+        char *res = query_get(a, u.query, "resolver");
+        if (res && *res) {
+            ob->dnstt_resolver = res;
+        } else if (u.host && *u.host) {
+            int p = u.port > 0 && u.port != 443 ? u.port : 53;
+            ob->dnstt_resolver =
+                nk_arena_printf(a, strchr(u.host, ':') ? "[%s]:%d" : "%s:%d", u.host, p);
+        } else if (!ob->dnstt_doh) {
+            return -1;
+        }
+        ob->dnstt_enc = dnstt_enc_from_mode(query_get(a, u.query, "mode"), noiz);
+        char *mtu_s = query_get(a, u.query, "mtu");
+        if (mtu_s)
+            ob->dnstt_mtu = atoi(mtu_s);
+        char *inner = query_get(a, u.query, "inner");
+        if (inner && !strcasecmp(inner, "raw"))
+            ob->dnstt_raw = 1;
+        outbound_defaults(ob);
+        goto append;
+    }
     if (is_hy2(scheme)) {
         const char *insecure = query_get(a, u.query, "insecure");
         const char *obfs = query_get(a, u.query, "obfs");
@@ -897,6 +1031,30 @@ static int parse_link(nk_config *cfg, nk_profile *prof, const char *line)
         ob->network = NK_NET_GRPC;
         if (ob->xp_mode && !strcmp(ob->xp_mode, "multi"))
             ob->grpc_multi = 1;
+    } else if (is_dnstt_name(type)) {
+        int noiz = !strcasecmp(type, "noizdns");
+        char *dom = query_get(a, u.query, "domain");
+        char *pub = query_get(a, u.query, "pubkey");
+        if (!pub)
+            pub = query_get(a, u.query, "pbk");
+        if (!dom || !*dom || !hex64_valid(pub))
+            return -1;
+        ob->network = NK_NET_DNSTT;
+        ob->dnstt_domain = dom;
+        ob->dnstt_pubkey = pub;
+        ob->dnstt_doh = query_get(a, u.query, "doh");
+        char *res = query_get(a, u.query, "resolver");
+        if (res && *res) {
+            ob->dnstt_resolver = res;
+        } else if (u.host && *u.host) {
+            int p = u.port > 0 && u.port != 443 ? u.port : 53;
+            ob->dnstt_resolver =
+                nk_arena_printf(a, strchr(u.host, ':') ? "[%s]:%d" : "%s:%d", u.host, p);
+        }
+        ob->dnstt_enc = dnstt_enc_from_mode(ob->xp_mode, noiz);
+        char *mtu_s = query_get(a, u.query, "mtu");
+        if (mtu_s)
+            ob->dnstt_mtu = atoi(mtu_s);
     }
 
     char *sec = query_get(a, u.query, "security");
@@ -1008,7 +1166,7 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
     size_t count = 0;
     for (size_t i = 0; outs && i < outs->u.array.count; i++) {
         const char *proto = jstr(nk_json_at(outs, i), "protocol");
-        if (proto && (!strcmp(proto, "vless") || is_hy2(proto)))
+        if (proto && (!strcmp(proto, "vless") || is_hy2(proto) || is_dnstt_name(proto)))
             count++;
     }
     if (!count)
@@ -1023,6 +1181,11 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
         const char *proto = jstr(ob, "protocol");
         if (is_hy2(proto)) {
             if (!parse_hy2_json(&p->outbounds[p->nout], a, ob))
+                p->nout++;
+            continue;
+        }
+        if (is_dnstt_name(proto)) {
+            if (!parse_dnstt_json(&p->outbounds[p->nout], a, ob, !strcasecmp(proto, "noizdns")))
                 p->nout++;
             continue;
         }

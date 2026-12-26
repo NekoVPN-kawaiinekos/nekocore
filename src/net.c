@@ -311,7 +311,6 @@ static int protect_outbound(int fd)
     return reply == 1 ? 0 : -1;
 }
 
-#ifdef NK_HY2
 int nk_udp_connect(const char *host, int port)
 {
     resolved_addrs res;
@@ -332,7 +331,6 @@ int nk_udp_connect(const char *host, int port)
     free_resolved(&res);
     return fd;
 }
-#endif
 
 /* Small thread-safe DNS cache for outbound server hostnames (60s TTL). */
 #define DNS_CACHE_CAP 8

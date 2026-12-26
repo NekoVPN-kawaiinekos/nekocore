@@ -12,7 +12,8 @@ struct nk_link {
     nk_h2mux_stream *ms;
     const nk_outbound *ob;
     nk_hy2 *hy2;
-    int fd, udp;
+    nk_dnstt *dnstt;
+    int fd, udp, dnstt_vless;
 };
 
 nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
@@ -23,6 +24,8 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->fd = -1;
     x->ob = ob;
     x->hy2 = tls->hy2;
+    x->dnstt = tls->dnstt;
+    x->dnstt_vless = x->dnstt && ob->uuid && *ob->uuid;
     x->h2mux = tls->h2mux;
     if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
         if (!(x->ws = nk_ws_new(ob, tls))) {
@@ -34,7 +37,7 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
             free(x);
             return NULL;
         }
-    } else if (!x->hy2 && !x->h2mux && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
+    } else if (!x->hy2 && !x->dnstt && !x->h2mux && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
         free(x);
         return NULL;
     }
@@ -55,10 +58,29 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         return -1;
     }
 #endif
+    if (x->dnstt && !x->dnstt_vless) {
+        if (udp) {
+            snprintf(err, errlen, "standalone dnstt/noizdns is TCP-only");
+            return -1;
+        }
+        *hlen = 0;
+        x->fd = nk_dnstt_open(x->dnstt, host, port);
+        if (x->fd >= 0)
+            return 0;
+        snprintf(err, errlen, "cannot open dnstt stream");
+        return -1;
+    }
     uint8_t uuid[16];
     if (nk_uuid_parse(x->ob->uuid, uuid) ||
         !(*hlen = nk_vless_build_request(header, 320, uuid, udp ? 2 : 1, host, port))) {
         snprintf(err, errlen, "invalid VLESS request");
+        return -1;
+    }
+    if (x->dnstt) {
+        x->fd = nk_dnstt_open(x->dnstt, host, port);
+        if (x->fd >= 0)
+            return 0;
+        snprintf(err, errlen, "cannot open dnstt VLESS stream");
         return -1;
     }
     if (x->ws)
@@ -128,6 +150,19 @@ int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
         return nk_ws_begin_down(x->ws, err, errlen);
     if (x->grpc)
         return nk_grpc_begin_down(x->grpc, err, errlen);
+    if (x->dnstt_vless) {
+        uint8_t hdr[2];
+        if (nk_read_full(x->fd, hdr, 2) != 0 || hdr[0] != 0) {
+            snprintf(err, errlen, "dnstt vless: invalid response");
+            return -1;
+        }
+        uint8_t skip[256];
+        if (hdr[1] && nk_read_full(x->fd, skip, hdr[1]) != 0) {
+            snprintf(err, errlen, "dnstt vless: truncated response");
+            return -1;
+        }
+        return 0;
+    }
     return x->xh ? nk_xhttp_begin_down(x->xh, err, errlen) : 0;
 }
 
@@ -176,7 +211,7 @@ int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t
 {
     if (x->xh)
         return nk_vless_post_udp(x->xh, scratch, header, hlen, data, len);
-    if (x->ms || x->ws || x->grpc) {
+    if (x->ms || x->ws || x->grpc || x->dnstt_vless) {
         size_t max = (size_t)nk_link_packet_size(x);
         if (len > 65535 || hlen + 2 > max)
             return -1;
