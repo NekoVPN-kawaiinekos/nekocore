@@ -48,7 +48,6 @@ typedef struct {
     size_t app_pos, app_len;
     int app_eof;
 
-    uint8_t wr_plain[16385];
     uint8_t wr_cipher[5 + 16416];
 } srv_reality_conn;
 
@@ -275,6 +274,7 @@ typedef struct {
     int has_tls13;
     int has_chacha;
     int has_aes128;
+    uint16_t first_suite;
     int alpn_h2;
     int alpn_h1;
     int has_x25519;
@@ -311,10 +311,15 @@ static int parse_client_hello(const uint8_t *ch, size_t len, parsed_ch *out)
         return -1;
     for (size_t i = 0; i < cs_len; i += 2) {
         uint16_t cs = rd_u16(p + i);
-        if (cs == 0x1303)
+        if (cs == 0x1303) {
             out->has_chacha = 1;
-        else if (cs == 0x1301)
+            if (!out->first_suite)
+                out->first_suite = 0x1303;
+        } else if (cs == 0x1301) {
             out->has_aes128 = 1;
+            if (!out->first_suite)
+                out->first_suite = 0x1301;
+        }
     }
     p += cs_len;
 
@@ -492,8 +497,6 @@ static int srv_write_enc_rec(srv_reality_conn *c, int is_app, uint8_t inner_type
 {
     while (len > 0 || inner_type == 22) {
         size_t chunk = len > 16384 ? 16384 : len;
-        memcpy(c->wr_plain, data, chunk);
-        c->wr_plain[chunk] = inner_type;
         size_t plen = chunk + 1;
         size_t clen = plen + 16;
 
@@ -508,12 +511,17 @@ static int srv_write_enc_rec(srv_reality_conn *c, int is_app, uint8_t inner_type
         int rc;
         if (is_app) {
             make_nonce(c->s_ap_iv, c->s_ap_seq++, nonce);
-            rc = nk_aead_ctx_seal(c->s_ap_ctx, nonce, c->wr_cipher, 5, c->wr_plain, plen,
-                                  c->wr_cipher + 5, &outlen);
+            rc = nk_aead_ctx_seal_tls13(c->s_ap_ctx, nonce, c->wr_cipher, data, chunk,
+                                        inner_type, c->wr_cipher + 5, &outlen);
         } else {
+            uint8_t hs_plain[16385];
+            if (chunk > 0)
+                memcpy(hs_plain, data, chunk);
+            hs_plain[chunk] = inner_type;
             make_nonce(c->s_hs_iv, c->s_hs_seq++, nonce);
-            rc = nk_aead_seal(c->aead, c->s_hs_key, nonce, c->wr_cipher, 5, c->wr_plain, plen,
+            rc = nk_aead_seal(c->aead, c->s_hs_key, nonce, c->wr_cipher, 5, hs_plain, plen,
                               c->wr_cipher + 5, &outlen);
+            nk_memzero(hs_plain, plen);
         }
         if (rc != 0 || outlen != clen)
             return -1;
@@ -734,7 +742,14 @@ int nk_srv_reality_accept(nk_srv_reality_ctx *ctx, int fd, int timeout_ms,
         return -1;
     }
     c->fd = fd;
-    uint16_t suite = pch.has_chacha ? 0x1303 : 0x1301;
+    uint16_t suite;
+    if (nk_prefer_aes()) {
+        /* Server has HW AES+PCLMUL: honor client's top preference so AES-capable
+         * clients negotiate HW AES-128-GCM while old phones/routers get ChaCha20. */
+        suite = pch.first_suite ? pch.first_suite : (pch.has_aes128 ? 0x1301 : 0x1303);
+    } else {
+        suite = pch.has_chacha ? 0x1303 : 0x1301;
+    }
     c->aead = suite == 0x1303 ? NK_AEAD_CHACHA20POLY1305 : NK_AEAD_AES128GCM;
     c->key_len = suite == 0x1303 ? 32 : 16;
 

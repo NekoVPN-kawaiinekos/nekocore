@@ -15,7 +15,7 @@
 #if defined(NK_TLS_MBEDTLS)
 #include <mbedtls/build_info.h>
 #endif
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #elif defined(__linux__) && (defined(__aarch64__) || defined(__arm__)) && \
       (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
@@ -26,7 +26,7 @@
 int nk_cpu_has_aes_hw(void)
 {
     /* GCM needs polynomial multiplication as well as accelerated AES. */
-#if defined(__x86_64__) && (!defined(NK_TLS_MBEDTLS) || defined(MBEDTLS_AESNI_C))
+#if (defined(__x86_64__) || defined(__i386__)) && (!defined(NK_TLS_MBEDTLS) || defined(MBEDTLS_AESNI_C))
     unsigned a, b, c, d;
     return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_AES) && (c & bit_PCLMUL);
 #elif defined(NK_ARM_AUXV) && (!defined(NK_TLS_MBEDTLS) || defined(MBEDTLS_AESCE_C))
@@ -38,6 +38,41 @@ int nk_cpu_has_aes_hw(void)
 #else
     return 0;
 #endif
+#else
+    return 0;
+#endif
+}
+
+int nk_cpu_has_avx2(void)
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d))
+        return 0;
+    /* Require OSXSAVE (bit 27) and AVX (bit 28) */
+    if (!(c & (1u << 27)) || !(c & (1u << 28)))
+        return 0;
+    /* Verify OS saves XMM (bit 1) + YMM (bit 2) via XGETBV(0) */
+    unsigned xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0x6u) != 0x6u)
+        return 0;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d))
+        return 0;
+    return (b & (1u << 5)) != 0; /* AVX2 */
+#else
+    return 0;
+#endif
+}
+
+int nk_cpu_has_neon(void)
+{
+#if defined(__aarch64__)
+    return 1;
+#elif defined(NK_ARM_AUXV) && defined(__arm__)
+    return (getauxval(AT_HWCAP) & (1ul << 12)) != 0; /* HWCAP_NEON */
+#elif defined(__ARM_NEON)
+    return 1;
 #else
     return 0;
 #endif

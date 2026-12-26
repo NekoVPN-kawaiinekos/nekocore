@@ -200,6 +200,29 @@ static void configure_session_cache(SSL_CTX *ctx)
     SSL_CTX_sess_set_new_cb(ctx, on_new_session);
 }
 
+static void configure_client_ciphers(SSL_CTX *ctx)
+{
+    if (nk_prefer_aes()) {
+        (void)SSL_CTX_set_ciphersuites(
+            ctx,
+            "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384");
+        (void)SSL_CTX_set_cipher_list(
+            ctx,
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
+    } else {
+        (void)SSL_CTX_set_ciphersuites(
+            ctx,
+            "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
+        (void)SSL_CTX_set_cipher_list(
+            ctx,
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
+    }
+}
+
 static void init_shared_ctx(void)
 {
     g_ssl_ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
@@ -216,6 +239,7 @@ static void init_shared_ctx(void)
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE |
                               SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    configure_client_ciphers(ctx);
     configure_session_cache(ctx);
     if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
         SSL_CTX_free(ctx);
@@ -293,6 +317,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         SSL_CTX_set_min_proto_version(t->ctx, TLS1_2_VERSION);
         SSL_CTX_set_mode(t->ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE |
                                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        configure_client_ciphers(t->ctx);
         configure_session_cache(t->ctx);
         if (cfg->verify) {
             if (cfg->ca_file && *cfg->ca_file) {

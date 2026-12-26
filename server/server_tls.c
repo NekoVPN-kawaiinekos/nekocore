@@ -299,6 +299,38 @@ nk_srv_tls_ctx *nk_srv_tls_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
     SSL_CTX_set_min_proto_version(ctx->ssl_ctx, TLS1_2_VERSION);
     SSL_CTX_set_mode(ctx->ssl_ctx,
                      SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    if (nk_prefer_aes()) {
+        (void)SSL_CTX_set_ciphersuites(
+            ctx->ssl_ctx,
+            "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384");
+        (void)SSL_CTX_set_cipher_list(
+            ctx->ssl_ctx,
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
+        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE
+#ifdef SSL_OP_PRIORITIZE_CHACHA
+                                              | SSL_OP_PRIORITIZE_CHACHA
+#endif
+        );
+    } else {
+        (void)SSL_CTX_set_ciphersuites(
+            ctx->ssl_ctx,
+            "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
+        (void)SSL_CTX_set_cipher_list(
+            ctx->ssl_ctx,
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
+        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    }
+#ifdef SSL_OP_ENABLE_KTLS
+    {
+        const char *ktls = getenv("NEKOCORE_KTLS");
+        if (ktls && !strcmp(ktls, "1"))
+            SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_ENABLE_KTLS);
+    }
+#endif
     if (SSL_CTX_use_certificate_chain_file(ctx->ssl_ctx, inb->cert_file) != 1) {
         snprintf(err, errlen, "tls: cannot load certificate %s", inb->cert_file);
         goto fail;

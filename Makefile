@@ -86,8 +86,9 @@ all: $(BIN)
 
 # Keep debug and sanitizer choices intact. Only promote size-optimized builds.
 ifneq ($(filter -Os -Oz,$(CFLAGS)),)
-HOT_SRC := src/crypto.c src/x25519.c src/tls13.c src/finalmask.c third_party/lwip/src/core/inet_chksum.c
-$(HOT_SRC:%.c=$(OUT)/%.o): private override CFLAGS += -O2
+HOT_SRC := src/crypto.c src/x25519.c src/tls13.c src/dnstt_noise.c src/finalmask.c \
+           server/server_reality.c server/server_hy2.c third_party/lwip/src/core/inet_chksum.c
+$(HOT_SRC:%.c=$(OUT)/%.o): private override CFLAGS += -O3
 endif
 
 .PHONY: bench

@@ -762,6 +762,8 @@ int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
                  size_t *outlen);
 
 int nk_cpu_has_aes_hw(void);
+int nk_cpu_has_avx2(void);
+int nk_cpu_has_neon(void);
 int nk_prefer_aes(void);
 typedef struct nk_aead_ctx nk_aead_ctx;
 /* Output capacity must be n + 17 bytes. */
