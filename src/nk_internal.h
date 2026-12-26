@@ -127,12 +127,19 @@ int nk_tcp_listen(const char *host, int port, char *err, size_t errlen);
 void nk_set_protect_socket(int fd);
 void nk_set_outbound_mark(uint32_t mark);
 int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen);
+int nk_tcp_connect_http(const char *host, int port, int timeout_ms, char *err, size_t errlen);
 int nk_udp_connect(const char *host, int port);
 int nk_set_nonblock(int fd, int on);
 int nk_set_nodelay(int fd);
 int nk_write_all(int fd, const void *buf, size_t len);
 int nk_fd_write_all(int fd, const void *buf, size_t len);
 int nk_read_full(int fd, void *buf, size_t len);
+
+typedef struct nk_evloop nk_evloop;
+nk_evloop *nk_evloop_new(int limit, void (*done)(void *), void *arg);
+/* On success the loop owns both descriptors and calls done once on close. */
+int nk_evloop_submit(nk_evloop *loop, int client, int remote);
+void nk_evloop_free(nk_evloop *loop);
 
 /* ---------- TLS ---------- */
 
@@ -552,6 +559,8 @@ typedef int (*nk_h2mux_dial_fn)(void *ctx, int *fd, nk_tls **tls, char *err, siz
 nk_h2mux *nk_h2mux_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns);
 nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns,
                               nk_h2mux_dial_fn dial, void *dial_ctx);
+int nk_h2mux_has_pump(const nk_h2mux *m);
+int nk_h2mux_socket(nk_h2mux *m, const char *host, int port, char *err, size_t errlen);
 void nk_h2mux_stop(nk_h2mux *m);
 void nk_h2mux_free(nk_h2mux *m);
 int nk_h2mux_packet_size(const nk_h2mux *m);
@@ -695,7 +704,8 @@ int nk_router_match(const nk_router *r, const char *inbound_tag, int is_udp,
 int nk_sniff_host(const uint8_t *data, size_t len, char out[256]);
 int nk_ip_is_literal(const char *host);
 
-int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
+#define NK_VNET_HEADER 10
+int nk_tun_run(int tun_fd, int mtu, int vnet, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
                const nk_router *router, const char *tun_tag, volatile int *stop, char *err, size_t errlen);
 int nk_control_notify_ready(int control);
 
@@ -751,7 +761,13 @@ int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
                  size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
                  size_t *outlen);
 
+int nk_cpu_has_aes_hw(void);
+int nk_prefer_aes(void);
 typedef struct nk_aead_ctx nk_aead_ctx;
+/* Output capacity must be n + 17 bytes. */
+int nk_aead_ctx_seal_tls13(nk_aead_ctx *c, const uint8_t nonce[12], const uint8_t hdr[5],
+                           const uint8_t *data, size_t n, uint8_t type, uint8_t *out,
+                           size_t *outlen);
 nk_aead_ctx *nk_aead_ctx_new(int alg, const uint8_t *key);
 void nk_aead_ctx_free(nk_aead_ctx *ctx);
 int nk_aead_ctx_seal(nk_aead_ctx *ctx, const uint8_t *nonce, const uint8_t *aad,

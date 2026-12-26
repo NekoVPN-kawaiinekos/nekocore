@@ -65,6 +65,13 @@ FLAGS="-Os -ffunction-sections -fdata-sections -Wno-date-time -DNK_ANDROID_MUSL"
 LINK_FLAGS="-static -Wl,--gc-sections,-s"
 JOBS=$(nproc 2>/dev/null || echo 4)
 
+FLAGS+=" -fomit-frame-pointer"
+BUILD=$BUILD-perf
+if [[ ${LTO:-0} == 1 ]]; then
+    BUILD=$BUILD-lto
+    FLAGS+=" -flto=thin"
+fi
+mkdir -p "$BUILD"
 SRC=$BUILD/mbedtls-$MBEDTLS_VERSION
 if [ ! -d "$SRC" ]; then
     echo "== fetching mbedTLS $MBEDTLS_VERSION"
@@ -83,7 +90,7 @@ if [ ! -f "$SRC/library/libmbedtls.a" ]; then
         done
     fi
     echo "== building mbedTLS (static musl) for $ABI"
-    make -C "$SRC" -j"$JOBS" lib \
+    make -C "$SRC/library" -f Makefile -f "$HERE/scripts/mbedcrypto.mk" -j"$JOBS" \
         CC="$CC" AR="$AR" RANLIB="$RANLIB" \
         CFLAGS="$FLAGS -std=gnu99 -D_GNU_SOURCE $THREAD_FLAGS"
 fi
@@ -118,7 +125,7 @@ fi
 
 TARGET=$OUT/libnekocore_ics.so
 echo "== building ${TARGET##*/} (static musl, QUIC=$QUIC_FLAG) for $ABI"
-make -C "$HERE" -j"$JOBS" all QUIC="$QUIC_FLAG" TLS=mbedtls BUILD="$NK_BUILD" \
+make -C "$HERE" -j"$JOBS" all QUIC="$QUIC_FLAG" TLS=mbedtls LTO=0 BUILD="$NK_BUILD" \
     NO_PIE=1 PKG_CONFIG=false \
     CC="$CC" AR="$AR" \
     TLS_CFLAGS="-I$SRC/include" \

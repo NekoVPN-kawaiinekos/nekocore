@@ -53,6 +53,7 @@ struct nk_runtime {
     pthread_mutex_t lock;
     pthread_cond_t drained;
     struct conn_job *jobs;
+    nk_evloop *loop;
     int active;
     int stop_pipe[2];
 };
@@ -71,6 +72,7 @@ typedef struct {
 typedef struct conn_job {
     nk_runtime *rt;
     struct conn_job *next;
+    int relay, use_loop;
     int fd;
     int type;
     const char *tag;
@@ -200,13 +202,31 @@ static void *download_main(void *arg)
     return NULL;
 }
 
-static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
+static void tunnel(conn_job *j, int fd, const char *host, int port,
                    const uint8_t *initial, size_t initial_len)
 {
+    nk_runtime *rt = j->rt;
     char err[256] = { 0 };
     tls_plan plan;
     if (tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
         NK_LOGE("%s", err);
+        return;
+    }
+    if (j->use_loop && (rt->hy2 || nk_h2mux_has_pump(rt->h2mux))) {
+        int remote;
+#ifdef NK_HY2
+        if (rt->hy2)
+            remote = nk_hy2_open(rt->hy2, host, port, 0);
+        else
+#endif
+            remote = nk_h2mux_socket(rt->h2mux, host, port, err, sizeof(err));
+        if (remote < 0)
+            return;
+        if (initial_len && nk_write_all(remote, initial, initial_len)) {
+            close(remote);
+            return;
+        }
+        j->relay = remote;
         return;
     }
     nk_link *xh = nk_link_new(rt->ob, &plan.tls, plan.h2);
@@ -298,9 +318,10 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
     nk_link_free(xh);
 }
 
-static void tunnel_direct(nk_runtime *rt, int fd, const char *host, int port,
+static void tunnel_direct(conn_job *j, int fd, const char *host, int port,
                           const uint8_t *initial, size_t initial_len)
 {
+    nk_runtime *rt = j->rt;
     char err[256] = { 0 };
     int remote = nk_tcp_connect(host, port, 10000, err, sizeof(err));
     if (remote < 0) {
@@ -310,6 +331,10 @@ static void tunnel_direct(nk_runtime *rt, int fd, const char *host, int port,
     nk_set_nodelay(remote);
     if (initial && initial_len && write_all_tcp(remote, initial, initial_len) < 0) {
         close(remote);
+        return;
+    }
+    if (j->use_loop) {
+        j->relay = remote;
         return;
     }
     unsigned char *buf = (unsigned char *)malloc(16384);
@@ -367,11 +392,12 @@ static void tunnel_direct(nk_runtime *rt, int fd, const char *host, int port,
     close(remote);
 }
 
-static void route_and_tunnel(nk_runtime *rt, int fd, const char *in_tag, const char *host, int port,
+static void route_and_tunnel(conn_job *j, int fd, const char *in_tag, const char *host, int port,
                              const uint8_t *initial, size_t initial_len)
 {
+    nk_runtime *rt = j->rt;
     if (!nk_router_has_rules(rt->router)) {
-        tunnel(rt, fd, host, port, initial, initial_len);
+        tunnel(j, fd, host, port, initial, initial_len);
         return;
     }
 
@@ -409,10 +435,10 @@ static void route_and_tunnel(nk_runtime *rt, int fd, const char *in_tag, const c
     }
     if (action == NK_ROUTE_DIRECT) {
         NK_LOGD("route direct %s:%d", match_host, port);
-        tunnel_direct(rt, fd, host, port, init, ilen);
+        tunnel_direct(j, fd, host, port, init, ilen);
         return;
     }
-    tunnel(rt, fd, host, port, init, ilen);
+    tunnel(j, fd, host, port, init, ilen);
 }
 
 /* ------------------------------------------------------------------ */
@@ -423,11 +449,13 @@ static void route_and_tunnel(nk_runtime *rt, int fd, const char *in_tag, const c
  * HTTPS over the tunnel and validates the response itself. */
 void nk_probe_tunnel(nk_runtime *rt, int fd)
 {
-    tunnel(rt, fd, "www.gstatic.com", 443, NULL, 0);
+    conn_job probe = {.rt = rt};
+    tunnel(&probe, fd, "www.gstatic.com", 443, NULL, 0);
 }
 
-static void handle_socks(nk_runtime *rt, int fd, const char *in_tag, const char *user, const char *pass)
+static void handle_socks(conn_job *j, int fd, const char *in_tag, const char *user, const char *pass)
 {
+    nk_runtime *rt = j->rt;
     char host[256];
     int port = 0;
     char err[256] = { 0 };
@@ -460,7 +488,7 @@ static void handle_socks(nk_runtime *rt, int fd, const char *in_tag, const char 
         return;
     }
     NK_LOGI("connect %s:%d", host, port);
-    route_and_tunnel(rt, fd, in_tag, host, port, NULL, 0);
+    route_and_tunnel(j, fd, in_tag, host, port, NULL, 0);
 }
 
 typedef struct {
@@ -528,7 +556,7 @@ typedef struct {
     char req[16384];
 } http_scratch;
 
-static void handle_http(nk_runtime *rt, int fd, const char *in_tag, const char *user, const char *pass)
+static void handle_http(conn_job *j, int fd, const char *in_tag, const char *user, const char *pass)
 {
     http_scratch *sc = (http_scratch *)calloc(1, sizeof(*sc));
     if (!sc)
@@ -640,7 +668,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *in_tag, const char *
             return;
         }
         NK_LOGI("http connect %s:%d", host, port);
-        route_and_tunnel(rt, fd, in_tag, host, port, extra_len ? extra : NULL, extra_len);
+        route_and_tunnel(j, fd, in_tag, host, port, extra_len ? extra : NULL, extra_len);
         free(sc);
         return;
     }
@@ -680,7 +708,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *in_tag, const char *
         rl += extra_len;
     }
     NK_LOGI("http forward %s", origin);
-    route_and_tunnel(rt, fd, in_tag, host, oport, (const uint8_t *)sc->req, rl);
+    route_and_tunnel(j, fd, in_tag, host, oport, (const uint8_t *)sc->req, rl);
     free(sc);
     return;
 
@@ -709,12 +737,13 @@ static void *conn_entry(void *arg)
     conn_job *j = (conn_job *)arg;
     nk_runtime *rt = j->rt;
     int fd = j->fd;
+    j->relay = -1;
     switch (j->type) {
     case NK_IN_SOCKS:
-        handle_socks(rt, fd, j->tag, j->user, j->pass);
+        handle_socks(j, fd, j->tag, j->user, j->pass);
         break;
     case NK_IN_HTTP:
-        handle_http(rt, fd, j->tag, j->user, j->pass);
+        handle_http(j, fd, j->tag, j->user, j->pass);
         break;
     case NK_IN_TPROXY: {
         struct sockaddr_storage ss;
@@ -732,7 +761,7 @@ static void *conn_entry(void *arg)
                 port = ntohs(in6->sin6_port);
             }
             if (port && !is_self_dest(host, port, j->listen_host, j->listen_port))
-                route_and_tunnel(rt, fd, j->tag, host, port, NULL, 0);
+                route_and_tunnel(j, fd, j->tag, host, port, NULL, 0);
         }
         break;
     }
@@ -775,13 +804,13 @@ static void *conn_entry(void *arg)
                 port = ntohs(in6->sin6_port);
             }
             if (port && !same_as_self && !is_self_dest(host, port, j->listen_host, j->listen_port))
-                route_and_tunnel(rt, fd, j->tag, host, port, NULL, 0);
+                route_and_tunnel(j, fd, j->tag, host, port, NULL, 0);
         }
 #endif
         break;
     }
     case NK_IN_DOKODEMO:
-        route_and_tunnel(rt, fd, j->tag, j->dest_host, j->dest_port, NULL, 0);
+        route_and_tunnel(j, fd, j->tag, j->dest_host, j->dest_port, NULL, 0);
         break;
     default:
         break;
@@ -791,6 +820,15 @@ static void *conn_entry(void *arg)
     while (*slot != j)
         slot = &(*slot)->next;
     *slot = j->next;
+    if (j->relay >= 0) {
+        if (!__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE) &&
+            !nk_evloop_submit(rt->loop, fd, j->relay)) {
+            pthread_mutex_unlock(&rt->lock);
+            free(j);
+            return NULL;
+        }
+        close(j->relay);
+    }
     close(fd);
     rt->active--;
     if (!rt->active)
@@ -827,6 +865,7 @@ static void spawn_conn(nk_listener *l, int fd)
         return;
     }
     j->rt = rt;
+    j->use_loop = rt->loop != NULL;
     j->fd = fd;
     j->type = l->in.type;
     j->tag = l->in.tag;
@@ -1181,6 +1220,15 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     return rt;
 }
 
+static void relay_done(void *arg)
+{
+    nk_runtime *rt = arg;
+    pthread_mutex_lock(&rt->lock);
+    if (!--rt->active)
+        pthread_cond_signal(&rt->drained);
+    pthread_mutex_unlock(&rt->lock);
+}
+
 int nk_runtime_run(nk_runtime *rt)
 {
     if (!rt)
@@ -1211,7 +1259,9 @@ int nk_runtime_run(nk_runtime *rt)
 
     int rc = -1;
     int run_tun_fd = rt->tun_fd;
-    int owned_tun_fd = -1;
+    int owned_tun_fd = -1, vnet = 0;
+    if (rt->hy2 || nk_h2mux_has_pump(rt->h2mux) || nk_router_has_rules(rt->router))
+        rt->loop = nk_evloop_new(rt->max_conns, relay_done, rt);
     size_t opened = 0;
     for (size_t i = 0; i < rt->ninbounds; i++) {
         nk_listener *l = &ls[opened++];
@@ -1255,28 +1305,41 @@ int nk_runtime_run(nk_runtime *rt)
     rc = 0;
 #ifdef __linux__
     if (run_tun_fd <= 0 && rt->tun_name && *rt->tun_name) {
-        owned_tun_fd = open("/dev/net/tun", O_RDWR);
-        if (owned_tun_fd < 0) {
-            NK_LOGE("open /dev/net/tun: %s", strerror(errno));
-            rc = -1;
-            goto finish;
-        }
         struct ifreq ifr;
-        memset(&ifr, 0, sizeof(ifr));
-        ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
-        snprintf(ifr.ifr_name, IFNAMSIZ, "%s", rt->tun_name);
-        if (ioctl(owned_tun_fd, TUNSETIFF, &ifr) != 0) {
-            NK_LOGE("TUNSETIFF %s: %s", rt->tun_name, strerror(errno));
-            close(owned_tun_fd);
-            owned_tun_fd = -1;
-            rc = -1;
-            goto finish;
+#if defined(IFF_VNET_HDR) && defined(TUNSETOFFLOAD) && defined(TUN_F_TSO6) && defined(TUNSETVNETHDRSZ)
+        const char *opt = getenv("NEKOCORE_VNET_HDR");
+        if (opt && !strcmp(opt, "1")) {
+            int header = NK_VNET_HEADER;
+            owned_tun_fd = open("/dev/net/tun", O_RDWR);
+            memset(&ifr, 0, sizeof(ifr));
+            ifr.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_VNET_HDR;
+            snprintf(ifr.ifr_name, IFNAMSIZ, "%s", rt->tun_name);
+            if (owned_tun_fd >= 0 && !ioctl(owned_tun_fd, TUNSETIFF, &ifr) &&
+                !ioctl(owned_tun_fd, TUNSETVNETHDRSZ, &header) &&
+                !ioctl(owned_tun_fd, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6)) {
+                vnet = 1;
+            } else if (owned_tun_fd >= 0) {
+                close(owned_tun_fd);
+                owned_tun_fd = -1;
+            }
+        }
+#endif
+        if (!vnet) {
+            owned_tun_fd = open("/dev/net/tun", O_RDWR);
+            memset(&ifr, 0, sizeof(ifr));
+            ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+            snprintf(ifr.ifr_name, IFNAMSIZ, "%s", rt->tun_name);
+            if (owned_tun_fd < 0 || ioctl(owned_tun_fd, TUNSETIFF, &ifr) != 0) {
+                NK_LOGE("create TUN %s: %s", rt->tun_name, strerror(errno));
+                rc = -1;
+                goto finish;
+            }
         }
         run_tun_fd = owned_tun_fd;
     }
 #endif
     if (run_tun_fd > 0) {
-        rc = nk_tun_run(run_tun_fd, rt->tun_mtu, rt->tun_control, rt->max_conns, rt->ob, &plan.tls,
+        rc = nk_tun_run(run_tun_fd, rt->tun_mtu, vnet, rt->tun_control, rt->max_conns, rt->ob, &plan.tls,
                         plan.h2, rt->router, rt->tun_tag, &rt->stop, err, sizeof(err));
         if (rc != 0)
             NK_LOGE("%s", err);
@@ -1312,8 +1375,14 @@ finish:
     pthread_mutex_lock(&rt->lock);
     for (conn_job *j = rt->jobs; j; j = j->next)
         shutdown(j->fd, SHUT_RDWR);
+    /* No further handoffs after stop under the lock. Join outside it
+     * because the loop reports completed relays through relay_done. */
+    pthread_mutex_unlock(&rt->lock);
+    nk_evloop_free(rt->loop);
+    pthread_mutex_lock(&rt->lock);
     while (rt->active)
         pthread_cond_wait(&rt->drained, &rt->lock);
+    rt->loop = NULL;
     pthread_mutex_unlock(&rt->lock);
     return rc;
 }

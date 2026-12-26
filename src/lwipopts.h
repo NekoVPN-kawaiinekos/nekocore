@@ -18,17 +18,26 @@
 /* TUN has no Ethernet header. Avoid its 14-byte offset, which misaligns
  * lwIP's 32-bit TCP options on strict-alignment CPUs. */
 #define PBUF_LINK_HLEN 0
+#if __SIZEOF_POINTER__ == 8
+#define MEM_ALIGNMENT 8
+#else
 #define MEM_ALIGNMENT 4
-#define MEM_LIBC_MALLOC 1
-#define MEMP_MEM_MALLOC 1
-#define MEM_SIZE (64 * 1024)
-#define PBUF_POOL_SIZE 128
+#endif
+/* The single TUN owner is the only lwIP allocator. Keep a build-time
+ * escape hatch for large concurrent send windows. The heap is lazy BSS. */
+#ifndef NK_LWIP_LIBC
+#define NK_LWIP_LIBC 0
+#endif
+#define MEM_LIBC_MALLOC NK_LWIP_LIBC
+#define MEMP_MEM_MALLOC NK_LWIP_LIBC
+#define MEM_SIZE (1024 * 1024)
+#define PBUF_POOL_SIZE 192
 #define PBUF_POOL_BUFSIZE 1600
 #define MEMP_NUM_PBUF 128
-#define MEMP_NUM_TCP_PCB 64
+#define MEMP_NUM_TCP_PCB 96
 #define MEMP_NUM_TCP_PCB_LISTEN 1
 #define TCP_LISTEN_BACKLOG 1
-#define MEMP_NUM_TCP_SEG 256
+#define MEMP_NUM_TCP_SEG 1024
 
 #define TCP_MSS 1400
 #define LWIP_WND_SCALE 1

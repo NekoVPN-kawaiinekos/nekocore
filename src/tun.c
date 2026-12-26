@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "lwip/init.h"
@@ -20,9 +21,8 @@
 /* TUN inbound: lwIP terminates TCP from the TUN fd and bridges each
  * connection to a VLESS/XHTTP or Hysteria 2 session; UDP is forwarded
  * directly through outbound sessions and replies are written back as IP
- * packets. All blocking network I/O (connect, TLS/REALITY handshake,
- * uploads, downloads) runs off the main TUN/lwIP loop on per-flow workers
- * so one slow handshake or upload never stalls other flows. */
+ * packets. Dial and TLS setup run on workers. Established DIRECT, Hysteria and
+ * optional H2Mux stream sockets are owned by the TUN thread. */
 
 #define TUN_MAX_TCP 64
 #define TUN_MAX_UDP 32
@@ -37,11 +37,21 @@ unsigned int nk_lwip_rand(void)
     return nk_rand32();
 }
 
-u32_t sys_now(void)
+static u32_t monotonic_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (u32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+/* Only lwIP on the TUN owner uses the batch clock. UDP workers keep
+ * independent timestamps, including while the owner is blocked in poll. */
+static u32_t batch_now;
+static int in_batch;
+
+u32_t sys_now(void)
+{
+    return in_batch ? batch_now : monotonic_ms();
 }
 
 typedef struct tun_ctx tun_ctx;
@@ -66,7 +76,9 @@ typedef struct tcp_sess {
     uint8_t *tx_ring;
     size_t tx_cap, tx_read, tx_write;
     size_t tx_ack_pending;
-    int tx_eof;
+    int tx_eof, write_closed;
+    struct pbuf *pending;
+    size_t pending_offset;
 
     pthread_mutex_t lock;
     pthread_cond_t rx_cond;
@@ -106,7 +118,9 @@ typedef struct {
 } udp_flow;
 
 struct tun_ctx {
-    int tun_fd;
+    int tun_fd, vnet;
+    uint8_t *aggregate;
+    size_t agg_len, agg_ip, agg_mss;
     int wake_pipe[2];
     int wake_pending;
     volatile int *stop;
@@ -147,11 +161,13 @@ static void drain_wake(tun_ctx *c)
         ;
 }
 
-static int tun_write_packet(int fd, const void *buf, size_t len)
+static int tun_write(tun_ctx *c, const void *buf, size_t len, uint8_t *header)
 {
+    int fd = c->tun_fd;
+    struct iovec vec[] = {{header, NK_VNET_HEADER}, {(void *)buf, len}};
     for (int tries = 0; tries < 4; tries++) {
-        ssize_t w = write(fd, buf, len);
-        if (w == (ssize_t)len)
+        ssize_t w = c->vnet ? writev(fd, vec, 2) : write(fd, buf, len);
+        if (w == (ssize_t)(len + (c->vnet ? NK_VNET_HEADER : 0)))
             return 0;
         if (w < 0 && errno == EINTR)
             continue;
@@ -165,10 +181,24 @@ static int tun_write_packet(int fd, const void *buf, size_t len)
     return -1;
 }
 
+static int tun_write_packet(tun_ctx *c, const void *buf, size_t len)
+{
+    uint8_t header[NK_VNET_HEADER] = {0};
+    return tun_write(c, buf, len, header);
+}
+
 static uint32_t csum_add(uint32_t sum, const void *data, size_t n)
 {
     const uint8_t *p = (const uint8_t *)data;
-    while (n > 1) {
+    while (n >= 4) {
+        uint32_t word;
+        memcpy(&word, p, sizeof(word)); /* unaligned on MIPS and ARM */
+        word = ntohl(word);
+        sum += (word >> 16) + (word & 0xffffu);
+        p += 4;
+        n -= 4;
+    }
+    if (n > 1) {
         sum += (uint32_t)((p[0] << 8) | p[1]);
         p += 2;
         n -= 2;
@@ -230,8 +260,8 @@ static void udp_reply(udp_flow *f, uint8_t *pkt, size_t iplen, size_t len)
     put16(udp + 6, 0);
     uint16_t check = csum_fold(csum_add(sum, udp, ulen));
     put16(udp + 6, check ? check : 0xffff);
-    __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
-    tun_write_packet(f->ctx->tun_fd, pkt, iplen + ulen);
+    __atomic_store_n(&f->last_activity, monotonic_ms(), __ATOMIC_RELAXED);
+    tun_write_packet(f->ctx, pkt, iplen + ulen);
 }
 
 /* ------------------------------------------------------------------ */
@@ -376,7 +406,7 @@ static void *udp_up_main(void *arg)
                     ssize_t wn = send(dfd, dgram, len, NK_MSG_NOSIGNAL);
                     if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                         break;
-                    __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
+                    __atomic_store_n(&f->last_activity, monotonic_ms(), __ATOMIC_RELAXED);
                 }
                 nk_set_stopped(&f->stop);
                 shutdown(dfd, SHUT_RDWR);
@@ -438,7 +468,7 @@ static void *udp_up_main(void *arg)
             break;
         }
         sent_header = 1;
-        __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
+        __atomic_store_n(&f->last_activity, monotonic_ms(), __ATOMIC_RELAXED);
     }
 
 close_xh:
@@ -489,7 +519,7 @@ static void flow_stop(udp_flow *f)
 
 static void flow_reap(tun_ctx *c)
 {
-    uint32_t now = sys_now();
+    uint32_t now = monotonic_ms();
     for (int i = 0; i < c->max_udp; i++) {
         udp_flow *f = &c->flows[i];
         if (!f->active)
@@ -500,7 +530,8 @@ static void flow_reap(tun_ctx *c)
         }
         uint32_t last = __atomic_load_n(&f->last_activity, __ATOMIC_RELAXED);
         uint32_t timeout = f->dst_port == 53 ? 30000u : 120000u;
-        if (nk_is_stopped(&f->stop) || now - last >= timeout)
+        /* A worker can refresh last_activity after the clock sample. */
+        if (nk_is_stopped(&f->stop) || (int32_t)(now - last) >= (int32_t)timeout)
             flow_signal_stop(f);
     }
 }
@@ -560,7 +591,7 @@ static udp_flow *flow_get(tun_ctx *c, const ip_addr_t *src, const ip_addr_t *dst
     pthread_mutex_init(&f->lock, NULL);
     pthread_cond_init(&f->cond, NULL);
     f->active = 1;
-    __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&f->last_activity, monotonic_ms(), __ATOMIC_RELAXED);
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -594,7 +625,7 @@ static void flow_send(tun_ctx *c, udp_flow *f, const uint8_t *data, size_t len)
         pthread_cond_signal(&f->cond);
     }
     pthread_mutex_unlock(&f->lock);
-    __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&f->last_activity, monotonic_ms(), __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------------------------ */
@@ -623,6 +654,10 @@ static void sess_destroy(tcp_sess *s)
     sess_signal_stop(s);
     if (s->up_started)
         pthread_join(s->up, NULL);
+    if (s->direct_fd >= 0)
+        close(s->direct_fd);
+    if (s->pending)
+        pbuf_free(s->pending);
     pthread_mutex_destroy(&s->lock);
     pthread_cond_destroy(&s->rx_cond);
     pthread_cond_destroy(&s->tx_cond);
@@ -697,30 +732,32 @@ out:
     return NULL;
 }
 
-static void *tcp_direct_down_main(void *arg)
+static int handoff(tcp_sess *s, int fd)
 {
-    tcp_sess *s = (tcp_sess *)arg;
-    uint8_t *tmp = (uint8_t *)malloc(16384);
-    if (!tmp)
-        goto out;
-    while (!nk_is_stopped(&s->stop)) {
-        ssize_t n;
-        do {
-            n = recv(s->direct_fd, tmp, 16384, 0);
-        } while (n < 0 && errno == EINTR);
-        if (n <= 0)
-            break;
-        if (ring_put(s, tmp, (size_t)n) != 0)
-            break;
+    if (fd < 0)
+        return -1;
+    if (nk_set_nonblock(fd, 1)) {
+        close(fd);
+        return -1;
     }
-out:
-    free(tmp);
-    nk_set_stopped(&s->stop);
     pthread_mutex_lock(&s->lock);
-    pthread_cond_broadcast(&s->tx_cond);
+    s->direct_fd = fd;
+    if (s->rx_cap > 16384) {
+        uint8_t *small = realloc(s->rx_ring, 16384);
+        if (small) {
+            s->rx_ring = small;
+            s->rx_cap = 16384;
+        }
+    }
     pthread_mutex_unlock(&s->lock);
+    __atomic_store_n(&s->worker_done, 1, __ATOMIC_RELEASE);
     wake(s->ctx);
-    return NULL;
+    return 0;
+}
+
+static int socket_owned(tcp_sess *s)
+{
+    return __atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE) && s->direct_fd >= 0;
 }
 
 static void *tcp_up_main(void *arg)
@@ -774,71 +811,25 @@ static void *tcp_up_main(void *arg)
             goto done;
         if (action == NK_ROUTE_DIRECT) {
             int dfd = nk_tcp_connect(s->host, s->port, 10000, err, sizeof(err));
-            if (dfd < 0)
-                goto done;
-            nk_set_nodelay(dfd);
-            pthread_mutex_lock(&s->lock);
-            s->direct_fd = dfd;
-            pthread_mutex_unlock(&s->lock);
-            ubuf = (uint8_t *)malloc(16384);
-            if (!ubuf) {
-                pthread_mutex_lock(&s->lock);
-                s->direct_fd = -1;
-                pthread_mutex_unlock(&s->lock);
-                close(dfd);
-                goto done;
-            }
-            pthread_attr_t dattr;
-            pthread_attr_init(&dattr);
-            pthread_attr_setstacksize(&dattr, 96 * 1024);
-            int drc = pthread_create(&s->down, &dattr, tcp_direct_down_main, s);
-            pthread_attr_destroy(&dattr);
-            if (drc == 0) {
-                s->down_started = 1;
-                while (!nk_is_stopped(&s->stop)) {
-                    pthread_mutex_lock(&s->lock);
-                    while (!nk_is_stopped(&s->stop) && s->tx_read == s->tx_write && !s->tx_eof)
-                        pthread_cond_wait(&s->tx_cond, &s->lock);
-                    if (nk_is_stopped(&s->stop)) {
-                        pthread_mutex_unlock(&s->lock);
-                        break;
-                    }
-                    size_t av = s->tx_write - s->tx_read;
-                    if (av == 0 && s->tx_eof) {
-                        pthread_mutex_unlock(&s->lock);
-                        shutdown(dfd, SHUT_WR);
-                        break;
-                    }
-                    size_t n = av < 16384 ? av : 16384;
-                    size_t head = s->tx_read % s->tx_cap;
-                    size_t first = s->tx_cap - head;
-                    if (first > n)
-                        first = n;
-                    memcpy(ubuf, s->tx_ring + head, first);
-                    if (n > first)
-                        memcpy(ubuf + first, s->tx_ring, n - first);
-                    s->tx_read += n;
-                    s->tx_ack_pending += n;
-                    pthread_mutex_unlock(&s->lock);
-                    wake(c);
-                    if (nk_write_all(dfd, ubuf, n) != 0) {
-                        nk_set_stopped(&s->stop);
-                        break;
-                    }
-                }
-                if (nk_is_stopped(&s->stop))
-                    shutdown(dfd, SHUT_RDWR);
-                pthread_join(s->down, NULL);
-                s->down_started = 0;
-            }
-            pthread_mutex_lock(&s->lock);
-            s->direct_fd = -1;
-            pthread_mutex_unlock(&s->lock);
-            close(dfd);
+            if (!handoff(s, dfd))
+                return NULL;
             goto done;
         }
     }
+#ifdef NK_HY2
+    if (c->tls.hy2) {
+        if (!handoff(s, nk_hy2_open(c->tls.hy2, s->host, s->port, 0)))
+            return NULL;
+        goto done;
+    }
+#endif
 
+    if (nk_h2mux_has_pump(c->tls.h2mux)) {
+        int fd = nk_h2mux_socket(c->tls.h2mux, s->host, s->port, err, sizeof(err));
+        if (!handoff(s, fd))
+            return NULL;
+        goto done;
+    }
     nk_link *xh = nk_link_new(c->ob, &c->tls, c->h2);
     if (!xh)
         goto done;
@@ -932,10 +923,98 @@ done:
     return NULL;
 }
 
+/* Release receive credit only after bytes have entered the socket. Before
+ * handoff the sniff/dial worker needs an upload queue. Afterwards retain at
+ * most one pbuf chain under backpressure and let lwIP retry refused data. */
+static void socket_upload(tcp_sess *s)
+{
+    while (s->pending || s->tx_read != s->tx_write) {
+        const uint8_t *data;
+        size_t len;
+        if (s->tx_read != s->tx_write) {
+            /* The worker never consumes the initial, linear queue. */
+            data = s->tx_ring + s->tx_read;
+            len = s->tx_write - s->tx_read;
+        } else {
+            data = (const uint8_t *)s->pending->payload + s->pending_offset;
+            len = s->pending->len - s->pending_offset;
+        }
+        ssize_t n = send(s->direct_fd, data, len, NK_MSG_NOSIGNAL);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            return;
+        if (n <= 0) {
+            nk_set_stopped(&s->stop);
+            return;
+        }
+        s->tx_ack_pending += (size_t)n;
+        if (s->tx_read != s->tx_write) {
+            s->tx_read += (size_t)n;
+        } else {
+            s->pending_offset += (size_t)n;
+            if (s->pending_offset == s->pending->len) {
+                struct pbuf *p = s->pending;
+                s->pending = p->next;
+                p->next = NULL;
+                pbuf_free(p);
+                s->pending_offset = 0;
+            }
+        }
+    }
+    free(s->tx_ring);
+    s->tx_ring = NULL;
+    if (s->tx_eof && !s->write_closed) {
+        shutdown(s->direct_fd, SHUT_WR);
+        s->write_closed = 1;
+    }
+}
+
+static short socket_interest(tcp_sess *s)
+{
+    if (!socket_owned(s) || s->dead || !s->pcb || nk_is_stopped(&s->stop))
+        return 0;
+    short events = s->pending || s->tx_read != s->tx_write ? POLLOUT : 0;
+    if (s->rx_read == s->rx_write && tcp_sndbuf(s->pcb))
+        events |= POLLIN;
+    return events;
+}
+
+static void socket_ready(tcp_sess *s, short events)
+{
+    if (s->dead || !s->pcb)
+        return;
+    if (events & (POLLERR | POLLNVAL)) {
+        nk_set_stopped(&s->stop);
+        return;
+    }
+    if (events & POLLOUT)
+        socket_upload(s);
+    if ((events & (POLLIN | POLLHUP)) && s->rx_write == s->rx_read) {
+        size_t room = tcp_sndbuf(s->pcb);
+        if (!room)
+            return;
+        if (room > 16384)
+            room = 16384;
+        ssize_t n = recv(s->direct_fd, s->rx_ring, room, 0);
+        if (n > 0) {
+            s->rx_read = 0;
+            s->rx_write = (size_t)n;
+        } else if (!n || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            nk_set_stopped(&s->stop);
+        }
+    }
+}
+
 static void sess_drain(tcp_sess *s)
 {
     if (!s->pcb || s->dead)
         return;
+    int owned = socket_owned(s);
+    if (owned && s->up_started) {
+        pthread_join(s->up, NULL);
+        s->up_started = 0;
+    }
+    if (owned && !nk_is_stopped(&s->stop) && (s->tx_ring || s->tx_eof))
+        socket_upload(s);
     size_t rx_drained = 0;
     size_t tx_acked = 0;
     pthread_mutex_lock(&s->lock);
@@ -969,7 +1048,7 @@ static void sess_drain(tcp_sess *s)
         rx_drained += n;
     }
     int close_now = nk_is_stopped(&s->stop) && s->rx_read == s->rx_write;
-    if (rx_drained)
+    if (rx_drained && !owned)
         pthread_cond_broadcast(&s->rx_cond);
     pthread_mutex_unlock(&s->lock);
 
@@ -1022,6 +1101,13 @@ static err_t sess_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err
         pbuf_free(p);
         return err;
     }
+    if (socket_owned(s)) {
+        if (s->pending)
+            return ERR_MEM;
+        s->pending = p;
+        socket_upload(s);
+        return ERR_OK;
+    }
     pthread_mutex_lock(&s->lock);
     size_t used = s->tx_write - s->tx_read;
     size_t space = s->tx_cap - used;
@@ -1072,7 +1158,7 @@ static err_t tcp_accept_cb(void *arg, struct tcp_pcb *pcb, err_t err)
     s->pcb = pcb;
     s->direct_fd = -1;
     s->port = pcb->local_port;
-    s->rx_cap = c->tcp_ring_size;
+    s->rx_cap = c->tls.hy2 ? 16384 : c->tcp_ring_size;
     s->tx_cap = TCP_RING_NORM;
     s->rx_ring = (uint8_t *)malloc(s->rx_cap);
     s->tx_ring = (uint8_t *)malloc(s->tx_cap);
@@ -1134,6 +1220,80 @@ int nk_tun_lwip_accept(struct netif *netif)
 /* netif                                                               */
 /* ------------------------------------------------------------------ */
 
+/* Merge only contiguous data from the same flow and poll iteration.
+ * Control segments, TCP options and changes in ACK/window force a flush. */
+static int flush_tcp(tun_ctx *c)
+{
+    size_t n = c->agg_len;
+    if (!n)
+        return 0;
+    c->agg_len = 0;
+    uint8_t *p = c->aggregate;
+    size_t ip = c->agg_ip;
+    if (n == ip + 20 + c->agg_mss)
+        return tun_write_packet(c, p, n);
+
+    uint8_t header[NK_VNET_HEADER] = {1, ip == 20 ? 1 : 4}; /* NEEDS_CSUM, TCPv4/v6 */
+    uint16_t fields[] = {(uint16_t)(ip + 20), (uint16_t)c->agg_mss, (uint16_t)ip, 16};
+    memcpy(header + 2, fields, sizeof(fields));
+    uint32_t sum = (uint32_t)(n - ip) + IP_PROTO_TCP;
+    if (ip == 20) {
+        put16(p + 2, (uint16_t)n);
+        put16(p + 10, 0);
+        put16(p + 10, csum_fold(csum_add(0, p, ip)));
+        sum = csum_add(sum, p + 12, 8);
+    } else {
+        put16(p + 4, (uint16_t)(n - ip));
+        sum = csum_add(sum, p + 8, 32);
+    }
+    /* CHECKSUM_PARTIAL expects the non-complemented pseudo-header sum. */
+    put16(p + ip + 16, (uint16_t)~csum_fold(sum));
+    int rc = tun_write(c, p, n, header);
+    if (rc < 0) {
+        /* Let TCP retransmit as normal packets on kernels rejecting GSO. */
+        free(c->aggregate);
+        c->aggregate = NULL;
+    }
+    return rc;
+}
+
+static int queue_tcp(tun_ctx *c, const uint8_t *p, size_t n)
+{
+    size_t ip = n && p[0] == 0x45 ? 20 : 40;
+    size_t h = ip + 20;
+    if (n <= h || (ip == 20 ? p[9] != IP_PROTO_TCP : p[0] >> 4 != 6 || p[6] != IP_PROTO_TCP) ||
+        p[ip + 12] != 0x50 || (p[ip + 13] & ~0x08) != 0x10) {
+        if (flush_tcp(c))
+            return -1;
+        return tun_write_packet(c, p, n);
+    }
+    uint8_t *a = c->aggregate;
+    size_t len = c->agg_len, data = n - h;
+    if (len && c->agg_ip == ip && len + data <= 65535 && data <= c->agg_mss &&
+        (len - h) % c->agg_mss == 0 && !(a[ip + 13] & 8) &&
+        !memcmp(a + ip, p + ip, 4) && !memcmp(a + ip + 8, p + ip + 8, 4) &&
+        !memcmp(a + ip + 14, p + ip + 14, 2) &&
+        (ip == 20 ? (!memcmp(a, p, 2) && !memcmp(a + 6, p + 6, 4) && !memcmp(a + 12, p + 12, 8))
+                  : (!memcmp(a, p, 4) && !memcmp(a + 6, p + 6, 34)))) {
+        uint32_t start, seq;
+        memcpy(&start, a + ip + 4, 4);
+        memcpy(&seq, p + ip + 4, 4);
+        if (ntohl(start) + (uint32_t)(len - h) == ntohl(seq)) {
+            a[ip + 13] = p[ip + 13];
+            memcpy(a + len, p + h, data);
+            c->agg_len += data;
+            return 0;
+        }
+    }
+    if (flush_tcp(c))
+        return -1;
+    memcpy(a, p, n);
+    c->agg_len = n;
+    c->agg_ip = ip;
+    c->agg_mss = data;
+    return 0;
+}
+
 static err_t tun_output(struct netif *nif, struct pbuf *p)
 {
     tun_ctx *c = (tun_ctx *)nif->state;
@@ -1145,7 +1305,9 @@ static err_t tun_output(struct netif *nif, struct pbuf *p)
         pbuf_copy_partial(p, buf, p->tot_len, 0);
         packet = buf;
     }
-    return tun_write_packet(c->tun_fd, packet, p->tot_len) < 0 ? ERR_IF : ERR_OK;
+    int rc = c->aggregate && in_batch ? queue_tcp(c, packet, p->tot_len)
+                                     : tun_write_packet(c, packet, p->tot_len);
+    return rc < 0 ? ERR_IF : ERR_OK;
 }
 
 static err_t tun_output4(struct netif *nif, struct pbuf *p, const ip4_addr_t *dst)
@@ -1303,7 +1465,68 @@ static void handle_packet(tun_ctx *c, const uint8_t *pkt, size_t len)
 /* main loop                                                           */
 /* ------------------------------------------------------------------ */
 
-int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
+/* Linux TUN uses the native-endian, 10-byte legacy virtio header.
+ * Split large TCP skbs before lwIP so its normal MTU and window checks
+ * apply to every segment. Input checksum verification is off for TUN. */
+static void handle_vnet(tun_ctx *c, const uint8_t *wire, size_t size)
+{
+    if (size <= NK_VNET_HEADER)
+        return;
+    const uint8_t *pkt = wire + NK_VNET_HEADER;
+    size_t len = size - NK_VNET_HEADER;
+    int type = wire[1] & 0x7f;
+    if (!type) {
+        handle_packet(c, pkt, len);
+        return;
+    }
+    uint16_t mss;
+    memcpy(&mss, wire + 4, sizeof(mss));
+    if (!mss || len > 65535)
+        return;
+    size_t ip;
+    if (type == 1 && len >= 40 && pkt[0] >> 4 == 4 && pkt[9] == IP_PROTO_TCP &&
+        get16(pkt + 2) == len && !(get16(pkt + 6) & 0x3fff)) {
+        ip = (pkt[0] & 15u) * 4;
+        if (ip < 20)
+            return;
+    } else if (type == 4 && len >= 60 && pkt[0] >> 4 == 6 && get16(pkt + 4) == len - 40) {
+        uint8_t proto;
+        ip = ipv6_transport(pkt, len, &proto);
+        if (!ip || proto != IP_PROTO_TCP)
+            return;
+    } else {
+        return;
+    }
+    if (ip + 20 > len || (pkt[ip + 13] & 0x26)) /* SYN/RST/URG */
+        return;
+    size_t hlen = ip + (pkt[ip + 12] >> 4) * 4u;
+    if (hlen < ip + 20 || hlen >= len || hlen + mss > c->netif.mtu)
+        return;
+    uint8_t segment[TUN_MTU];
+    uint32_t seq;
+    memcpy(&seq, pkt + ip + 4, sizeof(seq));
+    memcpy(segment, pkt, hlen);
+    for (size_t pos = hlen; pos < len; pos += mss) {
+        size_t n = len - pos < mss ? len - pos : mss;
+        if (type == 1) {
+            put16(segment + 2, (uint16_t)(hlen + n));
+            put16(segment + 4, (uint16_t)(get16(pkt + 4) + (pos - hlen) / mss));
+        } else {
+            put16(segment + 4, (uint16_t)(hlen + n - 40));
+        }
+        uint32_t next = htonl(ntohl(seq) + (uint32_t)(pos - hlen));
+        memcpy(segment + ip + 4, &next, sizeof(next));
+        segment[ip + 13] = pkt[ip + 13];
+        if (pos + n < len)
+            segment[ip + 13] &= ~0x09; /* FIN/PSH only on last */
+        if (pos != hlen)
+            segment[ip + 13] &= ~0x80; /* CWR only on first */
+        memcpy(segment + hlen, pkt + pos, n);
+        handle_packet(c, segment, hlen + n);
+    }
+}
+
+int nk_tun_run(int tun_fd, int mtu, int vnet, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
                const nk_router *router, const char *tun_tag, volatile int *stop, char *err, size_t errlen)
 {
     if (mtu < 1280 || mtu > TUN_MTU) {
@@ -1321,6 +1544,7 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
     for (int i = 0; i < TUN_MAX_UDP; i++)
         c.flows[i].direct_fd = -1;
     c.tun_fd = tun_fd;
+    c.vnet = vnet;
     c.router = router;
     c.tun_tag = tun_tag;
     c.max_tcp = max_conns < TUN_MAX_TCP ? max_conns : TUN_MAX_TCP;
@@ -1347,6 +1571,14 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
     IP4_ADDR(&mask, 255, 255, 255, 0);
     IP4_ADDR(&gw, 10, 0, 0, 1);
     int rc = -1;
+    size_t capacity = vnet ? NK_VNET_HEADER + 65535 : TUN_MTU + 128;
+    if (vnet)
+        c.aggregate = malloc(65535);
+    uint8_t *pkt = malloc(capacity);
+    if (!pkt) {
+        snprintf(err, errlen, "tun: packet buffer allocation failed");
+        goto cleanup;
+    }
     if (!netif_add(&c.netif, &ip, &mask, &gw, &c, tun_netif_init, ip_input)) {
         snprintf(err, errlen, "tun: cannot initialize lwIP");
         goto cleanup;
@@ -1363,16 +1595,24 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
         snprintf(err, errlen, "tun: supervisor disconnected before startup");
         goto cleanup_netif;
     }
-    NK_LOGI("tun inbound ready (mtu %d)", mtu);
+    NK_LOGI("tun inbound ready (mtu %d, vnet %d)", mtu, vnet);
 
     rc = 0;
-    uint8_t pkt[TUN_MTU + 128];
     uint32_t last_timer = sys_now();
     while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) {
-        struct pollfd pf[] = {
+        struct pollfd pf[3 + TUN_MAX_TCP] = {
             { tun_fd, POLLIN, 0 }, { c.wake_pipe[0], POLLIN, 0 }, { control, 0, 0 }
         };
-        int r = poll(pf, 3, 250);
+        tcp_sess *owners[TUN_MAX_TCP];
+        int nfds = 3;
+        for (tcp_sess *s = c.sessions; s; s = s->next) {
+            short events = socket_interest(s);
+            if (events) {
+                owners[nfds - 3] = s;
+                pf[nfds++] = (struct pollfd){s->direct_fd, events, 0};
+            }
+        }
+        int r = poll(pf, (nfds_t)nfds, 250);
         if (r < 0 && errno == EINTR)
             continue;
         if (r < 0 || (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -1383,11 +1623,19 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
         /* Only monitor hangup/errors. Socket protection owns control reads. */
         if (pf[2].revents)
             break; /* The supervising VPN service went away. */
+        for (int i = 3; i < nfds; ++i)
+            if (pf[i].revents)
+                socket_ready(owners[i - 3], pf[i].revents);
+        batch_now = monotonic_ms();
+        in_batch = 1;
         if (pf[0].revents & POLLIN) {
             for (int i = 0; i < TUN_READ_BATCH; i++) {
-                ssize_t n = read(tun_fd, pkt, sizeof(pkt));
+                ssize_t n = read(tun_fd, pkt, capacity);
                 if (n > 0) {
-                    handle_packet(&c, pkt, (size_t)n);
+                    if (vnet)
+                        handle_vnet(&c, pkt, (size_t)n);
+                    else
+                        handle_packet(&c, pkt, (size_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                     break;
                 } else if (n < 0 && errno == EINTR) {
@@ -1415,6 +1663,9 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
             last_timer = now;
         }
 
+        if (c.agg_len)
+            flush_tcp(&c);
+        in_batch = 0;
         tcp_sess **pp = &c.sessions;
         while (*pp) {
             tcp_sess *s = *pp;
@@ -1430,6 +1681,7 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
         }
     }
 
+    in_batch = 0;
     while (c.sessions) {
         tcp_sess *s = c.sessions;
         c.sessions = s->next;
@@ -1447,6 +1699,8 @@ cleanup_netif:
         tcp_close(c.listener);
     netif_remove(&c.netif);
 cleanup:
+    free(c.aggregate);
+    free(pkt);
     close(c.wake_pipe[0]);
     close(c.wake_pipe[1]);
     return rc;

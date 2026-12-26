@@ -28,7 +28,7 @@ int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls
     c->body_left = -1;
     snprintf(c->host, sizeof(c->host), "%s", host);
 
-    int fd = nk_tcp_connect(host, port, 10000, err, errlen);
+    int fd = nk_tcp_connect_http(host, port, 10000, err, errlen);
     if (fd < 0)
         return -1;
     c->fd = fd;

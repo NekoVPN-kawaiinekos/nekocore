@@ -10,7 +10,8 @@ CC         ?= cc
 PKG_CONFIG ?= pkg-config
 TLS        ?= openssl
 PREFIX     ?= /usr/local
-BUILD      ?= build
+LTO        ?= 0
+BUILD      ?= build$(if $(filter 1,$(LTO)),-lto)
 HARDEN     ?= 1
 NO_PIE     ?= 0
 
@@ -18,6 +19,13 @@ CFLAGS     ?= -O2 -g
 override CFLAGS += -std=c99 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter \
                    -Iinclude -Isrc -Ithird_party/mlkem -Ithird_party/lwip/src/include
 override LDFLAGS += -pthread
+
+ifeq ($(LTO),1)
+ifndef LTO_FLAGS
+LTO_FLAGS := $(if $(findstring clang,$(shell $(CC) --version 2>/dev/null)),-flto=thin,-flto=auto)
+endif
+override CFLAGS += $(LTO_FLAGS)
+endif
 
 ifeq ($(HARDEN),1)
 override CFLAGS += -fstack-protector-strong -Wformat -Wformat-security -ffile-prefix-map=$(CURDIR)=.
@@ -55,7 +63,7 @@ $(error QUIC=1 needs TLS=mbedtls)
 endif
 OUT := $(OUT)-hy2
 Q := $(OUT)/quic
-override CFLAGS += -DNK_HY2 -DPTLS_HAVE_LOG=0 -I$(Q)/ngtcp2/lib/includes -I$(Q)/ngtcp2/crypto/includes -I$(Q)/picotls/include -I$(Q)/nghttp3/lib/includes
+override CFLAGS += -DNK_HY2 -DPTLS_HAVE_LOG=0 -isystem $(Q)/ngtcp2/lib/includes -isystem $(Q)/ngtcp2/crypto/includes -isystem $(Q)/picotls/include -isystem $(Q)/nghttp3/lib/includes
 override LDFLAGS += -Wl,--gc-sections
 LINK_LIBS := $(Q)/libquic.a $(TLS_LIBS) -lm
 else
@@ -74,6 +82,19 @@ TEST_SRC := $(wildcard tests/test_*.c)
 TEST_BIN := $(patsubst tests/%.c,$(OUT)/%,$(TEST_SRC))
 
 all: $(BIN)
+
+# Keep debug and sanitizer choices intact. Only promote size-optimized builds.
+ifneq ($(filter -Os -Oz,$(CFLAGS)),)
+HOT_SRC := src/crypto.c src/x25519.c src/tls13.c src/finalmask.c third_party/lwip/src/core/inet_chksum.c
+$(HOT_SRC:%.c=$(OUT)/%.o): private override CFLAGS += -O2
+endif
+
+.PHONY: bench
+bench: $(OUT)/bench_perf
+	$<
+
+$(OUT)/bench_perf: tests/bench_perf.c $(LIB)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 # Changing lwipopts.h changes the layout of lwIP structs across compilation units.
 $(OBJ) $(OUT)/main.o: src/lwipopts.h
@@ -162,6 +183,18 @@ endif
 integration: $(BIN)
 	python3 tests/tun_integration.py $(BIN)
 
+.PHONY: dns-cache-test
+dns-cache-test: $(OUT)/dns_cache
+	$<
+
+$(OUT)/dns_cache: tests/dns_cache.c $(LIB)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -Wl,--wrap=getaddrinfo,--wrap=clock_gettime $(LINK_LIBS) -o $@
+
+.PHONY: direct-test
+direct-test: $(BIN)
+	python3 tests/direct_integration.py $(BIN)
+	NEKOCORE_POLL=1 NEKOCORE_NO_SPLICE=1 python3 tests/direct_integration.py $(BIN)
+
 .PHONY: reality-test
 reality-test: $(BIN)
 	python3 tests/reality_integration.py $(BIN)
@@ -174,7 +207,7 @@ $(Q)/.ready: scripts/prepare-quic.sh
 	touch $@
 $(Q)/libquic.a: $(Q)/.ready scripts/quic.mk
 	$(MAKE) -f scripts/quic.mk Q="$(Q)" CC="$(CC)" AR="$(AR)" CFLAGS="$(QUIC_CFLAGS)" $@
-$(BIN) $(TEST_BIN) $(OUT)/nekobridge: $(Q)/libquic.a
+$(BIN) $(TEST_BIN) $(OUT)/bench_perf $(OUT)/dns_cache $(OUT)/nekobridge: $(Q)/libquic.a
 
 .PHONY: hy2-test
 hy2-test: $(BIN)

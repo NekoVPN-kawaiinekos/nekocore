@@ -31,6 +31,40 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+/* mbedTLS borrows the array. Preserve every enabled fallback and its order. */
+static pthread_once_t suites_once = PTHREAD_ONCE_INIT;
+static int suites[256];
+
+static void order_suites(void)
+{
+    const int *defaults = mbedtls_ssl_list_ciphersuites();
+    int aes = nk_prefer_aes();
+    int preferred[] = {
+        aes ? MBEDTLS_TLS1_3_AES_128_GCM_SHA256 : MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
+        aes ? MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+            : MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        aes ? MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            : MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    };
+    size_t count = 0;
+    while (defaults[count]) {
+        if (count + 1 >= sizeof(suites) / sizeof(*suites))
+            return;
+        ++count;
+    }
+    memcpy(suites, defaults, count * sizeof(*suites));
+    size_t front = 0;
+    for (size_t i = 0; i < sizeof(preferred) / sizeof(*preferred); ++i) {
+        for (size_t j = front; j < count; ++j) {
+            if (suites[j] == preferred[i]) {
+                memmove(suites + front + 1, suites + front, (j - front) * sizeof(*suites));
+                suites[front++] = preferred[i];
+                break;
+            }
+        }
+    }
+}
+
 struct nk_tls_impl {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
@@ -388,6 +422,9 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         mbed_error(err, errlen, "config_defaults", rc);
         goto fail;
     }
+    pthread_once(&suites_once, order_suites);
+    if (suites[0])
+        mbedtls_ssl_conf_ciphersuites(&t->conf, suites);
     mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, rng);
 #if defined(MBEDTLS_SSL_SESSION_TICKETS)
     mbedtls_ssl_conf_session_tickets(&t->conf, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);

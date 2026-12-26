@@ -62,6 +62,14 @@ struct nk_h2mux_stream {
     int reset;
     int aborted;
     int unlinked;
+
+    /* Only the optional socket pump touches these after publication. */
+    struct nk_h2mux_stream *pump_next;
+    int local;
+    unsigned reply_seen, reply_size;
+    uint8_t *pending;
+    size_t off, left;
+    uint64_t blocked_at;
 };
 
 struct h2mux_conn {
@@ -126,6 +134,11 @@ struct nk_h2mux {
     int stopped;
     int live_conns;
     int live_readers;
+    int notify[2], notified;
+    pthread_t pump;
+    struct pollfd *pollset;
+    unsigned pump_cap, pump_count;
+    nk_h2mux_stream *incoming;
 };
 
 static uint64_t monotonic_ms(void)
@@ -295,6 +308,16 @@ static void conn_unref(h2mux_conn *c)
         conn_destroy(c);
 }
 
+static void signal_pump(nk_h2mux *m)
+{
+    if (m->pollset && !__atomic_exchange_n(&m->notified, 1, __ATOMIC_ACQ_REL)) {
+        ssize_t rc;
+        do {
+            rc = write(m->notify[1], "x", 1);
+        } while (rc < 0 && errno == EINTR);
+    }
+}
+
 static void conn_fail(h2mux_conn *c)
 {
     pthread_mutex_lock(&c->state_lock);
@@ -307,6 +330,7 @@ static void conn_fail(h2mux_conn *c)
     pthread_cond_broadcast(&c->tx_cond);
     int fd = c->fd;
     pthread_mutex_unlock(&c->state_lock);
+    signal_pump(c->mux);
     if (!was_dead && fd >= 0)
         shutdown(fd, SHUT_RDWR);
 }
@@ -671,6 +695,7 @@ static void *reader_main(void *arg)
             break;
         if (process_frame(c, type, flags, sid, frame, len) < 0)
             break;
+        signal_pump(m);
     }
 
 out:
@@ -739,7 +764,7 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         if (m->dial_fn(m->dial_ctx, &fd, &tls, err, errlen) != 0)
             return NULL;
     } else {
-        fd = nk_tcp_connect(m->ob->addr, m->ob->port, 10000, err, errlen);
+        fd = nk_tcp_connect_http(m->ob->addr, m->ob->port, 10000, err, errlen);
         if (fd < 0)
             return NULL;
         struct timeval hs_tv = { 10, 0 };
@@ -1014,6 +1039,8 @@ static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t
 /* public API                                                          */
 /* ------------------------------------------------------------------ */
 
+static void *pump_main(void *arg);
+
 nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns,
                               nk_h2mux_dial_fn dial, void *dial_ctx)
 {
@@ -1083,6 +1110,23 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
     pthread_mutex_init(&m->lock, NULL);
     pthread_cond_init(&m->dial_cond, NULL);
     pthread_cond_init(&m->done_cond, NULL);
+    const char *opt = getenv("NEKOCORE_H2_LOOP");
+    if (!dial && opt && !strcmp(opt, "1") && max_conns > 0 && max_conns <= 65536 &&
+        pipe(m->notify) == 0) {
+        m->pump_cap = (unsigned)max_conns + 64; /* listener and TUN streams */
+        m->pollset = calloc(m->pump_cap + 1, sizeof(*m->pollset));
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, H2MUX_STACK_SIZE);
+        if (!m->pollset || nk_set_nonblock(m->notify[0], 1) || nk_set_nonblock(m->notify[1], 1) ||
+            pthread_create(&m->pump, &attr, pump_main, m)) {
+            close(m->notify[0]);
+            close(m->notify[1]);
+            free(m->pollset);
+            m->pollset = NULL;
+        }
+        pthread_attr_destroy(&attr);
+    }
     return m;
 }
 
@@ -1111,6 +1155,7 @@ void nk_h2mux_stop(nk_h2mux *m)
     for (h2mux_conn *c = m->conns; c; c = c->next)
         conn_fail(c);
     pthread_mutex_unlock(&m->lock);
+    signal_pump(m);
     conn_unref(drop_cur);
 }
 
@@ -1119,10 +1164,17 @@ void nk_h2mux_free(nk_h2mux *m)
     if (!m)
         return;
     nk_h2mux_stop(m);
+    if (m->pollset)
+        pthread_join(m->pump, NULL);
     pthread_mutex_lock(&m->lock);
     while (m->live_conns > 0 || m->live_readers > 0 || m->dialing)
         pthread_cond_wait(&m->done_cond, &m->lock);
     pthread_mutex_unlock(&m->lock);
+    if (m->pollset) {
+        close(m->notify[0]);
+        close(m->notify[1]);
+        free(m->pollset);
+    }
     pthread_cond_destroy(&m->done_cond);
     pthread_cond_destroy(&m->dial_cond);
     pthread_mutex_destroy(&m->lock);
@@ -1281,7 +1333,8 @@ ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len)
     return ret;
 }
 
-int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen)
+static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int single,
+                          char *err, size_t errlen)
 {
     if (!s)
         return -1;
@@ -1293,6 +1346,10 @@ int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, 
         int have_deadline = 0;
         while (!s->aborted && !s->reset && !c->dead &&
                (c->peer_conn_window <= 0 || s->peer_stream_window <= 0)) {
+            if (single) {
+                pthread_mutex_unlock(&c->state_lock);
+                return 0;
+            }
             if (!have_deadline) {
 #if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__)
                 clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1351,10 +1408,17 @@ int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, 
             snprintf(err, errlen, "h2mux: send data failed");
             return -1;
         }
+        if (single)
+            return (ssize_t)n;
         p += n;
         len -= n;
     }
     return 0;
+}
+
+int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen)
+{
+    return (int)write_data(s, data, len, 0, err, errlen);
 }
 
 /* Non-blocking stream cancellation safe to call from the TUN event loop. */
@@ -1450,4 +1514,205 @@ void nk_h2mux_close(nk_h2mux_stream *s)
     free(s->rx_buf);
     free(s);
     conn_unref(c);
+}
+
+/* Bridge many local sockets to the mux with one writer. Never wait on an
+ * individual stream's receive condition or its HTTP/2 flow-control window.
+ * TLS writes retain the connection's existing serialized write path. */
+static short pump_interest(nk_h2mux_stream *s)
+{
+    h2mux_conn *c = s->conn;
+    pthread_mutex_lock(&c->state_lock);
+    int end = c->dead || s->reset || s->remote_eof;
+    int read_ready = (s->headers_done || s->remote_eof) && s->rx_len;
+    int credit = c->peer_conn_window > 0 && s->peer_stream_window > 0;
+    pthread_mutex_unlock(&c->state_lock);
+    if (end && !read_ready && !s->left)
+        return -1;
+    short events = read_ready || s->left ? POLLOUT : 0;
+    if (credit)
+        s->blocked_at = 0;
+    if (!end && !s->blocked_at)
+        events |= POLLIN;
+    if (s->blocked_at && monotonic_ms() - s->blocked_at >= H2MUX_TX_TIMEOUT_SEC * 1000u)
+        return -1;
+    return events;
+}
+
+static int pump_step(nk_h2mux_stream *s, short events)
+{
+    uint8_t buf[16384];
+    if (events & (POLLERR | POLLHUP | POLLNVAL))
+        return -1;
+    if (events & POLLOUT) {
+        const uint8_t *data;
+        size_t len;
+        if (s->left) {
+            data = s->pending + s->off;
+            len = s->left;
+        } else {
+            /* The pump is the only consumer. pollset includes POLLOUT
+             * only when rx_len was positive under state_lock. */
+            ssize_t n = nk_h2mux_read(s, buf, sizeof(buf));
+            if (n <= 0)
+                return -1;
+            data = buf;
+            len = (size_t)n;
+            while (len && s->reply_seen < s->reply_size) {
+                if (!s->reply_seen && *data)
+                    return -1;
+                if (s->reply_seen == 1)
+                    s->reply_size += *data;
+                ++s->reply_seen;
+                ++data;
+                --len;
+            }
+        }
+        if (len) {
+            ssize_t n = send(s->local, data, len, NK_MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    return -1;
+                n = 0;
+            }
+            if (s->left) {
+                s->off += (size_t)n;
+                s->left -= (size_t)n;
+                if (!s->left) {
+                    free(s->pending);
+                    s->pending = NULL;
+                }
+            } else if ((size_t)n < len) {
+                s->off = 0;
+                s->left = len - (size_t)n;
+                s->pending = malloc(s->left);
+                if (!s->pending)
+                    return -1;
+                memcpy(s->pending, data + n, s->left);
+            }
+        }
+    }
+    if (events & POLLIN) {
+        ssize_t n = recv(s->local, buf, sizeof(buf), MSG_PEEK);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            return 0;
+        if (n <= 0)
+            return -1;
+        char err[96];
+        ssize_t sent = write_data(s, buf, (size_t)n, 1, err, sizeof(err));
+        if (sent < 0)
+            return -1;
+        if (!sent)
+            s->blocked_at = monotonic_ms();
+        while (sent > 0) {
+            n = recv(s->local, buf, (size_t)sent, 0);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return -1;
+            sent -= n;
+        }
+    }
+    return 0;
+}
+
+static void pump_release(nk_h2mux *m, nk_h2mux_stream **slot)
+{
+    nk_h2mux_stream *s = *slot;
+    *slot = s->pump_next;
+    close(s->local);
+    free(s->pending);
+    nk_h2mux_close(s);
+    pthread_mutex_lock(&m->lock);
+    --m->pump_count;
+    pthread_mutex_unlock(&m->lock);
+}
+
+static void *pump_main(void *arg)
+{
+    nk_h2mux *m = arg;
+    struct pollfd *pf = m->pollset;
+    nk_h2mux_stream *head = NULL;
+    pf[0] = (struct pollfd){m->notify[0], POLLIN, 0};
+    for (;;) {
+        __atomic_store_n(&m->notified, 0, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&m->lock);
+        while (m->incoming) {
+            nk_h2mux_stream *s = m->incoming;
+            m->incoming = s->pump_next;
+            s->pump_next = head;
+            head = s;
+        }
+        int stop = m->stopped;
+        pthread_mutex_unlock(&m->lock);
+        unsigned count = 1;
+        nk_h2mux_stream **slot = &head;
+        while (*slot) {
+            nk_h2mux_stream *s = *slot;
+            short events = pump_interest(s);
+            if (stop || events < 0) {
+                pump_release(m, slot);
+                continue;
+            }
+            pf[count++] = (struct pollfd){s->local, events, 0};
+            slot = &s->pump_next;
+        }
+        if (stop)
+            return NULL;
+        if (poll(pf, count, 1000) <= 0)
+            continue;
+        if (pf[0].revents) {
+            char tmp[64];
+            while (read(m->notify[0], tmp, sizeof(tmp)) > 0)
+                ;
+        }
+        slot = &head;
+        for (unsigned i = 1; i < count; ++i) {
+            if (pf[i].revents && pump_step(*slot, pf[i].revents))
+                pump_release(m, slot);
+            else
+                slot = &(*slot)->pump_next;
+        }
+    }
+}
+
+int nk_h2mux_has_pump(const nk_h2mux *m)
+{
+    return m && m->pollset;
+}
+
+int nk_h2mux_socket(nk_h2mux *m, const char *host, int port, char *err, size_t errlen)
+{
+    uint8_t uuid[16], hdr[320];
+    if (!nk_h2mux_has_pump(m) || !m->ob->uuid || nk_uuid_parse(m->ob->uuid, uuid))
+        return -1;
+    size_t len = nk_vless_build_request(hdr, sizeof(hdr), uuid, 1, host, port);
+    int pair[2];
+    if (!len || socketpair(AF_UNIX, SOCK_STREAM, 0, pair))
+        return -1;
+    struct timeval limit = {5, 0};
+    setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
+    if (nk_set_nonblock(pair[1], 1) || nk_write_all(pair[0], hdr, len))
+        goto fail;
+    nk_h2mux_stream *s = nk_h2mux_open(m, err, errlen);
+    if (!s)
+        goto fail;
+    pthread_mutex_lock(&m->lock);
+    if (m->stopped || m->pump_count == m->pump_cap) {
+        pthread_mutex_unlock(&m->lock);
+        nk_h2mux_close(s);
+        goto fail;
+    }
+    ++m->pump_count;
+    s->reply_size = 2;
+    s->local = pair[1];
+    s->pump_next = m->incoming;
+    m->incoming = s;
+    pthread_mutex_unlock(&m->lock);
+    signal_pump(m);
+    return pair[0];
+fail:
+    close(pair[0]);
+    close(pair[1]);
+    return -1;
 }

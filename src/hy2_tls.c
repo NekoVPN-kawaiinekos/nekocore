@@ -98,6 +98,10 @@ int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *c
         &ptls_mbedtls_chacha20poly1305sha256, &ptls_mbedtls_aes128gcmsha256,
         &ptls_mbedtls_aes256gcmsha384, NULL
     };
+    static ptls_cipher_suite_t *aes_first[] = {
+        &ptls_mbedtls_aes128gcmsha256, &ptls_mbedtls_chacha20poly1305sha256,
+        &ptls_mbedtls_aes256gcmsha384, NULL
+    };
     t->name = name;
     mbedtls_x509_crt_init(&t->custom);
     if (ca_file && *ca_file) {
@@ -113,7 +117,7 @@ int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *c
     t->ctx.random_bytes = ptls_mbedtls_random_bytes;
     t->ctx.get_time = &ptls_get_time;
     t->ctx.key_exchanges = groups;
-    t->ctx.cipher_suites = suites;
+    t->ctx.cipher_suites = nk_prefer_aes() ? aes_first : suites;
     t->ctx.verify_certificate = &t->verifier;
     if (ngtcp2_crypto_picotls_configure_client_context(&t->ctx))
         return -1;

@@ -345,6 +345,12 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         BIO_set_init(bio, 1);
         SSL_set_bio(t->ssl, bio, bio);
     } else {
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS)
+        /* OpenSSL owns the record sequence, rekeying and userspace fallback. */
+        const char *ktls = getenv("NEKOCORE_KTLS");
+        if (ktls && !strcmp(ktls, "1"))
+            SSL_set_options(t->ssl, SSL_OP_ENABLE_KTLS);
+#endif
         SSL_set_fd(t->ssl, fd);
     }
     int is_ip = cfg->sni && *cfg->sni && nk_ip_is_literal(cfg->sni);

@@ -348,7 +348,7 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
 {
     nk_srv_vless_req req;
     memset(&req, 0, sizeof(req));
-    char err[160] = { 0 };
+    char err[512] = { 0 };
     if (read_vless_header_stream(inb, vs, &req, err, sizeof(err)) != 0) {
         NK_LOGD("[%s] %s", inb->tag ? inb->tag : "in", err);
         return;

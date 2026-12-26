@@ -66,7 +66,6 @@ struct nk_reality {
     size_t rec_len, rec_pos;
     uint8_t rd_buf[MAX_RECORD + 5];
     size_t rd_pos, rd_len;
-    uint8_t wr_plain[16385];
     uint8_t wr_cipher[5 + 16416];
     uint8_t scratch[4096 + 8192];
     uint8_t app[MAX_RECORD];
@@ -366,10 +365,6 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
     while (first || len > 0) {
         first = 0;
         size_t n = len > 16384 ? 16384 : len;
-        uint8_t *inner = t->wr_plain;
-        if (n)
-            memcpy(inner, data, n);
-        inner[n] = type;
         uint8_t *wire = t->wr_cipher;
         wire[1] = 0x03;
         wire[2] = 0x03;
@@ -384,10 +379,10 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
             make_nonce(iv, *seq, nonce);
             (*seq)++;
             size_t clen = 0;
-            int rc = (epoch == EPOCH_AP_C2S && t->c_ap_ctx)
-                         ? nk_aead_ctx_seal(t->c_ap_ctx, nonce, wire, 5, inner, n + 1, wire + 5,
-                                            &clen)
-                         : nk_aead_seal(aead, key, nonce, wire, 5, inner, n + 1, wire + 5, &clen);
+            nk_aead_ctx *ctx = epoch == EPOCH_AP_C2S ? t->c_ap_ctx : nk_aead_ctx_new(aead, key);
+            int rc = nk_aead_ctx_seal_tls13(ctx, nonce, wire, data, n, type, wire + 5, &clen);
+            if (epoch != EPOCH_AP_C2S)
+                nk_aead_ctx_free(ctx);
             if (rc != 0) {
                 snprintf(err, errlen, "reality: encrypt failed");
                 return -1;
@@ -596,8 +591,9 @@ static int build_client_hello(nk_reality *t, const nk_tls_cfg *cfg, uint8_t *out
     w_bytes(&w, zero_sid, 32);
 
     w_u16(&w, 4);
-    w_u16(&w, 0x1303); /* TLS_CHACHA20_POLY1305_SHA256 */
-    w_u16(&w, 0x1301); /* TLS_AES_128_GCM_SHA256 */
+    int aes = nk_prefer_aes();
+    w_u16(&w, aes ? 0x1301 : 0x1303);
+    w_u16(&w, aes ? 0x1303 : 0x1301);
     w_u8(&w, 1);
     w_u8(&w, 0); /* null compression */
 

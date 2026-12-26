@@ -12,6 +12,43 @@
 #include <sys/syscall.h>
 #endif
 
+#if defined(NK_TLS_MBEDTLS)
+#include <mbedtls/build_info.h>
+#endif
+#if defined(__x86_64__)
+#include <cpuid.h>
+#elif defined(__linux__) && (defined(__aarch64__) || defined(__arm__)) && \
+      (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#include <sys/auxv.h>
+#define NK_ARM_AUXV 1
+#endif
+
+int nk_cpu_has_aes_hw(void)
+{
+    /* GCM needs polynomial multiplication as well as accelerated AES. */
+#if defined(__x86_64__) && (!defined(NK_TLS_MBEDTLS) || defined(MBEDTLS_AESNI_C))
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_AES) && (c & bit_PCLMUL);
+#elif defined(NK_ARM_AUXV) && (!defined(NK_TLS_MBEDTLS) || defined(MBEDTLS_AESCE_C))
+#if defined(__aarch64__)
+    const unsigned long flags = getauxval(AT_HWCAP);
+    return (flags & (1ul << 3)) && (flags & (1ul << 4)); /* AES, PMULL */
+#elif defined(AT_HWCAP2)
+    return (getauxval(AT_HWCAP2) & 3ul) == 3ul;
+#else
+    return 0;
+#endif
+#else
+    return 0;
+#endif
+}
+
+int nk_prefer_aes(void)
+{
+    const char *chacha = getenv("NEKOCORE_PREFER_CHACHA");
+    return !(chacha && !strcmp(chacha, "1")) && nk_cpu_has_aes_hw();
+}
+
 static int b64val(unsigned char c)
 {
     if (c >= 'A' && c <= 'Z')

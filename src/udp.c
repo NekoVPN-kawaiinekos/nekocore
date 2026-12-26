@@ -11,6 +11,12 @@
 
 #define UDP_MAX_SESS 16
 #define UDP_ASSEMBLY 8192
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#include <sys/uio.h>
+/* An association can receive full-size 8 KiB messages. Bound its memory
+ * separately from the shared, MTU-sized Hy2 receive batch. */
+#define UDP_BATCH 4
+#endif
 
 typedef struct udp_ctx udp_ctx;
 
@@ -356,6 +362,14 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
     }
     struct sockaddr_storage locked_client;
     int has_locked_client = 0;
+#ifdef UDP_BATCH
+    struct mmsghdr msgs[UDP_BATCH] = {0};
+    struct sockaddr_storage sources[UDP_BATCH] = {0};
+    struct iovec vec[UDP_BATCH];
+    const char *single = getenv("NEKOCORE_UDP_SINGLE");
+    uint8_t *batch = single && !strcmp(single, "1") ? NULL : malloc(UDP_BATCH * UDP_ASSEMBLY);
+    int queued = 0, pos = 0;
+#endif
 
     for (;;) {
         if (c->stop && __atomic_load_n(c->stop, __ATOMIC_ACQUIRE))
@@ -375,7 +389,14 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
         pf[nf].events = POLLIN;
         pf[nf].revents = 0;
         nf++;
-        int r = poll(pf, (nfds_t)nf, 500);
+        int r;
+#ifdef UDP_BATCH
+        if (pos < queued) {
+            pf[udp_idx].revents = POLLIN;
+            r = 1;
+        } else
+#endif
+            r = poll(pf, (nfds_t)nf, 500);
         if (r < 0) {
             if (errno == EINTR)
                 continue;
@@ -394,7 +415,39 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
         if (pf[udp_idx].revents) {
             struct sockaddr_storage src = {0};
             socklen_t sl = sizeof(src);
-            ssize_t n = recvfrom(c->udp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &sl);
+            ssize_t n;
+            const uint8_t *packet = pkt;
+#ifdef UDP_BATCH
+            if (batch && pos == queued) {
+                for (int i = 0; i < UDP_BATCH; ++i) {
+                    vec[i] = (struct iovec){batch + i * UDP_ASSEMBLY, UDP_ASSEMBLY};
+                    msgs[i].msg_hdr.msg_iov = &vec[i];
+                    msgs[i].msg_hdr.msg_iovlen = 1;
+                    msgs[i].msg_hdr.msg_name = &sources[i];
+                    msgs[i].msg_hdr.msg_namelen = sizeof(sources[i]);
+                }
+                int got = recvmmsg(c->udp_fd, msgs, UDP_BATCH, MSG_DONTWAIT, NULL);
+                if (got < 0 && (errno == ENOSYS || errno == EPERM)) {
+                    free(batch);
+                    batch = NULL;
+                } else if (got <= 0) {
+                    continue;
+                } else {
+                    queued = got;
+                    pos = 0;
+                }
+            }
+            if (batch) {
+                int i = pos++;
+                if (msgs[i].msg_hdr.msg_flags & MSG_TRUNC)
+                    continue;
+                packet = vec[i].iov_base;
+                n = msgs[i].msg_len;
+                sl = msgs[i].msg_hdr.msg_namelen;
+                src = sources[i];
+            } else
+#endif
+                n = recvfrom(c->udp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&src, &sl);
             if (n <= 0)
                 continue;
             char host[256];
@@ -404,7 +457,7 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
             if (c->kind == NK_UDP_DNS) {
                 snprintf(host, sizeof(host), "%s", c->fixed_host);
                 port = c->fixed_port;
-                data = pkt;
+                data = packet;
                 dlen = (size_t)n;
             } else {
                 if (!same_ip(&peer, &src)) {
@@ -415,7 +468,7 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
                     NK_LOGW("udp: datagram from unexpected client port");
                     continue;
                 }
-                if (parse_udp_packet(pkt, (size_t)n, host, &port, &data, &dlen) != 0)
+                if (parse_udp_packet(packet, (size_t)n, host, &port, &data, &dlen) != 0)
                     continue;
                 if (!has_locked_client) {
                     locked_client = src;
@@ -446,6 +499,9 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
             }
         }
     }
+#ifdef UDP_BATCH
+    free(batch);
+#endif
     for (int i = 0; i < UDP_MAX_SESS; i++)
         sess_stop(&c->sess[i]);
     (void)err;

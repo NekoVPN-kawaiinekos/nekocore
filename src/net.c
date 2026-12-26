@@ -33,8 +33,10 @@ int nk_set_nodelay(int fd)
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
+#define DNS_CACHE_TTL 60
 typedef struct {
     struct addrinfo *list;
+    unsigned ttl;
     int custom;
 } resolved_addrs;
 
@@ -179,6 +181,14 @@ static int dns_query_server(const char *server_ip, const char *host, int port, i
             break;
         uint16_t rtype = (uint16_t)((resp[off] << 8) | resp[off + 1]);
         uint16_t rclass = (uint16_t)((resp[off + 2] << 8) | resp[off + 3]);
+        /* Cache no longer than any A or CNAME in the response. */
+        if (rclass == 1 && (rtype == 1 || rtype == 5)) {
+            uint32_t ttl;
+            memcpy(&ttl, resp + off + 4, sizeof(ttl));
+            ttl = ntohl(ttl);
+            if (ttl < out->ttl)
+                out->ttl = ttl;
+        }
         uint16_t rdlen = (uint16_t)((resp[off + 8] << 8) | resp[off + 9]);
         off += 10;
         if (off + rdlen > (size_t)got)
@@ -239,6 +249,7 @@ static int resolve(const char *host, int port, resolved_addrs *res, int socktype
                    size_t errlen)
 {
     res->list = NULL;
+    res->ttl = DNS_CACHE_TTL;
     res->custom = 0;
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -385,41 +396,19 @@ static int protect_outbound(int fd)
     return reply == 1 ? 0 : -1;
 }
 
-int nk_udp_connect(const char *host, int port)
-{
-    resolved_addrs res;
-    char err[128];
-    if (resolve(host, port, &res, SOCK_DGRAM, err, sizeof(err)))
-        return -1;
-    int fd = -1;
-    for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, SOCK_DGRAM, 0);
-        if (fd < 0)
-            continue;
-        if (!protect_outbound(fd) && !connect(fd, ai->ai_addr, ai->ai_addrlen) &&
-            !nk_set_nonblock(fd, 1))
-            break;
-        close(fd);
-        fd = -1;
-    }
-    free_resolved(&res);
-    return fd;
-}
-
-/* Small thread-safe DNS cache for outbound server hostnames (60s TTL). */
-#define DNS_CACHE_CAP 8
-#define DNS_CACHE_TTL 60
+/* Keep only successful destinations, with separate TCP/UDP entries. */
+#define DNS_CACHE_CAP 128
 
 typedef struct {
-    char host[256];
-    int port;
-    int socktype;
-    struct sockaddr_storage addr;
+    char *host;
+    int port, socktype;
+    unsigned char addr[sizeof(struct sockaddr_in6)];
     socklen_t addrlen;
-    time_t expires;
+    uint64_t expires, used;
 } dns_entry;
 
 static dns_entry g_dns_cache[DNS_CACHE_CAP];
+static uint64_t g_dns_tick;
 static pthread_mutex_t g_dns_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int parse_literal_addr(const char *host, int port, struct sockaddr_storage *out,
@@ -448,75 +437,116 @@ static int parse_literal_addr(const char *host, int port, struct sockaddr_storag
     return -1;
 }
 
+static dns_entry *dns_find(const char *host, int port, int socktype)
+{
+    for (int i = 0; i < DNS_CACHE_CAP; i++) {
+        dns_entry *e = &g_dns_cache[i];
+        if (e->port == port && e->socktype == socktype && e->host && !strcmp(e->host, host))
+            return e;
+    }
+    return NULL;
+}
+
 static int dns_cache_lookup(const char *host, int port, int socktype, struct sockaddr_storage *out,
                             socklen_t *outlen)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    int found = 0;
     pthread_mutex_lock(&g_dns_lock);
-    for (int i = 0; i < DNS_CACHE_CAP; i++) {
-        dns_entry *e = &g_dns_cache[i];
-        if (e->expires > ts.tv_sec && e->port == port && e->socktype == socktype &&
-            !strcmp(e->host, host)) {
-            *out = e->addr;
-            *outlen = e->addrlen;
-            found = 1;
-            break;
-        }
+    dns_entry *e = dns_find(host, port, socktype);
+    int found = e && e->expires > net_mono_ms();
+    if (found) {
+        memcpy(out, e->addr, e->addrlen);
+        *outlen = e->addrlen;
+        e->used = ++g_dns_tick;
     }
     pthread_mutex_unlock(&g_dns_lock);
     return found ? 0 : -1;
 }
 
 static void dns_cache_store(const char *host, int port, int socktype, const struct sockaddr *addr,
-                            socklen_t addrlen)
+                            socklen_t addrlen, uint64_t expires)
 {
-    if (!host || strlen(host) >= sizeof(g_dns_cache[0].host) || addrlen > sizeof(struct sockaddr_storage))
+    uint64_t now = net_mono_ms();
+    if (expires <= now || strlen(host) > 255 || (size_t)addrlen > sizeof(g_dns_cache[0].addr))
         return;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    char *copy = strdup(host);
+    if (!copy)
+        return;
     pthread_mutex_lock(&g_dns_lock);
-    int slot = 0;
-    time_t oldest = g_dns_cache[0].expires;
-    for (int i = 0; i < DNS_CACHE_CAP; i++) {
-        dns_entry *e = &g_dns_cache[i];
-        if (e->port == port && e->socktype == socktype && !strcmp(e->host, host)) {
-            slot = i;
-            break;
-        }
-        if (e->expires <= ts.tv_sec) {
-            slot = i;
-            break;
-        }
-        if (e->expires < oldest) {
-            oldest = e->expires;
-            slot = i;
+    dns_entry *e = dns_find(host, port, socktype);
+    if (!e) {
+        e = g_dns_cache;
+        for (int i = 0; i < DNS_CACHE_CAP; ++i) {
+            dns_entry *slot = &g_dns_cache[i];
+            if (slot->expires <= now) {
+                e = slot;
+                break;
+            }
+            if (slot->used < e->used)
+                e = slot;
         }
     }
-    dns_entry *e = &g_dns_cache[slot];
-    snprintf(e->host, sizeof(e->host), "%s", host);
+    free(e->host);
+    e->host = copy;
     e->port = port;
     e->socktype = socktype;
-    memcpy(&e->addr, addr, addrlen);
+    memcpy(e->addr, addr, addrlen);
     e->addrlen = addrlen;
-    e->expires = ts.tv_sec + DNS_CACHE_TTL;
+    e->expires = expires;
+    e->used = ++g_dns_tick;
     pthread_mutex_unlock(&g_dns_lock);
 }
 
 static void dns_cache_invalidate(const char *host, int port, int socktype)
 {
     pthread_mutex_lock(&g_dns_lock);
-    for (int i = 0; i < DNS_CACHE_CAP; i++) {
-        dns_entry *e = &g_dns_cache[i];
-        if (e->port == port && e->socktype == socktype && !strcmp(e->host, host))
-            e->expires = 0;
-    }
+    dns_entry *e = dns_find(host, port, socktype);
+    if (e)
+        e->expires = 0;
     pthread_mutex_unlock(&g_dns_lock);
 }
 
+static int udp_connect_addr(const struct sockaddr *addr, socklen_t len)
+{
+    int fd = socket(addr->sa_family, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    if (!protect_outbound(fd) && !connect(fd, addr, len) && !nk_set_nonblock(fd, 1))
+        return fd;
+    close(fd);
+    return -1;
+}
+
+int nk_udp_connect(const char *host, int port)
+{
+    struct sockaddr_storage ss;
+    socklen_t len;
+    if (!parse_literal_addr(host, port, &ss, &len))
+        return udp_connect_addr((struct sockaddr *)&ss, len);
+    if (!dns_cache_lookup(host, port, SOCK_DGRAM, &ss, &len)) {
+        int fd = udp_connect_addr((struct sockaddr *)&ss, len);
+        if (fd >= 0)
+            return fd;
+        dns_cache_invalidate(host, port, SOCK_DGRAM);
+    }
+    resolved_addrs res;
+    char err[128];
+    if (resolve(host, port, &res, SOCK_DGRAM, err, sizeof(err)))
+        return -1;
+    uint64_t expires = net_mono_ms() + res.ttl * 1000u;
+    int fd = -1;
+    for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
+        fd = udp_connect_addr(ai->ai_addr, ai->ai_addrlen);
+        if (fd >= 0) {
+            dns_cache_store(host, port, SOCK_DGRAM, ai->ai_addr, ai->ai_addrlen, expires);
+            break;
+        }
+    }
+    free_resolved(&res);
+    return fd;
+}
+
 static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int timeout_ms,
-                            int *last_errno)
+                            int *last_errno, int fastopen)
 {
     int fd = socket(addr->sa_family, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -533,6 +563,11 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
         close(fd);
         return -1;
     }
+#if defined(__linux__) && defined(TCP_FASTOPEN_CONNECT)
+    /* Only clients guaranteed to write first may defer SYN until send. */
+    if (fastopen)
+        setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &fastopen, sizeof(fastopen));
+#endif
     int rc = connect(fd, addr, addrlen);
     if (rc == 0) {
         if (nk_set_nonblock(fd, 0) != 0) {
@@ -586,14 +621,15 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
     return -1;
 }
 
-int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen)
+static int tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen,
+                       int fastopen)
 {
     int last_errno = 0;
     struct sockaddr_storage ss;
     socklen_t slen = 0;
 
     if (parse_literal_addr(host, port, &ss, &slen) == 0) {
-        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno);
+        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno, fastopen);
         if (fd >= 0) {
             nk_set_nodelay(fd);
             return fd;
@@ -603,7 +639,7 @@ int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t
     }
 
     if (dns_cache_lookup(host, port, SOCK_STREAM, &ss, &slen) == 0) {
-        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno);
+        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno, fastopen);
         if (fd >= 0) {
             nk_set_nodelay(fd);
             return fd;
@@ -619,11 +655,12 @@ int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t
     if (resolve(host, port, &res, SOCK_STREAM, err, errlen) != 0)
         return -1;
 
+    uint64_t expires = net_mono_ms() + res.ttl * 1000u;
     int fd = -1;
     for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
-        fd = tcp_connect_addr(ai->ai_addr, ai->ai_addrlen, timeout_ms, &last_errno);
+        fd = tcp_connect_addr(ai->ai_addr, ai->ai_addrlen, timeout_ms, &last_errno, fastopen);
         if (fd >= 0) {
-            dns_cache_store(host, port, SOCK_STREAM, ai->ai_addr, ai->ai_addrlen);
+            dns_cache_store(host, port, SOCK_STREAM, ai->ai_addr, ai->ai_addrlen, expires);
             break;
         }
         if (fd == -2) {
@@ -637,6 +674,17 @@ int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t
     else
         nk_set_nodelay(fd);
     return fd;
+}
+
+int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen)
+{
+    return tcp_connect(host, port, timeout_ms, err, errlen, 0);
+}
+
+int nk_tcp_connect_http(const char *host, int port, int timeout_ms, char *err, size_t errlen)
+{
+    const char *opt = getenv("NEKOCORE_TFO");
+    return tcp_connect(host, port, timeout_ms, err, errlen, opt && !strcmp(opt, "1"));
 }
 
 int nk_write_all(int fd, const void *buf, size_t len)

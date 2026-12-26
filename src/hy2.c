@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,7 +24,14 @@
 #define QUIC_MAX_PKT 1500
 #define QUIC_TX_MTU 1350
 #define DGRAM_SIZE 1100
-#define IO_BATCH 256
+#define WIRE_SIZE 2048
+#define BATCH_MAX 32
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+#define NK_MMSG 1
+/* Linux UAPI values also work with pre-GSO musl headers. */
+#define NK_UDP_SEGMENT 103
+#define NK_UDP_GRO 104
+#endif
 
 typedef struct {
     int fd, udp;
@@ -73,6 +81,7 @@ typedef struct {
     size_t ctrl_sent, req_len, req_sent, resp_len;
     unsigned cursor;
     int more_io;
+    int gro;
 } session;
 
 struct nk_hy2 {
@@ -90,6 +99,10 @@ struct nk_hy2 {
     session s;
     uint32_t next_udp;
     flow slots[FLOW_COUNT];
+    unsigned batch, budget;
+    int no_mmsg, no_gso;
+    /* RX and TX run sequentially on the connection owner thread. */
+    uint8_t wire[];
 };
 
 static uint64_t now(void)
@@ -306,6 +319,13 @@ static int start(nk_hy2 *c)
     setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
     setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
     socklen_t local = sizeof(s->local), remote = sizeof(s->remote);
+#ifdef NK_MMSG
+    const char *gro = getenv("NEKOCORE_UDP_GRO");
+    if (c->batch == BATCH_MAX && !c->mask && gro && !strcmp(gro, "1")) {
+        int one = 1;
+        s->gro = !setsockopt(s->fd, IPPROTO_UDP, NK_UDP_GRO, &one, sizeof(one));
+    }
+#endif
     if (getsockname(s->fd, (struct sockaddr *)&s->local, &local) ||
         getpeername(s->fd, (struct sockaddr *)&s->remote, &remote))
         return -1;
@@ -436,38 +456,116 @@ static int accept_flow(nk_hy2 *c, const request *req)
     return 0;
 }
 
-static int receive_packets(nk_hy2 *c)
+static int read_packet(nk_hy2 *c, const uint8_t *wire, size_t n, uint64_t ts)
 {
     session *s = &c->s;
+    uint8_t pkt[WIRE_SIZE];
+    if (!n || n > WIRE_SIZE)
+        return 0;
+    if (c->mask) {
+        ssize_t dec = nk_udpmask_decode(c->mask, wire, n, pkt, sizeof(pkt));
+        if (dec <= 0)
+            return 0;
+        wire = pkt;
+        n = (size_t)dec;
+    }
+    ngtcp2_pkt_info pi = { 0 };
+    int rc = ngtcp2_conn_read_pkt(s->conn, &s->path, &pi, wire, n, ts);
+    if (rc) {
+        NK_LOGW("hy2: QUIC receive %s (TLS alert %u)", ngtcp2_strerror(rc),
+                (unsigned)ngtcp2_conn_get_tls_alert(s->conn));
+        return -1;
+    }
+    return 0;
+}
+
+#ifdef NK_MMSG
+/* A GRO receive may span 64 KiB. Reuse the entire normal batch buffer. */
+static int receive_gro(nk_hy2 *c, uint64_t ts)
+{
+    union { struct cmsghdr align; uint8_t bytes[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec vec = {c->wire, WIRE_SIZE * BATCH_MAX};
+    struct msghdr m = {0};
+    m.msg_iov = &vec;
+    m.msg_iovlen = 1;
+    m.msg_control = control.bytes;
+    m.msg_controllen = sizeof(control.bytes);
+    ssize_t n = recvmsg(c->s.fd, &m, MSG_DONTWAIT);
+    if (n < 0)
+        return -1;
+    if (!n || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+        return 1;
+    int size = (int)n;
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        if (h->cmsg_level == IPPROTO_UDP && h->cmsg_type == NK_UDP_GRO &&
+            h->cmsg_len >= CMSG_LEN(sizeof(size)))
+            memcpy(&size, CMSG_DATA(h), sizeof(size));
+    }
+    if (size <= 0 || size > WIRE_SIZE)
+        return 1;
+    for (int i = 0; i < n; i += size)
+        if (read_packet(c, c->wire + i, n - i < size ? n - i : size, ts))
+            return -2;
+    return ((int)n + size - 1) / size;
+}
+#endif
+
+static int receive_packets(nk_hy2 *c)
+{
     uint64_t ts = now();
-    for (int i = 0; i < IO_BATCH; ++i) {
-        uint8_t wire[2048], pkt[2048];
-        ssize_t n = recv(s->fd, wire, sizeof(wire), 0);
-        if (n < 0) {
-            /* An asynchronous ICMP Packet Too Big can refer to an older
-             * packet. Let QUIC's loss timer retry within the handshake limit. */
-            if (errno == EMSGSIZE)
-                continue;
-            return errno == EAGAIN || errno == EINTR ? 0 : -1;
-        }
-        const uint8_t *payload = wire;
-        size_t plen = (size_t)n;
-        if (c->mask) {
-            ssize_t dec = nk_udpmask_decode(c->mask, wire, (size_t)n, pkt, sizeof(pkt));
-            if (dec <= 0)
-                continue;
-            payload = pkt;
-            plen = (size_t)dec;
-        }
-        ngtcp2_pkt_info pi = { 0 };
-        int rc = ngtcp2_conn_read_pkt(s->conn, &s->path, &pi, payload, plen, ts);
-        if (rc) {
-            NK_LOGW("hy2: QUIC receive %s (TLS alert %u)", ngtcp2_strerror(rc),
-                    (unsigned)ngtcp2_conn_get_tls_alert(s->conn));
-            return -1;
+#ifdef NK_MMSG
+    struct mmsghdr msgs[BATCH_MAX] = {0};
+    struct iovec vec[BATCH_MAX];
+    if (!c->no_mmsg && !c->s.gro) {
+        for (unsigned i = 0; i < c->batch; ++i) {
+            vec[i] = (struct iovec){c->wire + i * WIRE_SIZE, WIRE_SIZE};
+            msgs[i].msg_hdr.msg_iov = &vec[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
         }
     }
-    s->more_io = 1;
+#endif
+    for (unsigned seen = 0; seen < c->budget;) {
+#ifdef NK_MMSG
+        if (c->s.gro) {
+            int n = receive_gro(c, ts);
+            if (n == -2)
+                return -1;
+            if (n > 0) {
+                seen += (unsigned)n;
+                continue;
+            }
+        } else if (!c->no_mmsg) {
+            int n = recvmmsg(c->s.fd, msgs, c->batch, MSG_DONTWAIT, NULL);
+            if (n >= 0) {
+                for (int i = 0; i < n; i++)
+                    if (!(msgs[i].msg_hdr.msg_flags & MSG_TRUNC) &&
+                        read_packet(c, vec[i].iov_base, msgs[i].msg_len, ts))
+                        return -1;
+                if ((unsigned)n < c->batch)
+                    return 0;
+                seen += (unsigned)n;
+                continue;
+            }
+            if (errno == ENOSYS || errno == EPERM) {
+                c->no_mmsg = 1;
+                continue;
+            }
+        } else
+#endif
+        {
+            ssize_t n = recv(c->s.fd, c->wire, WIRE_SIZE, 0);
+            if (n >= 0) {
+                if (read_packet(c, c->wire, (size_t)n, ts))
+                    return -1;
+                ++seen;
+                continue;
+            }
+        }
+        if (errno != EMSGSIZE)
+            return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+        ++seen;
+    }
+    c->s.more_io = 1;
     return 0;
 }
 
@@ -580,6 +678,61 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, size_t cap, uint64_t ts
     return ngtcp2_conn_write_pkt(conn, NULL, NULL, pkt, cap, ts);
 }
 
+static int flush_packets(nk_hy2 *c, struct iovec *vec, unsigned count)
+{
+#ifdef NK_MMSG
+    struct mmsghdr msgs[BATCH_MAX] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        msgs[i].msg_hdr.msg_iov = &vec[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+#endif
+    for (unsigned i = 0; i < count;) {
+#ifdef NK_MMSG
+        if (!c->no_gso && i + 1 < count && vec[i].iov_len == vec[i + 1].iov_len) {
+            unsigned end = i + 2;
+            while (end < count && vec[end].iov_len == vec[i].iov_len)
+                ++end;
+            uint16_t size = (uint16_t)vec[i].iov_len;
+            union { struct cmsghdr align; uint8_t bytes[CMSG_SPACE(sizeof(size))]; } ctrl = {0};
+            struct msghdr m = {0};
+            m.msg_iov = &vec[i];
+            m.msg_iovlen = end - i;
+            m.msg_control = ctrl.bytes;
+            m.msg_controllen = sizeof(ctrl.bytes);
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            h->cmsg_level = IPPROTO_UDP;
+            h->cmsg_type = NK_UDP_SEGMENT;
+            h->cmsg_len = CMSG_LEN(sizeof(size));
+            memcpy(CMSG_DATA(h), &size, sizeof(size));
+            if (sendmsg(c->s.fd, &m, NK_MSG_NOSIGNAL) >= 0) {
+                i = end;
+                continue;
+            }
+            if (errno == EINVAL || errno == ENOPROTOOPT || errno == EOPNOTSUPP || errno == EIO)
+                c->no_gso = 1;
+        }
+        if (!c->no_mmsg && count - i > 1) {
+            int n = sendmmsg(c->s.fd, msgs + i, count - i, NK_MSG_NOSIGNAL);
+            if (n > 0) {
+                i += (unsigned)n;
+                continue;
+            }
+            if (errno == ENOSYS || errno == EPERM)
+                c->no_mmsg = 1;
+        }
+#endif
+        /* Preserve the original transient-loss semantics for ngtcp2. */
+        ssize_t n = send(c->s.fd, vec[i].iov_base, vec[i].iov_len, NK_MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EMSGSIZE && errno != ENOBUFS)
+            return -1;
+        ++i;
+    }
+    return 0;
+}
+
 static int transmit(nk_hy2 *c)
 {
     uint64_t ts = now();
@@ -588,29 +741,33 @@ static int transmit(nk_hy2 *c)
     size_t limit = QUIC_MAX_PKT > mask_oh ? QUIC_MAX_PKT - mask_oh : QUIC_TX_MTU;
     if (max_pkt > limit || !max_pkt)
         max_pkt = QUIC_TX_MTU > mask_oh + 1200 ? QUIC_TX_MTU - mask_oh : 1200;
-    int sent = 0;
-    for (; sent < IO_BATCH; ++sent) {
-        uint8_t pkt[QUIC_MAX_PKT], wire[2048];
-        ngtcp2_ssize n = next_packet(c, pkt, max_pkt, ts);
+    struct iovec vec[BATCH_MAX];
+    unsigned count = 0, sent = 0;
+    for (; sent < c->budget; ++sent) {
+        uint8_t pkt[QUIC_MAX_PKT];
+        uint8_t *wire = c->wire + count * WIRE_SIZE;
+        ngtcp2_ssize n = next_packet(c, c->mask ? pkt : wire, max_pkt, ts);
         if (n < 0) {
             NK_LOGW("hy2: QUIC send %s", ngtcp2_strerror((int)n));
             return -1;
         }
         if (!n)
             break;
-        const uint8_t *out = pkt;
-        ssize_t outlen = (ssize_t)n;
         if (c->mask) {
-            outlen = nk_udpmask_encode(c->mask, pkt, (size_t)n, wire, sizeof(wire));
-            if (outlen <= 0)
+            n = nk_udpmask_encode(c->mask, pkt, (size_t)n, wire, WIRE_SIZE);
+            if (n <= 0)
                 return -1;
-            out = wire;
         }
-        if (send(c->s.fd, out, (size_t)outlen, NK_MSG_NOSIGNAL) != outlen && errno != EAGAIN &&
-            errno != EWOULDBLOCK && errno != EINTR && errno != EMSGSIZE && errno != ENOBUFS)
-            return -1;
+        vec[count++] = (struct iovec){wire, (size_t)n};
+        if (count == c->batch) {
+            if (flush_packets(c, vec, count))
+                return -1;
+            count = 0;
+        }
     }
-    if (sent == IO_BATCH)
+    if (count && flush_packets(c, vec, count))
+        return -1;
+    if (sent == c->budget)
         c->s.more_io = 1;
     ngtcp2_conn_update_pkt_tx_time(c->s.conn, ts);
     return 0;
@@ -759,7 +916,10 @@ static void *worker(void *arg)
 
 nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
 {
-    nk_hy2 *c = calloc(1, sizeof(*c));
+    int low_mem = max_conns > 0 && max_conns <= 16;
+    const char *single = getenv("NEKOCORE_UDP_SINGLE");
+    unsigned batch = single && !strcmp(single, "1") ? 1 : low_mem ? 8 : BATCH_MAX;
+    nk_hy2 *c = calloc(1, sizeof(*c) + batch * WIRE_SIZE);
     if (!c)
         return NULL;
     c->ob = ob;
@@ -771,7 +931,10 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
             return NULL;
         }
     }
-    int low_mem = max_conns > 0 && max_conns <= 16;
+    c->batch = batch;
+    c->budget = low_mem ? 64 : 256;
+    c->no_mmsg = batch == 1;
+    c->no_gso = c->mask != NULL || batch == 1;
     c->rx_window = low_mem ? LOW_WINDOW : NORM_RX_WINDOW;
     c->tx_window = low_mem ? INIT_RX_BUF : NORM_TX_WINDOW;
     c->conn_window = low_mem ? (512 * 1024) : (8 * 1024 * 1024);

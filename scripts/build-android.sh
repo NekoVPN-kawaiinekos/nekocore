@@ -105,6 +105,13 @@ else
 fi
 JOBS=$(nproc 2>/dev/null || echo 4)
 
+FLAGS+=" -fomit-frame-pointer"
+BUILD=$BUILD-perf
+if [[ ${LTO:-0} == 1 ]]; then
+    BUILD=$BUILD-lto
+    FLAGS+=" -flto"
+fi
+mkdir -p "$BUILD"
 SRC=$BUILD/mbedtls-$MBEDTLS_VERSION
 if [ ! -d "$SRC" ]; then
     echo "== fetching mbedTLS $MBEDTLS_VERSION"
@@ -125,7 +132,7 @@ if [ ! -f "$SRC/library/libmbedtls.a" ]; then
         done
     fi
     echo "== building mbedTLS for $ABI"
-    make -C "$SRC" -j"$JOBS" lib \
+    make -C "$SRC/library" -f Makefile -f "$HERE/scripts/mbedcrypto.mk" -j"$JOBS" \
         CC="$CC" AR="$AR" RANLIB="$RANLIB" \
         CFLAGS="$FLAGS -std=gnu99 -fPIC -D_GNU_SOURCE $THREAD_FLAGS"
 fi
@@ -168,7 +175,7 @@ if [[ ${NEKOCORE_ANDROID_BRIDGE:-0} == 1 ]]; then
     TARGET=$OUT/$binary
 fi
 echo "== building ${TARGET##*/} for $ABI"
-make -C "$HERE" -j"$JOBS" "$goal" QUIC="$quic" TLS=mbedtls BUILD="$NK_BUILD" \
+make -C "$HERE" -j"$JOBS" "$goal" QUIC="$quic" TLS=mbedtls LTO=0 BUILD="$NK_BUILD" \
     NO_PIE="$NO_PIE_FLAG" PKG_CONFIG=false \
     CC="$CC" AR="$AR" \
     TLS_CFLAGS="-I$SRC/include" \

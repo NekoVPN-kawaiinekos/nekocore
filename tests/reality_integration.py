@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise REALITY stream-one against a local Xray process. All sockets use loopback."""
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -30,6 +31,8 @@ class Target(socketserver.BaseRequestHandler):
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(8)
+        if os.getenv("NK_BENCH_MIB"):
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         while data := self.request.recv(16384):
             self.request.sendall(data)
 
@@ -69,6 +72,44 @@ def transfer(client, http_port, echo_port):
             reply = reader.read(size)
             assert reply == body, (len(reply), size)
         reader.close()
+
+
+def bench_streams(proc, port, dest, label):
+    """Optional loopback throughput over established, multiplexed streams."""
+    mib = int(os.getenv("NK_BENCH_MIB", "0"))
+    if mib <= 0:
+        return
+    with contextlib.ExitStack() as stack:
+        streams = []
+        for _ in range(4):
+            sock = stack.enter_context(connect(proc, port))
+            sock.sendall(f"CONNECT {LOCAL}:{dest} HTTP/1.1\r\n\r\n".encode())
+            reader = stack.enter_context(sock.makefile("rb"))
+            assert reader.readline().startswith(b"HTTP/1.1 200 ")
+            assert reader.readline() == b"\r\n"
+            sock.sendall(b"x")
+            assert reader.read(1) == b"x"
+            streams.append((sock, reader, os.urandom(65536)))
+
+        def send(stream):
+            sock, _, data = stream
+            for _ in range(mib * 16):
+                sock.sendall(data)
+
+        def receive(stream):
+            _, reader, data = stream
+            for _ in range(mib * 16):
+                assert reader.read(len(data)) == data
+
+        # Keep both directions busy without a round trip per block.
+        with concurrent.futures.ThreadPoolExecutor(2 * len(streams)) as pool:
+            start = time.perf_counter()
+            jobs = [pool.submit(fn, stream) for stream in streams for fn in (receive, send)]
+            for job in jobs:
+                job.result()
+            elapsed = time.perf_counter() - start
+        print(f"{label} 4 streams, {8*mib} MiB in {elapsed:.3f}s "
+              f"({8*mib/elapsed:.1f} MiB/s, upload + echo)", flush=True)
 
 
 def run(binary, xray, path):
@@ -127,6 +168,7 @@ def run(binary, xray, path):
                     for t in threads:
                         t.join()
                     assert not errs, errs
+                    bench_streams(client, http_port, echo.server_address[1], f"REALITY {mode}")
             print("reality_integration ok")
 
 

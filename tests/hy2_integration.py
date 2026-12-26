@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-from reality_integration import Echo, LOCAL, connect, process, transfer
+from reality_integration import Echo, LOCAL, bench_streams, connect, process, transfer
 
 
 def wait_udp(peer, port):
@@ -109,6 +109,7 @@ def run(binary, path):
                             jobs.append(pool.submit(udp_transfer, proc, socks, udp.server_address[1]))
                             for job in jobs:
                                 job.result()
+                        bench_streams(proc, http, tcp.server_address[1], "Hy2")
                         # Shutdown must release both idle local sockets and
                         # active streams before destroying their shared QUIC state.
                         with connect(proc, http) as active, connect(proc, socks) as idle:

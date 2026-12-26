@@ -703,8 +703,8 @@ static void test_tun_mtu_guard(void)
     volatile int stop = 1;
     char err[128];
 
-    REQUIRE(nk_tun_run(-1, 2000, -1, 1, &ob, &tls, 0, NULL, NULL, &stop, err, sizeof(err)) < 0);
-    REQUIRE(nk_tun_run(-1, 500, -1, 1, &ob, &tls, 0, NULL, NULL, &stop, err, sizeof(err)) < 0);
+    REQUIRE(nk_tun_run(-1, 2000, 0, -1, 1, &ob, &tls, 0, NULL, NULL, &stop, err, sizeof(err)) < 0);
+    REQUIRE(nk_tun_run(-1, 500, 0, -1, 1, &ob, &tls, 0, NULL, NULL, &stop, err, sizeof(err)) < 0);
 }
 
 int main(void)

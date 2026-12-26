@@ -133,6 +133,20 @@ int main(void)
             ct[5] ^= 0x80;
             CHECK(nk_aead_ctx_open(ctx, nonce, (const uint8_t *)"aad", 3, ct, clen, back,
                                    &plen) != 0);
+            static const size_t sizes[] = {0, 1, 15, 16, 17, 63, 64, 65, 1350, 16383, 16384};
+            static uint8_t input[16385], ref[16401], wire[16401];
+            for (size_t j = 0; j < sizeof(sizes) / sizeof(*sizes); ++j) {
+                size_t n = sizes[j], expected = 0;
+                uint8_t hdr[5] = {23, 3, 3, (uint8_t)((n + 17) >> 8), (uint8_t)(n + 17)};
+                uint8_t iv[12] = {0};
+                iv[11] = (uint8_t)(j + 1);
+                memset(input, 0x5c, n);
+                input[n] = j % 2 ? 22 : 23;
+                CHECK(!nk_aead_seal(algs[i], key, iv, hdr, 5, input, n + 1, ref, &expected));
+                CHECK(!nk_aead_ctx_seal_tls13(ctx, iv, hdr, input, n, input[n], wire, &clen));
+                CHECK(clen == n + 17 && expected == clen && !memcmp(ref, wire, clen));
+            }
+            CHECK(nk_aead_ctx_seal_tls13(ctx, nonce, input, input, 16385, 23, wire, &clen) < 0);
             nk_aead_ctx_free(ctx);
         }
     }

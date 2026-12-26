@@ -5,12 +5,12 @@
 #
 #   scripts/build-router-musl.sh <arch> <output-dir>
 #
-# Supported <arch>: mipsel, mips, armv7, aarch64, x86_64
+# Supported <arch>: mipsel, mips, armv7, armv7-neon, aarch64, aarch64-crypto, x86_64
 # Uses `zig cc` (set ZIG=/path/to/zig or put zig on PATH) with mbedTLS 3.6.8
 # and optional Hysteria 2 QUIC (NEKOCORE_MUSL_QUIC=1, default 1).
 set -euo pipefail
 
-ARCH=${1:?usage: build-router-musl.sh <mipsel|mips|armv7|aarch64|x86_64> <output-dir>}
+ARCH=${1:?usage: build-router-musl.sh <mipsel|mips|armv7|armv7-neon|aarch64|aarch64-crypto|x86_64> <output-dir>}
 OUT=${2:?}
 ZIG=${ZIG:-zig}
 if ! command -v "$ZIG" >/dev/null 2>&1 && [[ ! -x "$ZIG" ]]; then
@@ -42,6 +42,15 @@ case $ARCH in
         ZIG_TARGET="arm-linux-musleabihf"
         CPU_FLAGS="-mcpu=generic+v7a+vfp3d16-d32-neon -mthumb"
         ;;
+    armv7-neon)
+        ZIG_TARGET="arm-linux-musleabihf"
+        CPU_FLAGS="-mcpu=generic+v7a+neon -mthumb"
+        ;;
+    aarch64-crypto)
+        ZIG_TARGET="aarch64-linux-musl"
+        # mbedTLS 3.6.8 enables MBEDTLS_AESCE_C in its default config.
+        CPU_FLAGS="-mcpu=generic+crypto"
+        ;;
     aarch64)
         ZIG_TARGET="aarch64-linux-musl"
         CPU_FLAGS=""
@@ -51,7 +60,7 @@ case $ARCH in
         CPU_FLAGS=""
         ;;
     *)
-        echo "Unsupported arch '$ARCH' (use mipsel, mips, armv7, aarch64, x86_64)" >&2
+        echo "Unsupported arch '$ARCH' (use mipsel, mips, armv7, armv7-neon, aarch64, aarch64-crypto, x86_64)" >&2
         exit 1
         ;;
 esac
@@ -80,6 +89,13 @@ FLAGS="-Os -ffunction-sections -fdata-sections -Wno-date-time"
 LINK_FLAGS="-static -Wl,--gc-sections,-s"
 JOBS=$(nproc 2>/dev/null || echo 4)
 
+FLAGS+=" -fomit-frame-pointer"
+BUILD=$BUILD-perf
+if [[ ${LTO:-0} == 1 ]]; then
+    BUILD=$BUILD-lto
+    FLAGS+=" -flto=thin"
+fi
+mkdir -p "$BUILD"
 SRC=$BUILD/mbedtls-$MBEDTLS_VERSION
 if [ ! -d "$SRC" ]; then
     echo "== fetching mbedTLS $MBEDTLS_VERSION"
@@ -93,7 +109,7 @@ fi
 
 if [ ! -f "$SRC/library/libmbedtls.a" ]; then
     echo "== building mbedTLS (static musl) for $ARCH"
-    make -C "$SRC" -j"$JOBS" lib \
+    make -C "$SRC/library" -f Makefile -f "$HERE/scripts/mbedcrypto.mk" -j"$JOBS" \
         CC="$CC" AR="$AR" RANLIB="$RANLIB" \
         CFLAGS="$FLAGS -std=gnu99 -D_GNU_SOURCE $THREAD_FLAGS"
 fi
@@ -107,7 +123,7 @@ fi
 NK_BUILD=$BUILD/nk
 TARGET=$OUT/nekocore-$ARCH
 echo "== building ${TARGET##*/} (static musl, QUIC=$QUIC_FLAG) for $ARCH"
-make -C "$HERE" -j"$JOBS" all QUIC="$QUIC_FLAG" TLS=mbedtls BUILD="$NK_BUILD" \
+make -C "$HERE" -j"$JOBS" all QUIC="$QUIC_FLAG" TLS=mbedtls LTO=0 BUILD="$NK_BUILD" \
     PKG_CONFIG=false \
     CC="$CC" AR="$AR" \
     TLS_CFLAGS="-I$SRC/include" \

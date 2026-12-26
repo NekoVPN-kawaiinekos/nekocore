@@ -6,6 +6,9 @@ SOURCES := $(wildcard $(Q)/ngtcp2/lib/*.c) $(Q)/ngtcp2/crypto/shared.c \
            $(Q)/picotls_adapter.c $(Q)/picotls/lib/picotls.c $(Q)/picotls/lib/hpke.c $(Q)/picotls/lib/mbedtls.c \
            $(QPACK:%=$(Q)/nghttp3/lib/nghttp3_%.c)
 OBJECTS := $(SOURCES:%.c=%.o)
+ifneq ($(filter -Os -Oz,$(CFLAGS)),)
+$(Q)/picotls/lib/mbedtls.o $(Q)/ngtcp2/lib/ngtcp2_pkt.o: private override CFLAGS += -O2
+endif
 $(Q)/libquic.a: $(OBJECTS)
 	rm -f $@
 	$(AR) rcs $@ $^

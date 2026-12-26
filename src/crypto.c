@@ -161,6 +161,42 @@ int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
     return 0;
 }
 
+int nk_aead_ctx_seal_tls13(nk_aead_ctx *c, const uint8_t nonce[12], const uint8_t hdr[5],
+                           const uint8_t *data, size_t n, uint8_t type, uint8_t *out,
+                           size_t *outlen)
+{
+    if (!c || n > 16384)
+        return -1;
+    if (c->alg == NK_AEAD_CHACHA20POLY1305) {
+        mbedtls_chachapoly_context *ctx = &c->u.chacha;
+        if (mbedtls_chachapoly_starts(ctx, nonce, MBEDTLS_CHACHAPOLY_ENCRYPT) ||
+            mbedtls_chachapoly_update_aad(ctx, hdr, 5) ||
+            (n && mbedtls_chachapoly_update(ctx, n, data, out)) ||
+            mbedtls_chachapoly_update(ctx, 1, &type, out + n) ||
+            mbedtls_chachapoly_finish(ctx, out + n + 1))
+            return -1;
+    } else {
+        /* Only the last GCM update may be partial on some backends. */
+        mbedtls_gcm_context *ctx = &c->u.gcm;
+        size_t tail = n % 16, bulk = n - tail, got = 0, last, final;
+        uint8_t block[16];
+        if (tail)
+            memcpy(block, data + bulk, tail);
+        block[tail] = type;
+        if (mbedtls_gcm_starts(ctx, MBEDTLS_GCM_ENCRYPT, nonce, 12) ||
+            mbedtls_gcm_update_ad(ctx, hdr, 5) ||
+            (bulk && mbedtls_gcm_update(ctx, data, bulk, out, bulk, &got)) ||
+            got != bulk ||
+            mbedtls_gcm_update(ctx, block, tail + 1, out + bulk, 16, &last) ||
+            last > tail + 1 ||
+            mbedtls_gcm_finish(ctx, out + bulk + last, tail + 1 - last, &final,
+                               out + n + 1, 16) || last + final != tail + 1)
+            return -1;
+    }
+    *outlen = n + 17;
+    return 0;
+}
+
 int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
                      size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
                      size_t *outlen)
@@ -343,9 +379,9 @@ void nk_aead_ctx_free(nk_aead_ctx *c)
     free(c);
 }
 
-int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
+static int seal_parts(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
                      size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
-                     size_t *outlen)
+                     size_t *outlen, const uint8_t *type)
 {
     if (!c || aadlen > (size_t)INT_MAX || inlen > (size_t)INT_MAX)
         return -1;
@@ -358,6 +394,11 @@ int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
     if (inlen && EVP_EncryptUpdate(c->enc, out, &len, in, (int)inlen) != 1)
         return -1;
     total = len;
+    if (type) {
+        if (EVP_EncryptUpdate(c->enc, out + total, &len, type, 1) != 1)
+            return -1;
+        total += len;
+    }
     if (EVP_EncryptFinal_ex(c->enc, out + total, &len) != 1)
         return -1;
     total += len;
@@ -365,6 +406,22 @@ int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
         return -1;
     *outlen = (size_t)total + 16;
     return 0;
+}
+
+int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen)
+{
+    return seal_parts(c, nonce, aad, aadlen, in, inlen, out, outlen, NULL);
+}
+
+int nk_aead_ctx_seal_tls13(nk_aead_ctx *c, const uint8_t nonce[12], const uint8_t hdr[5],
+                           const uint8_t *data, size_t n, uint8_t type, uint8_t *out,
+                           size_t *outlen)
+{
+    if (n > 16384)
+        return -1;
+    return seal_parts(c, nonce, hdr, 5, data, n, out, outlen, &type);
 }
 
 int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,

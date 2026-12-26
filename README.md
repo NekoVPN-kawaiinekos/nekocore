@@ -13,6 +13,8 @@ Built for places where Go and Rust cores struggle to fit: 128 MB routers, old An
 - **Routing & geofiles:** `proxy` / `direct` / `block` rules with TLS SNI & HTTP `Host` sniffing; reads Xray (`geosite.dat`, `geoip.dat`) and sing-box (`.srs` v1–v5, `.json`, `geosite.db`, `geoip.db`)
 - **Subscriptions:** Xray JSON (single profile or array) and base64 `vless://`, `hy2://`, `dnstt://`, `noizdns://` share links
 
+See [Performance tuning and measurements](PERFORMANCE.md) for build options, runtime switches and reproducible loopback tests.
+
 ## Quick start
 
 ```sh
