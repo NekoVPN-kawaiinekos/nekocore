@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Exercise REALITY stream-one against a local Xray process. All sockets use loopback."""
 import contextlib
 import json

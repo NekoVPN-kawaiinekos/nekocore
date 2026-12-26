@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Hysteria 2 interop with a local sing-box. All sockets use loopback."""
 import concurrent.futures
 import errno

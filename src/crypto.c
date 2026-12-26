@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
 /* Crypto primitives for the REALITY / TLS 1.3 client, backed by whichever

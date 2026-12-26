@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifdef NK_HY2
 /* A single owner for all ngtcp2 state. Listener and TUN workers pass one
  * end of a socket pair to this thread and keep their usual blocking API. */

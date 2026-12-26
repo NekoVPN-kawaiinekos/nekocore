@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 #ifdef NK_HY2
 #include "hy2_wire.h"

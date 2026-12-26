@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Offline HTTPS proxy tests using separate, temporary browser and origin roots."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager

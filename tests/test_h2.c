@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Deterministic duplex flow control with an ordinary socket pair. */
 #include "nk_internal.h"
 

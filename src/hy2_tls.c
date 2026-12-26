@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifdef NK_HY2
 #include "hy2_tls.h"
 #include <mbedtls/md.h>

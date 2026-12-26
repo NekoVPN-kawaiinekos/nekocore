@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
 # Cross-compiles a static musl nekocore binary for legacy Android (API 14–18).
 #
 #   scripts/build-android-musl.sh <abi> <output-dir>

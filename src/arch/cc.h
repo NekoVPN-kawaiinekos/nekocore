@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef NK_LWIP_ARCH_CC_H
 #define NK_LWIP_ARCH_CC_H
 

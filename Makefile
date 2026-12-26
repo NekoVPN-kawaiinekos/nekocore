@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # nekocore - compact Xray-compatible client core
 #
 #   make                 build with the OpenSSL TLS backend

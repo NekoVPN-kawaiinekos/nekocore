@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
 static int g_level = NK_LOG_INFO;

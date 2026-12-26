@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Loopback-only TUN supervisor and packet-up regression test (Linux)."""
 import array
 import json

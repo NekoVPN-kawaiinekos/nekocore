@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
 /* Constant-time X25519 (Curve25519 scalar multiplication, RFC 7748).

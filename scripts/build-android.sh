@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
 # Cross-compiles nekocore for one Android ABI.
 #
 #   scripts/build-android.sh <ndk-dir> <abi> <output-dir>

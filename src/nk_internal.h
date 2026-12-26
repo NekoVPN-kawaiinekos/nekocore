@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef NK_INTERNAL_H
 #define NK_INTERNAL_H
 

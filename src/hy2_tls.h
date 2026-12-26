@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef NK_HY2_TLS_H
 #define NK_HY2_TLS_H
 #include "nk_internal.h"

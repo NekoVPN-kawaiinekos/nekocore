@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Deterministic tests for multiplexed HTTP/2 stream-one (h2mux). */
 #include "nk_internal.h"
 

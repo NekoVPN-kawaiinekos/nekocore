@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* Explicit, single-site HTTPS proxy for TLS 1.2 clients. No TUN, certificate
  * generation or destination selection from client-controlled headers. */
 #include "nk_internal.h"

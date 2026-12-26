@@ -28,7 +28,8 @@ from the same [2.2.0 release](https://github.com/lwip-tcpip/lwip/tree/STABLE-2_2
 
 ## Optional Hysteria 2 dependencies
 
-The QUIC build links these MIT-licensed libraries. (tracked as git submodules under `third_party/quic/`).
+The QUIC build links these MIT-licensed libraries (tracked as optional git
+submodules under `third_party/quic/`, where their license files also live):
 
 * [ngtcp2 1.27.0](https://github.com/ngtcp2/ngtcp2/tree/v1.27.0) provides QUIC.
   The build selects picotls's mbedTLS provider in its TLS adapter.
@@ -37,6 +38,16 @@ The QUIC build links these MIT-licensed libraries. (tracked as git submodules un
   provides TLS 1.3 using the existing mbedTLS library.
 
 The client implements the [Hysteria 2 protocol](https://v2.hysteria.network/docs/developers/Protocol/).
+
+## TLS and C library backends (linked at build time)
+
+* [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) (Apache-2.0 or GPL-2.0-or-later;
+  used under Apache-2.0) when building with `TLS=mbedtls` or via the Android
+  build scripts.
+* [OpenSSL](https://www.openssl.org/) (Apache-2.0) when building with the default
+  `TLS=openssl` backend.
+* [musl libc](https://musl.libc.org/) (MIT) when statically linking standalone
+  Android ICS/legacy binaries via `scripts/build-android-musl.sh`.
 
 ## Protocol references
 

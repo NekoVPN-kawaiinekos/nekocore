@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef NK_MBED_ENV_H
 #define NK_MBED_ENV_H
 

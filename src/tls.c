@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
 /* TLS dispatch: REALITY (custom TLS 1.3) or the platform TLS library. */

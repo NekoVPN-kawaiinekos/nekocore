@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # Run after prepare-quic.sh. Only the QPACK codec is needed from nghttp3.
 QPACK := balloc buf conv debug err gaptr idtr ksl map mem objalloc pq qpack \
          qpack_huffman qpack_huffman_data range rcbuf ringbuf str unreachable vec
