@@ -5,6 +5,8 @@
 
 struct nk_link {
     nk_xhttp *xh;
+    nk_h2mux *h2mux;
+    nk_h2mux_stream *ms;
     const nk_outbound *ob;
     nk_hy2 *hy2;
     int fd, udp;
@@ -18,7 +20,8 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->fd = -1;
     x->ob = ob;
     x->hy2 = tls->hy2;
-    if (!x->hy2 && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
+    x->h2mux = tls->h2mux;
+    if (!x->hy2 && !x->h2mux && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
         free(x);
         return NULL;
     }
@@ -45,7 +48,24 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         snprintf(err, errlen, "invalid VLESS request");
         return -1;
     }
+    if (x->h2mux) {
+        x->ms = nk_h2mux_open(x->h2mux, err, errlen);
+        return x->ms ? 0 : -1;
+    }
     return nk_xhttp_open_down(x->xh, err, errlen);
+}
+
+void nk_link_abort(nk_link *x)
+{
+    if (!x)
+        return;
+    if (x->ms) {
+        nk_h2mux_abort(x->ms);
+        return;
+    }
+    int fd = nk_link_down_fd(x);
+    if (fd >= 0)
+        shutdown(fd, SHUT_RDWR);
 }
 
 void nk_link_free(nk_link *x)
@@ -54,6 +74,8 @@ void nk_link_free(nk_link *x)
         return;
     if (x->fd >= 0)
         close(x->fd);
+    if (x->ms)
+        nk_h2mux_close(x->ms);
     if (x->xh)
         nk_xhttp_free(x->xh);
     free(x);
@@ -61,21 +83,29 @@ void nk_link_free(nk_link *x)
 
 int nk_link_down_fd(const nk_link *x)
 {
+    if (x->ms)
+        return -1;
     return x->xh ? nk_xhttp_down_fd(x->xh) : x->fd;
 }
 
 int nk_link_packet_size(const nk_link *x)
 {
+    if (x->h2mux)
+        return nk_h2mux_packet_size(x->h2mux);
     return x->xh ? nk_xhttp_packet_size(x->xh) : 16384;
 }
 
 int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
 {
+    if (x->ms)
+        return nk_h2mux_begin_down(x->ms, err, errlen);
     return x->xh ? nk_xhttp_begin_down(x->xh, err, errlen) : 0;
 }
 
 ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
 {
+    if (x->ms)
+        return nk_h2mux_read(x->ms, buf, len);
     if (x->xh)
         return nk_xhttp_read(x->xh, buf, len);
     if (!x->udp)
@@ -94,6 +124,8 @@ ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
 
 int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t errlen)
 {
+    if (x->ms)
+        return nk_h2mux_write(x->ms, data, len, err, errlen);
     if (x->xh)
         return nk_xhttp_post(x->xh, data, len, err, errlen);
     if (!nk_write_all(x->fd, data, len))
@@ -107,5 +139,30 @@ int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t
 {
     if (x->xh)
         return nk_vless_post_udp(x->xh, scratch, header, hlen, data, len);
+    if (x->ms) {
+        size_t max = (size_t)nk_link_packet_size(x);
+        if (len > 65535 || hlen + 2 > max)
+            return -1;
+        memcpy(scratch, header, hlen);
+        scratch[hlen++] = (uint8_t)(len >> 8);
+        scratch[hlen++] = (uint8_t)len;
+        size_t take = len < max - hlen ? len : max - hlen;
+        memcpy(scratch + hlen, data, take);
+        char err[256];
+        const uint8_t *chunk = scratch;
+        for (;;) {
+            if (nk_h2mux_write(x->ms, chunk, hlen + take, err, sizeof(err)) != 0) {
+                NK_LOGW("udp up: %s", err);
+                return -1;
+            }
+            len -= take;
+            if (!len)
+                return 0;
+            data += take;
+            chunk = data;
+            hlen = 0;
+            take = len < max ? len : max;
+        }
+    }
     return len && len <= 4094 && send(x->fd, data, len, NK_MSG_NOSIGNAL) == (ssize_t)len ? 0 : -1;
 }

@@ -351,9 +351,7 @@ static void *udp_up_main(void *arg)
 
 close_xh:
     nk_set_stopped(&f->stop);
-    int fd = nk_link_down_fd(xh);
-    if (fd >= 0)
-        shutdown(fd, SHUT_RDWR);
+    nk_link_abort(xh);
     if (f->down_started) {
         pthread_join(f->down, NULL);
         f->down_started = 0;
@@ -375,11 +373,8 @@ static void flow_signal_stop(udp_flow *f)
         return;
     nk_set_stopped(&f->stop);
     pthread_mutex_lock(&f->lock);
-    if (f->xh) {
-        int fd = nk_link_down_fd(f->xh);
-        if (fd >= 0)
-            shutdown(fd, SHUT_RDWR);
-    }
+    if (f->xh)
+        nk_link_abort(f->xh);
     pthread_cond_broadcast(&f->cond);
     pthread_mutex_unlock(&f->lock);
 }
@@ -504,11 +499,8 @@ static void sess_signal_stop(tcp_sess *s)
         return;
     nk_set_stopped(&s->stop);
     pthread_mutex_lock(&s->lock);
-    if (s->xh) {
-        int fd = nk_link_down_fd(s->xh);
-        if (fd >= 0)
-            shutdown(fd, SHUT_RDWR);
-    }
+    if (s->xh)
+        nk_link_abort(s->xh);
     pthread_cond_broadcast(&s->rx_cond);
     pthread_cond_broadcast(&s->tx_cond);
     pthread_mutex_unlock(&s->lock);
@@ -676,11 +668,8 @@ static void *tcp_up_main(void *arg)
     }
 
 close_xh:
-    if (nk_is_stopped(&s->stop)) {
-        int fd = nk_link_down_fd(xh);
-        if (fd >= 0)
-            shutdown(fd, SHUT_RDWR);
-    }
+    if (nk_is_stopped(&s->stop))
+        nk_link_abort(xh);
     if (s->down_started) {
         pthread_join(s->down, NULL);
         s->down_started = 0;

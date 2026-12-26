@@ -48,6 +48,19 @@ int main(void)
     CHECK(nk_x25519_shared(shared, bpriv, apub) == 0);
     CHECK(!memcmp(shared, expect, 32));
 
+    /* RFC 7748 test vectors 1 & 2 */
+    CHECK(hex2bin("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", apriv, 32) == 32);
+    CHECK(hex2bin("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", bpub, 32) == 32);
+    CHECK(hex2bin("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", expect, 32) == 32);
+    CHECK(nk_x25519_shared(shared, apriv, bpub) == 0);
+    CHECK(!memcmp(shared, expect, 32));
+
+    CHECK(hex2bin("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", apriv, 32) == 32);
+    CHECK(hex2bin("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", bpub, 32) == 32);
+    CHECK(hex2bin("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957", expect, 32) == 32);
+    CHECK(nk_x25519_shared(shared, apriv, bpub) == 0);
+    CHECK(!memcmp(shared, expect, 32));
+
     uint8_t p1[32], s1[32], p2[32], s2[32], sh1[32], sh2[32];
     CHECK(nk_x25519_keypair(p1, s1) == 0);
     CHECK(nk_x25519_keypair(p2, s2) == 0);

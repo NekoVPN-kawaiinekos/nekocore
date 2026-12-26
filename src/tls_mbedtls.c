@@ -34,7 +34,99 @@ struct nk_tls_impl {
     const char *alpn[8];
     char alpn_buf[8][32];
     int alpn_count;
+    char cache_key[320];
 };
+
+#if defined(MBEDTLS_SSL_SESSION_TICKETS)
+#define NK_SESS_CACHE_CAP 8
+#define NK_SESS_PER_KEY 4
+
+typedef struct {
+    char key[320];
+    mbedtls_ssl_session *sess;
+    uint64_t stamp;
+} mbed_sess_slot;
+
+static pthread_mutex_t g_sess_lock = PTHREAD_MUTEX_INITIALIZER;
+static mbed_sess_slot g_sess_cache[NK_SESS_CACHE_CAP];
+static uint64_t g_sess_seq;
+
+static mbedtls_ssl_session *sess_cache_pop(const char *key)
+{
+    if (!key || !*key)
+        return NULL;
+    mbedtls_ssl_session *found = NULL;
+    pthread_mutex_lock(&g_sess_lock);
+    int best = -1;
+    for (int i = 0; i < NK_SESS_CACHE_CAP; i++) {
+        if (g_sess_cache[i].sess && !strcmp(g_sess_cache[i].key, key)) {
+            if (best < 0 || g_sess_cache[i].stamp > g_sess_cache[best].stamp)
+                best = i;
+        }
+    }
+    if (best >= 0) {
+        found = g_sess_cache[best].sess;
+        g_sess_cache[best].sess = NULL;
+        g_sess_cache[best].key[0] = '\0';
+        g_sess_cache[best].stamp = 0;
+    }
+    pthread_mutex_unlock(&g_sess_lock);
+    return found;
+}
+
+static void sess_cache_put(const char *key, mbedtls_ssl_session *sess)
+{
+    if (!key || !*key || !sess) {
+        if (sess) {
+            mbedtls_ssl_session_free(sess);
+            free(sess);
+        }
+        return;
+    }
+    pthread_mutex_lock(&g_sess_lock);
+    int empty = -1, oldest = 0, oldest_same = -1, same_count = 0;
+    for (int i = 0; i < NK_SESS_CACHE_CAP; i++) {
+        if (!g_sess_cache[i].sess) {
+            if (empty < 0)
+                empty = i;
+            continue;
+        }
+        if (g_sess_cache[i].stamp < g_sess_cache[oldest].stamp)
+            oldest = i;
+        if (!strcmp(g_sess_cache[i].key, key)) {
+            same_count++;
+            if (oldest_same < 0 || g_sess_cache[i].stamp < g_sess_cache[oldest_same].stamp)
+                oldest_same = i;
+        }
+    }
+    int slot = same_count >= NK_SESS_PER_KEY ? oldest_same : (empty >= 0 ? empty : oldest);
+    mbedtls_ssl_session *evict = g_sess_cache[slot].sess;
+    snprintf(g_sess_cache[slot].key, sizeof(g_sess_cache[slot].key), "%s", key);
+    g_sess_cache[slot].sess = sess;
+    g_sess_cache[slot].stamp = ++g_sess_seq;
+    pthread_mutex_unlock(&g_sess_lock);
+    if (evict) {
+        mbedtls_ssl_session_free(evict);
+        free(evict);
+    }
+}
+
+static void save_session(nk_tls_impl *t)
+{
+    if (!t->cache_key[0])
+        return;
+    mbedtls_ssl_session *sess = (mbedtls_ssl_session *)calloc(1, sizeof(*sess));
+    if (!sess)
+        return;
+    mbedtls_ssl_session_init(sess);
+    if (mbedtls_ssl_get_session(&t->ssl, sess) == 0) {
+        sess_cache_put(t->cache_key, sess);
+    } else {
+        mbedtls_ssl_session_free(sess);
+        free(sess);
+    }
+}
+#endif
 
 static mbedtls_entropy_context g_entropy;
 static mbedtls_ctr_drbg_context g_ctr_drbg;
@@ -185,6 +277,13 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         goto fail;
     }
     mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, rng);
+#if defined(MBEDTLS_SSL_SESSION_TICKETS)
+    mbedtls_ssl_conf_session_tickets(&t->conf, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+    mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
+        &t->conf, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+#endif
+#endif
 #if defined(MBEDTLS_SSL_VERSION_TLS1_2)
     mbedtls_ssl_conf_min_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
 #else
@@ -244,6 +343,18 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
             goto fail;
         }
     }
+#if defined(MBEDTLS_SSL_SESSION_TICKETS)
+    if (cfg->sni && *cfg->sni) {
+        snprintf(t->cache_key, sizeof(t->cache_key), "%d|%s|%s|%s", cfg->verify ? 1 : 0, cfg->sni,
+                 cfg->alpn ? cfg->alpn : "", cfg->ca_file ? cfg->ca_file : "");
+        mbedtls_ssl_session *cached = sess_cache_pop(t->cache_key);
+        if (cached) {
+            mbedtls_ssl_set_session(&t->ssl, cached);
+            mbedtls_ssl_session_free(cached);
+            free(cached);
+        }
+    }
+#endif
     mbedtls_ssl_set_bio(&t->ssl, &t->fd, bio_send, bio_recv, NULL);
 
     for (;;) {
@@ -252,6 +363,12 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
             break;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
             continue;
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            save_session(t);
+            continue;
+        }
+#endif
         uint32_t flags = mbedtls_ssl_get_verify_result(&t->ssl);
         if (rc == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED && flags && flags != UINT32_MAX) {
             char detail[192] = { 0 };
@@ -264,6 +381,12 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         }
         goto fail;
     }
+#if defined(MBEDTLS_SSL_SESSION_TICKETS)
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+    if (mbedtls_ssl_get_version_number(&t->ssl) < MBEDTLS_SSL_VERSION_TLS1_3)
+#endif
+        save_session(t);
+#endif
     return t;
 
 fail:
@@ -286,6 +409,12 @@ ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len)
             return 0;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
             continue;
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            save_session(t);
+            continue;
+        }
+#endif
         return -1;
     }
 }
@@ -300,6 +429,12 @@ ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len)
             return rc;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
             continue;
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            save_session(t);
+            continue;
+        }
+#endif
         return -1;
     }
 }

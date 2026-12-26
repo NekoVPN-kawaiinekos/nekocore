@@ -50,6 +50,13 @@ ssize_t nk_tls_write(nk_tls *t, const void *buf, size_t len)
                          : nk_tls_lib_write(t->u.lib, buf, len);
 }
 
+int nk_tls_pending(const nk_tls *t)
+{
+    if (!t)
+        return 0;
+    return t->is_reality ? nk_reality_pending(t->u.reality) : 0;
+}
+
 void nk_tls_close(nk_tls *t)
 {
     if (!t)

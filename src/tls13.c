@@ -1138,6 +1138,11 @@ ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len)
     return (ssize_t)len;
 }
 
+int nk_reality_pending(const nk_reality *t)
+{
+    return t && (t->app_pos < t->app_len || t->rd_pos < t->rd_len);
+}
+
 void nk_reality_close(nk_reality *t)
 {
     if (!t)

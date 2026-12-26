@@ -21,6 +21,7 @@
 struct nk_runtime {
     nk_config *cfg;
     nk_hy2 *hy2;
+    nk_h2mux *h2mux;
     const nk_outbound *ob;
     nk_inbound *inbounds;
     size_t ninbounds;
@@ -78,6 +79,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     memset(p, 0, sizeof(*p));
     const nk_outbound *ob = rt->ob;
     p->tls.hy2 = rt->hy2;
+    p->tls.h2mux = rt->h2mux;
     p->tls.sni = ob->sni && *ob->sni ? ob->sni
                  : ob->xp_host && *ob->xp_host ? ob->xp_host
                                               : ob->addr;
@@ -253,7 +255,7 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
     }
     nk_set_stopped(&ctx.stop);
     shutdown(fd, SHUT_RDWR);
-    shutdown(nk_link_down_fd(xh), SHUT_RDWR);
+    nk_link_abort(xh);
     pthread_join(ctx.down, NULL);
     free(buf);
     nk_link_free(xh);
@@ -307,29 +309,57 @@ static void handle_socks(nk_runtime *rt, int fd, const char *user, const char *p
     tunnel(rt, fd, host, port, NULL, 0);
 }
 
-static int read_line(int fd, char *line, size_t cap)
+typedef struct {
+    int fd;
+    char buf[4096];
+    size_t pos;
+    size_t len;
+} http_buf;
+
+static int hb_read_line(http_buf *hb, char *line, size_t cap)
 {
     size_t o = 0;
     for (;;) {
-        char ch;
-        ssize_t n = recv(fd, &ch, 1, 0);
+        if (hb->pos < hb->len) {
+            char *nl = (char *)memchr(hb->buf + hb->pos, '\n', hb->len - hb->pos);
+            size_t avail = nl ? (size_t)(nl - (hb->buf + hb->pos)) : (hb->len - hb->pos);
+            if (o + 1 < cap) {
+                size_t copy = avail;
+                if (o + copy >= cap)
+                    copy = cap - 1 - o;
+                memcpy(line + o, hb->buf + hb->pos, copy);
+                o += copy;
+            }
+            hb->pos += avail;
+            if (nl) {
+                hb->pos++;
+                while (o && line[o - 1] == '\r')
+                    o--;
+                line[o] = '\0';
+                return (int)o;
+            }
+        }
+        hb->pos = 0;
+        hb->len = 0;
+        ssize_t n;
+        do {
+            n = recv(hb->fd, hb->buf, sizeof(hb->buf), 0);
+        } while (n < 0 && errno == EINTR);
         if (n <= 0)
             return -1;
-        if (ch == '\n') {
-            while (o && line[o - 1] == '\r')
-                o--;
-            line[o] = '\0';
-            return (int)o;
-        }
-        if (o + 1 < cap)
-            line[o++] = ch;
+        hb->len = (size_t)n;
     }
 }
 
 static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pass)
 {
+    http_buf hb;
+    hb.fd = fd;
+    hb.pos = 0;
+    hb.len = 0;
+
     char line[1024];
-    if (read_line(fd, line, sizeof(line)) < 0)
+    if (hb_read_line(&hb, line, sizeof(line)) < 0)
         return;
     char method[16] = { 0 }, target[512] = { 0 }, version[16] = { 0 };
     if (sscanf(line, "%15s %511s %15s", method, target, version) != 3)
@@ -341,7 +371,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
     headers[0] = '\0';
     for (;;) {
         char h[1024];
-        int n = read_line(fd, h, sizeof(h));
+        int n = hb_read_line(&hb, h, sizeof(h));
         if (n <= 0)
             break;
         if (!strncasecmp(h, "Proxy-Authorization:", 20)) {
@@ -379,6 +409,9 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
         }
     }
 
+    const uint8_t *extra = (const uint8_t *)(hb.buf + hb.pos);
+    size_t extra_len = hb.len - hb.pos;
+
     if (!strcmp(method, "CONNECT")) {
         char host[256];
         int port;
@@ -388,7 +421,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
         if (write_all_tcp(fd, ok, sizeof(ok) - 1) < 0)
             return;
         NK_LOGI("http connect %s:%d", host, port);
-        tunnel(rt, fd, host, port, NULL, 0);
+        tunnel(rt, fd, host, port, extra_len ? extra : NULL, extra_len);
         return;
     }
 
@@ -408,7 +441,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
     if (!path[0])
         snprintf(path, sizeof(path), "/");
 
-    char req[9216];
+    char req[13312];
     size_t rl = 0;
     int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: %s\r\n", method, path, origin);
     if (n < 0)
@@ -422,6 +455,10 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
     if (n < 0)
         return;
     rl += (size_t)n;
+    if (extra_len && rl + extra_len <= sizeof(req)) {
+        memcpy(req + rl, extra, extra_len);
+        rl += extra_len;
+    }
     NK_LOGI("http forward %s", origin);
     tunnel(rt, fd, host, oport, (const uint8_t *)req, rl);
     return;
@@ -731,6 +768,13 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         return NULL;
     }
 #endif
+    if (pick->network == NK_NET_XHTTP && xo.mode == NK_MODE_STREAM_ONE &&
+        pick->security == NK_SEC_REALITY) {
+        tls_plan plan;
+        char perr[128];
+        if (tls_plan_make(rt, &plan, perr, sizeof(perr)) == 0 && plan.h2)
+            rt->h2mux = nk_h2mux_new(pick, &plan.tls, rt->max_conns);
+    }
     if (opts->listen) {
         char host[256];
         int port;
@@ -877,11 +921,20 @@ finish:
             close(l->udp_fd);
     }
     free(ls);
-#ifdef NK_HY2
     /* All acceptors have stopped. Wake both ends of each relay before
-     * freeing the shared session or its borrowed profile. */
+     * freeing shared transport sessions or their borrowed profile. */
+    int need_drain = 0;
+#ifdef NK_HY2
     if (rt->hy2) {
         nk_hy2_stop(rt->hy2);
+        need_drain = 1;
+    }
+#endif
+    if (rt->h2mux) {
+        nk_h2mux_stop(rt->h2mux);
+        need_drain = 1;
+    }
+    if (need_drain) {
         pthread_mutex_lock(&rt->lock);
         for (conn_job *j = rt->jobs; j; j = j->next)
             shutdown(j->fd, SHUT_RDWR);
@@ -889,7 +942,6 @@ finish:
             pthread_cond_wait(&rt->drained, &rt->lock);
         pthread_mutex_unlock(&rt->lock);
     }
-#endif
     close(rt->stop_pipe[0]);
     close(rt->stop_pipe[1]);
     rt->stop_pipe[0] = rt->stop_pipe[1] = -1;
@@ -915,6 +967,7 @@ void nk_runtime_free(nk_runtime *rt)
 #ifdef NK_HY2
     nk_hy2_free(rt->hy2);
 #endif
+    nk_h2mux_free(rt->h2mux);
     free(rt->listen_override);
     free(rt->inbounds);
     pthread_cond_destroy(&rt->drained);

@@ -132,9 +132,7 @@ static void sess_stop(udp_sess *s)
     if (!s || !s->xh)
         return;
     nk_set_stopped(&s->stop);
-    int fd = nk_link_down_fd(s->xh);
-    if (fd >= 0)
-        shutdown(fd, SHUT_RDWR);
+    nk_link_abort(s->xh);
     if (s->down_started)
         pthread_join(s->down, NULL);
     nk_link_free(s->xh);

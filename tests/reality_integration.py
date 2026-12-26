@@ -113,6 +113,19 @@ def run(binary, xray, path):
                 (path / "client.json").write_text(json.dumps(profile))
                 with process([binary, "run", "-c", "client.json"], path) as client:
                     transfer(client, http_port, echo.server_address[1])
+                    # Exercise concurrent multiplexed streams over the shared H2 connection.
+                    errs = []
+                    def worker():
+                        try:
+                            transfer(client, http_port, echo.server_address[1])
+                        except Exception as exc:
+                            errs.append(exc)
+                    threads = [threading.Thread(target=worker) for _ in range(4)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                    assert not errs, errs
             print("reality_integration ok")
 
 

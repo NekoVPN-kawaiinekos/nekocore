@@ -463,9 +463,10 @@ static int skip_header(const char *name, size_t nl)
     return 0;
 }
 
-static int encode_head(nk_hconn *c, const head_parts *hp, char *err, size_t errlen)
+static int encode_head(const head_parts *hp, int is_tls, unsigned char **out, size_t *cap,
+                       char *err, size_t errlen)
 {
-    const char *scheme = c->tls ? "https" : "http";
+    const char *scheme = is_tls ? "https" : "http";
     size_t need = lit_size(":method", 7, hp->method, hp->method_len) +
                   lit_size(":scheme", 7, scheme, strlen(scheme)) +
                   lit_size(":path", 5, hp->path, hp->path_len);
@@ -491,23 +492,24 @@ static int encode_head(nk_hconn *c, const head_parts *hp, char *err, size_t errl
         l = le + 2 <= end ? le + 2 : end;
     }
 
-    if (need + 64 > c->h2_hpack_cap) {
-        size_t cap = need + 64;
-        unsigned char *nb = (unsigned char *)realloc(c->h2_hpack, cap);
+    if (need + 64 > *cap) {
+        size_t ncap = need + 64;
+        unsigned char *nb = (unsigned char *)realloc(*out, ncap);
         if (!nb) {
             snprintf(err, errlen, "out of memory");
             return -1;
         }
-        c->h2_hpack = nb;
-        c->h2_hpack_cap = cap;
+        *out = nb;
+        *cap = ncap;
     }
 
+    unsigned char *dst = *out;
     size_t o = 0;
-    o += put_lit(c->h2_hpack + o, ":method", 7, hp->method, hp->method_len);
-    o += put_lit(c->h2_hpack + o, ":scheme", 7, scheme, strlen(scheme));
+    o += put_lit(dst + o, ":method", 7, hp->method, hp->method_len);
+    o += put_lit(dst + o, ":scheme", 7, scheme, strlen(scheme));
     if (hp->authority)
-        o += put_lit(c->h2_hpack + o, ":authority", 10, hp->authority, hp->authority_len);
-    o += put_lit(c->h2_hpack + o, ":path", 5, hp->path, hp->path_len);
+        o += put_lit(dst + o, ":authority", 10, hp->authority, hp->authority_len);
+    o += put_lit(dst + o, ":path", 5, hp->path, hp->path_len);
 
     for (const char *l = hp->headers; l < end;) {
         const char *le = l;
@@ -522,22 +524,29 @@ static int encode_head(nk_hconn *c, const head_parts *hp, char *err, size_t errl
             while (v < le && *v == ' ')
                 v++;
             if (!skip_header(l, nl))
-                o += put_lit(c->h2_hpack + o, l, nl, v, (size_t)(le - v));
+                o += put_lit(dst + o, l, nl, v, (size_t)(le - v));
         }
         l = le + 2 <= end ? le + 2 : end;
     }
     return (int)o;
 }
 
-int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
-                    size_t errlen)
+int nk_h2_encode_head(const char *head, size_t len, int is_tls, unsigned char **out, size_t *cap,
+                      char *err, size_t errlen)
 {
     head_parts hp;
     if (parse_head(head, len, &hp) != 0) {
         snprintf(err, errlen, "h2: malformed request head");
         return -1;
     }
-    int blen = encode_head(c, &hp, err, errlen);
+    return encode_head(&hp, is_tls, out, cap, err, errlen);
+}
+
+int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
+                    size_t errlen)
+{
+    int blen = nk_h2_encode_head(head, len, c->tls != NULL, &c->h2_hpack, &c->h2_hpack_cap, err,
+                                 errlen);
     if (blen < 0)
         return -1;
 

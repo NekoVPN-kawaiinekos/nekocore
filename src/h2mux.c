@@ -1,0 +1,1364 @@
+#include "nk_internal.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Multiplexed HTTP/2 transport for REALITY stream-one.
+ *
+ * Concurrent streams share a single persistent TCP + REALITY TLS 1.3 + HTTP/2
+ * connection (Xray xmux style). Lock hierarchy is strictly:
+ *   mux->lock -> conn->write_lock -> conn->state_lock
+ * Neither write_lock nor state_lock is ever held across a socket read, and
+ * state_lock is never held across a socket write. */
+
+#define H2_FRAME_DATA 0x0
+#define H2_FRAME_HEADERS 0x1
+#define H2_FRAME_RST 0x3
+#define H2_FRAME_SETTINGS 0x4
+#define H2_FRAME_PING 0x6
+#define H2_FRAME_GOAWAY 0x7
+#define H2_FRAME_WINDOW 0x8
+#define H2_FRAME_CONT 0x9
+
+#define H2_FLAG_END_STREAM 0x1
+#define H2_FLAG_ACK 0x1
+#define H2_FLAG_END_HEADERS 0x4
+#define H2_FLAG_PADDED 0x8
+
+#define H2_ERR_CANCEL 0x8
+
+#define H2MUX_BUCKETS 64
+#define H2MUX_IDLE_MS 45000u
+#define H2MUX_POLL_MS 5000
+#define H2MUX_TX_TIMEOUT_SEC 15
+#define H2MUX_STACK_SIZE (96 * 1024)
+#define H2MUX_MAX_RX_FRAME 16384u
+
+typedef struct h2mux_conn h2mux_conn;
+
+struct nk_h2mux_stream {
+    h2mux_conn *conn;
+    uint32_t sid;
+    struct nk_h2mux_stream *next; /* bucket chain */
+    pthread_cond_t rx_cond;
+
+    uint8_t *rx_buf;
+    size_t rx_cap;
+    size_t rx_head;
+    size_t rx_len;
+
+    int32_t peer_stream_window;
+    uint32_t recv_stream_unacked;
+    int headers_done;
+    int remote_eof;
+    int reset;
+    int aborted;
+    int unlinked;
+};
+
+struct h2mux_conn {
+    nk_h2mux *mux;
+    h2mux_conn *next; /* mux->conns list */
+    int fd;
+    nk_tls *tls;
+
+    pthread_mutex_t write_lock;
+    unsigned char *wbuf;
+    size_t wbuf_cap;
+    uint32_t next_stream_id;
+
+    pthread_mutex_t state_lock;
+    pthread_cond_t tx_cond;
+    nk_h2mux_stream *buckets[H2MUX_BUCKETS];
+    int refcnt;
+    uint32_t active_streams;
+    uint64_t last_active_ms;
+
+    int32_t peer_conn_window;
+    int32_t peer_init_window;
+    uint32_t peer_max_frame;
+    uint32_t peer_max_streams;
+    uint32_t recv_conn_unacked;
+    int goaway_recv;
+    int dead;
+};
+
+struct nk_h2mux {
+    const nk_outbound *ob;
+    nk_xhttp_opts o;
+    char host[256];
+    nk_tls_cfg tls;
+    uint8_t pub[32];
+    uint8_t sid[8];
+    char sni_buf[256];
+    char alpn_buf[64];
+    char ca_buf[256];
+    nk_h2mux_dial_fn dial_fn;
+    void *dial_ctx;
+
+    uint32_t local_stream_win;
+    uint32_t local_conn_win;
+    size_t rx_init_cap;
+    uint32_t stream_wu_thresh;
+    uint32_t conn_wu_thresh;
+    int post_size;
+
+    pthread_mutex_t lock;
+    pthread_cond_t dial_cond;
+    pthread_cond_t done_cond;
+    h2mux_conn *current;
+    h2mux_conn *conns;
+    int dialing;
+    int stopped;
+    int live_conns;
+    int live_readers;
+};
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint32_t be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void put_be32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static void put_frame_hdr(unsigned char hdr[9], uint8_t type, uint8_t flags, uint32_t sid,
+                          uint32_t len)
+{
+    hdr[0] = (unsigned char)(len >> 16);
+    hdr[1] = (unsigned char)(len >> 8);
+    hdr[2] = (unsigned char)len;
+    hdr[3] = type;
+    hdr[4] = flags;
+    hdr[5] = (unsigned char)((sid >> 24) & 0x7F);
+    hdr[6] = (unsigned char)(sid >> 16);
+    hdr[7] = (unsigned char)(sid >> 8);
+    hdr[8] = (unsigned char)sid;
+}
+
+static int raw_write(h2mux_conn *c, const void *buf, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    while (len) {
+        ssize_t n = c->tls ? nk_tls_write(c->tls, p, len) : send(c->fd, p, len, NK_MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int raw_read(h2mux_conn *c, void *buf, size_t len)
+{
+    unsigned char *p = (unsigned char *)buf;
+    while (len) {
+        ssize_t n = c->tls ? nk_tls_read(c->tls, p, len) : recv(c->fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+/* Caller must hold c->write_lock. */
+static int send_frame_locked(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t sid,
+                             const void *payload, uint32_t len)
+{
+    if (!len) {
+        unsigned char hdr[9];
+        put_frame_hdr(hdr, type, flags, sid, 0);
+        return raw_write(c, hdr, sizeof(hdr));
+    }
+    if (len <= 512) {
+        unsigned char buf[9 + 512];
+        put_frame_hdr(buf, type, flags, sid, len);
+        memcpy(buf + 9, payload, len);
+        return raw_write(c, buf, 9 + len);
+    }
+    size_t need = (size_t)len + 9;
+    if (need > c->wbuf_cap) {
+        unsigned char *nb = (unsigned char *)realloc(c->wbuf, need);
+        if (!nb)
+            return -1;
+        c->wbuf = nb;
+        c->wbuf_cap = need;
+    }
+    put_frame_hdr(c->wbuf, type, flags, sid, len);
+    memcpy(c->wbuf + 9, payload, len);
+    return raw_write(c, c->wbuf, need);
+}
+
+static int send_window_updates(h2mux_conn *c, uint32_t conn_inc, uint32_t sid, uint32_t stream_inc)
+{
+    if (!conn_inc && !stream_inc)
+        return 0;
+    unsigned char buf[26];
+    size_t n = 0;
+    if (conn_inc) {
+        put_frame_hdr(buf + n, H2_FRAME_WINDOW, 0, 0, 4);
+        n += 9;
+        put_be32(buf + n, conn_inc);
+        n += 4;
+    }
+    if (stream_inc) {
+        put_frame_hdr(buf + n, H2_FRAME_WINDOW, 0, sid, 4);
+        n += 9;
+        put_be32(buf + n, stream_inc);
+        n += 4;
+    }
+    pthread_mutex_lock(&c->write_lock);
+    int rc = raw_write(c, buf, n);
+    pthread_mutex_unlock(&c->write_lock);
+    return rc;
+}
+
+static size_t bucket_for(uint32_t sid)
+{
+    return (sid >> 1) & (H2MUX_BUCKETS - 1);
+}
+
+/* Caller must hold c->state_lock. */
+static nk_h2mux_stream *find_stream_locked(h2mux_conn *c, uint32_t sid)
+{
+    for (nk_h2mux_stream *s = c->buckets[bucket_for(sid)]; s; s = s->next)
+        if (s->sid == sid)
+            return s;
+    return NULL;
+}
+
+static void conn_destroy(h2mux_conn *c)
+{
+    nk_h2mux *m = c->mux;
+    if (c->tls)
+        nk_tls_close(c->tls);
+    if (c->fd >= 0)
+        close(c->fd);
+    free(c->wbuf);
+    pthread_cond_destroy(&c->tx_cond);
+    pthread_mutex_destroy(&c->state_lock);
+    pthread_mutex_destroy(&c->write_lock);
+    free(c);
+
+    pthread_mutex_lock(&m->lock);
+    m->live_conns--;
+    if (!m->live_conns && !m->live_readers)
+        pthread_cond_broadcast(&m->done_cond);
+    pthread_mutex_unlock(&m->lock);
+}
+
+static void conn_unref(h2mux_conn *c)
+{
+    if (!c)
+        return;
+    pthread_mutex_lock(&c->state_lock);
+    int left = --c->refcnt;
+    pthread_mutex_unlock(&c->state_lock);
+    if (left == 0)
+        conn_destroy(c);
+}
+
+static void conn_fail(h2mux_conn *c)
+{
+    pthread_mutex_lock(&c->state_lock);
+    int was_dead = c->dead;
+    c->dead = 1;
+    for (size_t i = 0; i < H2MUX_BUCKETS; i++) {
+        for (nk_h2mux_stream *s = c->buckets[i]; s; s = s->next)
+            pthread_cond_signal(&s->rx_cond);
+    }
+    pthread_cond_broadcast(&c->tx_cond);
+    int fd = c->fd;
+    pthread_mutex_unlock(&c->state_lock);
+    if (!was_dead && fd >= 0)
+        shutdown(fd, SHUT_RDWR);
+}
+
+static void detach_current(nk_h2mux *m, h2mux_conn *c)
+{
+    h2mux_conn *drop = NULL;
+    pthread_mutex_lock(&m->lock);
+    if (m->current == c) {
+        drop = m->current;
+        m->current = NULL;
+    }
+    pthread_mutex_unlock(&m->lock);
+    conn_unref(drop);
+}
+
+/* Append data into stream RX ring buffer. Caller holds c->state_lock.
+ * Returns 0 on success, -1 if peer violated flow control or OOM. */
+static int stream_rx_append_locked(h2mux_conn *c, nk_h2mux_stream *s, const uint8_t *data,
+                                   size_t len)
+{
+    if (!len)
+        return 0;
+    size_t need = s->rx_len + len;
+    size_t max_cap = (size_t)c->mux->local_stream_win + 65536u;
+    if (need > max_cap)
+        return -1;
+    if (need > s->rx_cap) {
+        size_t ncap = s->rx_cap ? s->rx_cap : c->mux->rx_init_cap;
+        while (ncap < need) {
+            if (ncap >= max_cap / 2) {
+                ncap = max_cap;
+                break;
+            }
+            ncap *= 2;
+        }
+        if (ncap > max_cap)
+            ncap = max_cap;
+        uint8_t *nb = (uint8_t *)malloc(ncap);
+        if (!nb)
+            return -1;
+        if (s->rx_len) {
+            size_t first = s->rx_cap - s->rx_head;
+            if (first > s->rx_len)
+                first = s->rx_len;
+            memcpy(nb, s->rx_buf + s->rx_head, first);
+            if (s->rx_len > first)
+                memcpy(nb + first, s->rx_buf, s->rx_len - first);
+        }
+        free(s->rx_buf);
+        s->rx_buf = nb;
+        s->rx_cap = ncap;
+        s->rx_head = 0;
+    }
+    size_t tail = (s->rx_head + s->rx_len) % s->rx_cap;
+    size_t first = s->rx_cap - tail;
+    if (first > len)
+        first = len;
+    memcpy(s->rx_buf + tail, data, first);
+    if (len > first)
+        memcpy(s->rx_buf, data + first, len - first);
+    s->rx_len += len;
+    return 0;
+}
+
+static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t sid,
+                         const unsigned char *frame, uint32_t len)
+{
+    nk_h2mux *m = c->mux;
+    switch (type) {
+    case H2_FRAME_SETTINGS:
+        if (!(flags & H2_FLAG_ACK)) {
+            int err = 0;
+            int wake_tx = 0;
+            pthread_mutex_lock(&c->state_lock);
+            for (uint32_t i = 0; i + 6 <= len; i += 6) {
+                uint16_t id = (uint16_t)((frame[i] << 8) | frame[i + 1]);
+                uint32_t val = be32(frame + i + 2);
+                if (id == 3) { /* MAX_CONCURRENT_STREAMS */
+                    c->peer_max_streams = val > 0 ? val : 1;
+                } else if (id == 4) { /* INITIAL_WINDOW_SIZE */
+                    if (val > INT32_MAX) {
+                        err = 1;
+                        break;
+                    }
+                    int32_t delta = (int32_t)val - c->peer_init_window;
+                    for (size_t b = 0; b < H2MUX_BUCKETS && !err; b++) {
+                        for (nk_h2mux_stream *s = c->buckets[b]; s; s = s->next) {
+                            if (delta > 0 && s->peer_stream_window > INT32_MAX - delta) {
+                                err = 1;
+                                break;
+                            }
+                            s->peer_stream_window += delta;
+                        }
+                    }
+                    if (!err) {
+                        c->peer_init_window = (int32_t)val;
+                        if (delta > 0)
+                            wake_tx = 1;
+                    }
+                } else if (id == 5) { /* MAX_FRAME_SIZE */
+                    if (val < 16384 || val > 16777215) {
+                        err = 1;
+                        break;
+                    }
+                    c->peer_max_frame = val;
+                }
+            }
+            if (wake_tx)
+                pthread_cond_broadcast(&c->tx_cond);
+            pthread_mutex_unlock(&c->state_lock);
+            if (err)
+                return -1;
+            pthread_mutex_lock(&c->write_lock);
+            int rc = send_frame_locked(c, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, NULL, 0);
+            pthread_mutex_unlock(&c->write_lock);
+            if (rc < 0)
+                return -1;
+        }
+        break;
+
+    case H2_FRAME_PING:
+        if (!(flags & H2_FLAG_ACK) && len >= 8) {
+            pthread_mutex_lock(&c->write_lock);
+            int rc = send_frame_locked(c, H2_FRAME_PING, H2_FLAG_ACK, 0, frame, 8);
+            pthread_mutex_unlock(&c->write_lock);
+            if (rc < 0)
+                return -1;
+        }
+        break;
+
+    case H2_FRAME_WINDOW: {
+        if (len < 4)
+            break;
+        int32_t inc = (int32_t)(be32(frame) & 0x7FFFFFFF);
+        if (!inc)
+            return -1;
+        int err = 0;
+        pthread_mutex_lock(&c->state_lock);
+        if (sid == 0) {
+            if (c->peer_conn_window > INT32_MAX - inc)
+                err = 1;
+            else {
+                c->peer_conn_window += inc;
+                pthread_cond_broadcast(&c->tx_cond);
+            }
+        } else {
+            nk_h2mux_stream *s = find_stream_locked(c, sid);
+            if (s) {
+                if (s->peer_stream_window > INT32_MAX - inc)
+                    err = 1;
+                else {
+                    s->peer_stream_window += inc;
+                    pthread_cond_broadcast(&c->tx_cond);
+                }
+            }
+        }
+        pthread_mutex_unlock(&c->state_lock);
+        if (err)
+            return -1;
+        break;
+    }
+
+    case H2_FRAME_GOAWAY: {
+        uint32_t last_sid = len >= 8 ? (be32(frame) & 0x7FFFFFFF) : 0;
+        uint32_t errcode = len >= 8 ? be32(frame + 4) : 0;
+        NK_LOGD("h2mux: GOAWAY last_stream=%u error=0x%x", last_sid, errcode);
+        int empty = 0;
+        pthread_mutex_lock(&c->state_lock);
+        c->goaway_recv = 1;
+        for (size_t b = 0; b < H2MUX_BUCKETS; b++) {
+            for (nk_h2mux_stream *s = c->buckets[b]; s; s = s->next) {
+                if (s->sid > last_sid) {
+                    s->reset = 1;
+                    pthread_cond_signal(&s->rx_cond);
+                }
+            }
+        }
+        pthread_cond_broadcast(&c->tx_cond);
+        empty = (c->active_streams == 0);
+        pthread_mutex_unlock(&c->state_lock);
+        detach_current(m, c);
+        if (empty)
+            return -1;
+        break;
+    }
+
+    case H2_FRAME_RST:
+        pthread_mutex_lock(&c->state_lock);
+        {
+            nk_h2mux_stream *s = find_stream_locked(c, sid);
+            if (s) {
+                s->reset = 1;
+                pthread_cond_signal(&s->rx_cond);
+                pthread_cond_broadcast(&c->tx_cond);
+            }
+        }
+        pthread_mutex_unlock(&c->state_lock);
+        break;
+
+    case H2_FRAME_HEADERS:
+    case H2_FRAME_CONT:
+        pthread_mutex_lock(&c->state_lock);
+        {
+            nk_h2mux_stream *s = find_stream_locked(c, sid);
+            if (s) {
+                if (type == H2_FRAME_HEADERS && (flags & H2_FLAG_END_STREAM))
+                    s->remote_eof = 1;
+                if (flags & H2_FLAG_END_HEADERS)
+                    s->headers_done = 1;
+                if (s->headers_done || s->remote_eof)
+                    pthread_cond_signal(&s->rx_cond);
+            }
+        }
+        pthread_mutex_unlock(&c->state_lock);
+        break;
+
+    case H2_FRAME_DATA: {
+        uint32_t off = 0;
+        uint32_t dlen = len;
+        if (flags & H2_FLAG_PADDED) {
+            if (len < 1)
+                return -1;
+            uint32_t pad = frame[0];
+            if (pad + 1 > len)
+                return -1;
+            off = 1;
+            dlen = len - 1 - pad;
+        }
+        uint32_t pad_flow = len - dlen;
+        uint32_t conn_inc = 0;
+        uint32_t stream_inc = 0;
+        int reset_stream = 0;
+
+        pthread_mutex_lock(&c->state_lock);
+        nk_h2mux_stream *s = find_stream_locked(c, sid);
+        if (!s || s->aborted || s->reset) {
+            /* Stream already closed/aborted: immediately credit stream-0 window. */
+            c->recv_conn_unacked += len;
+        } else {
+            if (flags & H2_FLAG_END_STREAM)
+                s->remote_eof = 1;
+            if (dlen) {
+                if (stream_rx_append_locked(c, s, frame + off, dlen) != 0) {
+                    s->reset = 1;
+                    reset_stream = 1;
+                    c->recv_conn_unacked += len;
+                } else {
+                    c->recv_conn_unacked += pad_flow;
+                    s->recv_stream_unacked += pad_flow;
+                }
+            } else {
+                c->recv_conn_unacked += len;
+                s->recv_stream_unacked += len;
+            }
+            if (!s->remote_eof && !s->reset && s->recv_stream_unacked >= m->stream_wu_thresh) {
+                stream_inc = s->recv_stream_unacked;
+                s->recv_stream_unacked = 0;
+            }
+            pthread_cond_signal(&s->rx_cond);
+        }
+        if (c->recv_conn_unacked >= m->conn_wu_thresh) {
+            conn_inc = c->recv_conn_unacked;
+            c->recv_conn_unacked = 0;
+        }
+        pthread_mutex_unlock(&c->state_lock);
+
+        if (reset_stream) {
+            unsigned char rst[4];
+            put_be32(rst, H2_ERR_CANCEL);
+            pthread_mutex_lock(&c->write_lock);
+            int rc = send_frame_locked(c, H2_FRAME_RST, 0, sid, rst, sizeof(rst));
+            pthread_mutex_unlock(&c->write_lock);
+            if (rc < 0)
+                return -1;
+        }
+        if ((conn_inc || stream_inc) && send_window_updates(c, conn_inc, sid, stream_inc) < 0)
+            return -1;
+        break;
+    }
+
+    default:
+        break;
+    }
+    return 0;
+}
+
+static void *reader_main(void *arg)
+{
+    h2mux_conn *c = (h2mux_conn *)arg;
+    nk_h2mux *m = c->mux;
+    unsigned char *frame = (unsigned char *)malloc(H2MUX_MAX_RX_FRAME);
+    if (!frame)
+        goto out;
+
+    for (;;) {
+        if (!(c->tls && nk_tls_pending(c->tls))) {
+            struct pollfd pf;
+            pf.fd = c->fd;
+            pf.events = POLLIN;
+            pf.revents = 0;
+            int r = poll(&pf, 1, H2MUX_POLL_MS);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (r == 0) {
+                /* Check idle reap or completed GOAWAY drain atomically. */
+                h2mux_conn *drop_cur = NULL;
+                int should_exit = 0;
+                pthread_mutex_lock(&m->lock);
+                pthread_mutex_lock(&c->state_lock);
+                if (m->stopped || c->dead) {
+                    should_exit = 1;
+                } else if (c->active_streams == 0 &&
+                           (c->goaway_recv || monotonic_ms() - c->last_active_ms >= H2MUX_IDLE_MS)) {
+                    c->dead = 1;
+                    should_exit = 1;
+                }
+                if (should_exit && m->current == c) {
+                    drop_cur = m->current;
+                    m->current = NULL;
+                }
+                pthread_mutex_unlock(&c->state_lock);
+                pthread_mutex_unlock(&m->lock);
+                conn_unref(drop_cur);
+                if (should_exit)
+                    break;
+                continue;
+            }
+        }
+
+        unsigned char hdr[9];
+        if (raw_read(c, hdr, sizeof(hdr)) < 0)
+            break;
+        uint32_t len = ((uint32_t)hdr[0] << 16) | ((uint32_t)hdr[1] << 8) | hdr[2];
+        uint8_t type = hdr[3];
+        uint8_t flags = hdr[4];
+        uint32_t sid = (((uint32_t)hdr[5] & 0x7F) << 24) | ((uint32_t)hdr[6] << 16) |
+                       ((uint32_t)hdr[7] << 8) | hdr[8];
+        if (len > H2MUX_MAX_RX_FRAME)
+            break;
+        if (len && raw_read(c, frame, len) < 0)
+            break;
+        if (process_frame(c, type, flags, sid, frame, len) < 0)
+            break;
+    }
+
+out:
+    free(frame);
+    conn_fail(c);
+
+    h2mux_conn *drop_cur = NULL;
+    pthread_mutex_lock(&m->lock);
+    if (m->current == c) {
+        drop_cur = m->current;
+        m->current = NULL;
+    }
+    h2mux_conn **slot = &m->conns;
+    while (*slot && *slot != c)
+        slot = &(*slot)->next;
+    if (*slot == c)
+        *slot = c->next;
+    pthread_mutex_unlock(&m->lock);
+
+    conn_unref(drop_cur);
+    conn_unref(c);
+
+    pthread_mutex_lock(&m->lock);
+    m->live_readers--;
+    if (!m->live_conns && !m->live_readers)
+        pthread_cond_broadcast(&m->done_cond);
+    pthread_mutex_unlock(&m->lock);
+    return NULL;
+}
+
+static int send_h2_preface(h2mux_conn *c, char *err, size_t errlen)
+{
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    nk_h2mux *m = c->mux;
+    unsigned char init[24 + 9 + 6 + 9 + 4];
+    size_t o = 0;
+    memcpy(init + o, preface, 24);
+    o += 24;
+    put_frame_hdr(init + o, H2_FRAME_SETTINGS, 0, 0, 6);
+    o += 9;
+    init[o++] = 0;
+    init[o++] = 4; /* SETTINGS_INITIAL_WINDOW_SIZE */
+    put_be32(init + o, m->local_stream_win);
+    o += 4;
+    uint32_t conn_inc = m->local_conn_win > 65535 ? m->local_conn_win - 65535 : 0;
+    if (conn_inc) {
+        put_frame_hdr(init + o, H2_FRAME_WINDOW, 0, 0, 4);
+        o += 9;
+        put_be32(init + o, conn_inc);
+        o += 4;
+    }
+    if (raw_write(c, init, o) < 0) {
+        snprintf(err, errlen, "h2mux: cannot send preface");
+        return -1;
+    }
+    return 0;
+}
+
+/* Dials a fresh h2mux_conn and starts its reader thread.
+ * Returns a conn with 1 ref owned by the caller (plus 1 ref owned by reader). */
+static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
+{
+    int fd = -1;
+    nk_tls *tls = NULL;
+    if (m->dial_fn) {
+        if (m->dial_fn(m->dial_ctx, &fd, &tls, err, errlen) != 0)
+            return NULL;
+    } else {
+        fd = nk_tcp_connect(m->ob->addr, m->ob->port, 10000, err, errlen);
+        if (fd < 0)
+            return NULL;
+        tls = nk_tls_connect(fd, &m->tls, err, errlen);
+        if (!tls) {
+            close(fd);
+            return NULL;
+        }
+    }
+
+    h2mux_conn *c = (h2mux_conn *)calloc(1, sizeof(*c));
+    if (!c) {
+        snprintf(err, errlen, "out of memory");
+        if (tls)
+            nk_tls_close(tls);
+        close(fd);
+        return NULL;
+    }
+    c->mux = m;
+    c->fd = fd;
+    c->tls = tls;
+    c->next_stream_id = 1;
+    c->peer_conn_window = 65535;
+    c->peer_init_window = 65535;
+    c->peer_max_frame = 16384;
+    c->peer_max_streams = 100;
+    c->last_active_ms = monotonic_ms();
+    c->refcnt = 2; /* 1 for caller, 1 for reader_main */
+    pthread_mutex_init(&c->write_lock, NULL);
+    pthread_mutex_init(&c->state_lock, NULL);
+    pthread_cond_init(&c->tx_cond, NULL);
+
+    if (send_h2_preface(c, err, errlen) < 0) {
+        if (c->tls)
+            nk_tls_close(c->tls);
+        close(c->fd);
+        pthread_cond_destroy(&c->tx_cond);
+        pthread_mutex_destroy(&c->state_lock);
+        pthread_mutex_destroy(&c->write_lock);
+        free(c);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&m->lock);
+    if (m->stopped) {
+        pthread_mutex_unlock(&m->lock);
+        if (c->tls)
+            nk_tls_close(c->tls);
+        close(c->fd);
+        pthread_cond_destroy(&c->tx_cond);
+        pthread_mutex_destroy(&c->state_lock);
+        pthread_mutex_destroy(&c->write_lock);
+        free(c);
+        snprintf(err, errlen, "h2mux: stopped");
+        return NULL;
+    }
+    c->next = m->conns;
+    m->conns = c;
+    m->live_conns++;
+    m->live_readers++;
+    pthread_mutex_unlock(&m->lock);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, H2MUX_STACK_SIZE);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, reader_main, c);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        snprintf(err, errlen, "h2mux: cannot start reader");
+        pthread_mutex_lock(&m->lock);
+        h2mux_conn **slot = &m->conns;
+        while (*slot && *slot != c)
+            slot = &(*slot)->next;
+        if (*slot == c)
+            *slot = c->next;
+        m->live_readers--;
+        pthread_mutex_unlock(&m->lock);
+        c->refcnt = 1;
+        conn_unref(c);
+        return NULL;
+    }
+    pthread_detach(th);
+    return c;
+}
+
+/* Obtains a usable connection, coalescing concurrent cold-start dials.
+ * Returns a conn with +1 ref owned by caller. */
+static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errlen)
+{
+    for (;;) {
+        pthread_mutex_lock(&m->lock);
+        if (m->stopped) {
+            pthread_mutex_unlock(&m->lock);
+            snprintf(err, errlen, "h2mux: stopped");
+            return NULL;
+        }
+        if (m->current) {
+            h2mux_conn *c = m->current;
+            pthread_mutex_lock(&c->state_lock);
+            int usable = !c->dead && !c->goaway_recv && c->active_streams < c->peer_max_streams &&
+                         c->next_stream_id < 0x7FFFFFF0u;
+            if (usable)
+                c->refcnt++;
+            pthread_mutex_unlock(&c->state_lock);
+            if (usable) {
+                pthread_mutex_unlock(&m->lock);
+                *reused = 1;
+                return c;
+            }
+            /* Detach unusable current conn and fall through to dial. */
+            m->current = NULL;
+            pthread_mutex_unlock(&m->lock);
+            conn_unref(c);
+            continue;
+        }
+        if (m->dialing) {
+            pthread_cond_wait(&m->dial_cond, &m->lock);
+            pthread_mutex_unlock(&m->lock);
+            continue;
+        }
+        m->dialing = 1;
+        pthread_mutex_unlock(&m->lock);
+
+        h2mux_conn *fresh = dial_conn(m, err, errlen);
+        pthread_mutex_lock(&m->lock);
+        m->dialing = 0;
+        if (fresh && !m->stopped) {
+            /* Give m->current its own ref; caller keeps fresh's initial ref. */
+            pthread_mutex_lock(&fresh->state_lock);
+            fresh->refcnt++;
+            pthread_mutex_unlock(&fresh->state_lock);
+            m->current = fresh;
+        }
+        pthread_cond_broadcast(&m->dial_cond);
+        int stopped = m->stopped;
+        pthread_mutex_unlock(&m->lock);
+
+        if (!fresh)
+            return NULL;
+        if (stopped) {
+            conn_unref(fresh);
+            snprintf(err, errlen, "h2mux: stopped");
+            return NULL;
+        }
+        *reused = 0;
+        return fresh;
+    }
+}
+
+/* Return values: 0 = ok, 1 = conn unusable (retry with fresh conn), -1 = fatal */
+static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t hlen,
+                               nk_h2mux_stream **out, char *err, size_t errlen)
+{
+    nk_h2mux_stream *s = (nk_h2mux_stream *)calloc(1, sizeof(*s));
+    if (!s) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    if (pthread_cond_init(&s->rx_cond, NULL) != 0) {
+        free(s);
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    s->conn = c;
+
+    pthread_mutex_lock(&c->write_lock);
+    pthread_mutex_lock(&c->state_lock);
+    if (c->dead || c->goaway_recv || c->active_streams >= c->peer_max_streams ||
+        c->next_stream_id >= 0x7FFFFFF0u) {
+        pthread_mutex_unlock(&c->state_lock);
+        pthread_mutex_unlock(&c->write_lock);
+        pthread_cond_destroy(&s->rx_cond);
+        free(s);
+        return 1;
+    }
+    uint32_t sid = c->next_stream_id;
+    c->next_stream_id += 2;
+    s->sid = sid;
+    s->peer_stream_window = c->peer_init_window;
+    size_t b = bucket_for(sid);
+    s->next = c->buckets[b];
+    c->buckets[b] = s;
+    c->active_streams++;
+    c->refcnt++; /* stream owns a ref on c */
+    uint32_t max_frame = c->peer_max_frame;
+    pthread_mutex_unlock(&c->state_lock);
+
+    int send_ok = 1;
+    size_t off = 0;
+    int first = 1;
+    while (off < hlen || first) {
+        size_t n = hlen - off;
+        if (n > max_frame)
+            n = max_frame;
+        int last = off + n >= hlen;
+        uint8_t flags = last ? H2_FLAG_END_HEADERS : 0;
+        if (send_frame_locked(c, first ? H2_FRAME_HEADERS : H2_FRAME_CONT, flags, sid, hpack + off,
+                              (uint32_t)n) < 0) {
+            send_ok = 0;
+            break;
+        }
+        off += n;
+        first = 0;
+    }
+    pthread_mutex_unlock(&c->write_lock);
+
+    if (!send_ok) {
+        pthread_mutex_lock(&c->state_lock);
+        nk_h2mux_stream **slot = &c->buckets[b];
+        while (*slot && *slot != s)
+            slot = &(*slot)->next;
+        if (*slot == s)
+            *slot = s->next;
+        c->active_streams--;
+        if (c->active_streams == 0)
+            c->last_active_ms = monotonic_ms();
+        pthread_mutex_unlock(&c->state_lock);
+        conn_fail(c);
+        pthread_cond_destroy(&s->rx_cond);
+        free(s->rx_buf);
+        free(s);
+        conn_unref(c);
+        snprintf(err, errlen, "h2mux: send headers failed");
+        return 1;
+    }
+    *out = s;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* public API                                                          */
+/* ------------------------------------------------------------------ */
+
+nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns,
+                              nk_h2mux_dial_fn dial, void *dial_ctx)
+{
+    nk_h2mux *m = (nk_h2mux *)calloc(1, sizeof(*m));
+    if (!m)
+        return NULL;
+    m->ob = ob;
+    m->dial_fn = dial;
+    m->dial_ctx = dial_ctx;
+    nk_xhttp_resolve(ob, &m->o);
+
+    struct in6_addr literal;
+    const char *host = m->o.host ? m->o.host : "";
+    if (inet_pton(AF_INET6, host, &literal) == 1)
+        snprintf(m->host, sizeof(m->host), "[%s]", host);
+    else
+        snprintf(m->host, sizeof(m->host), "%s", host);
+
+    if (tls) {
+        m->tls = *tls;
+        m->tls.hy2 = NULL;
+        m->tls.h2mux = NULL;
+        if (tls->sni) {
+            snprintf(m->sni_buf, sizeof(m->sni_buf), "%s", tls->sni);
+            m->tls.sni = m->sni_buf;
+        }
+        if (tls->alpn) {
+            snprintf(m->alpn_buf, sizeof(m->alpn_buf), "%s", tls->alpn);
+            m->tls.alpn = m->alpn_buf;
+        }
+        if (tls->ca_file) {
+            snprintf(m->ca_buf, sizeof(m->ca_buf), "%s", tls->ca_file);
+            m->tls.ca_file = m->ca_buf;
+        }
+        if (tls->reality_pubkey) {
+            memcpy(m->pub, tls->reality_pubkey, 32);
+            m->tls.reality_pubkey = m->pub;
+        }
+        if (tls->reality_shortid && tls->reality_shortid_len) {
+            size_t n = tls->reality_shortid_len > sizeof(m->sid) ? sizeof(m->sid)
+                                                                 : tls->reality_shortid_len;
+            memcpy(m->sid, tls->reality_shortid, n);
+            m->tls.reality_shortid = m->sid;
+            m->tls.reality_shortid_len = n;
+        }
+    }
+
+    if (max_conns > 0 && max_conns <= 16) {
+        m->local_stream_win = 64u * 1024u;
+        m->local_conn_win = 512u * 1024u;
+        m->rx_init_cap = 16u * 1024u;
+        m->stream_wu_thresh = 32u * 1024u;
+        m->conn_wu_thresh = 128u * 1024u;
+    } else {
+        m->local_stream_win = 1024u * 1024u;
+        m->local_conn_win = 8u * 1024u * 1024u;
+        m->rx_init_cap = 32u * 1024u;
+        m->stream_wu_thresh = 256u * 1024u;
+        m->conn_wu_thresh = 1024u * 1024u;
+    }
+    /* Fit 9-byte H2 frame header + DATA payload inside a single 16 KiB TLS record. */
+    m->post_size = m->o.post_size < (16384 - 9) ? m->o.post_size : (16384 - 9);
+    if (m->post_size < 512)
+        m->post_size = 512;
+
+    pthread_mutex_init(&m->lock, NULL);
+    pthread_cond_init(&m->dial_cond, NULL);
+    pthread_cond_init(&m->done_cond, NULL);
+    return m;
+}
+
+nk_h2mux *nk_h2mux_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns)
+{
+    return nk_h2mux_new_custom(ob, tls, max_conns, NULL, NULL);
+}
+
+int nk_h2mux_packet_size(const nk_h2mux *m)
+{
+    return m ? m->post_size : 16375;
+}
+
+void nk_h2mux_stop(nk_h2mux *m)
+{
+    if (!m)
+        return;
+    h2mux_conn *drop_cur = NULL;
+    pthread_mutex_lock(&m->lock);
+    m->stopped = 1;
+    drop_cur = m->current;
+    m->current = NULL;
+    pthread_cond_broadcast(&m->dial_cond);
+    for (h2mux_conn *c = m->conns; c; c = c->next)
+        conn_fail(c);
+    pthread_mutex_unlock(&m->lock);
+    conn_unref(drop_cur);
+}
+
+void nk_h2mux_free(nk_h2mux *m)
+{
+    if (!m)
+        return;
+    nk_h2mux_stop(m);
+    pthread_mutex_lock(&m->lock);
+    while (m->live_conns > 0 || m->live_readers > 0)
+        pthread_cond_wait(&m->done_cond, &m->lock);
+    pthread_mutex_unlock(&m->lock);
+    pthread_cond_destroy(&m->done_cond);
+    pthread_cond_destroy(&m->dial_cond);
+    pthread_mutex_destroy(&m->lock);
+    free(m);
+}
+
+nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen)
+{
+    if (!m) {
+        snprintf(err, errlen, "h2mux: not initialized");
+        return NULL;
+    }
+    char *head = (char *)malloc(8192);
+    if (!head) {
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    size_t head_len = 0;
+    if (nk_xhttp_build_stream_one_head(m->ob, &m->o, m->host, head, 8192, &head_len, err,
+                                       errlen) != 0) {
+        free(head);
+        return NULL;
+    }
+    unsigned char *hpack = NULL;
+    size_t hpack_cap = 0;
+    int is_tls = m->dial_fn ? 0 : 1;
+    int blen = nk_h2_encode_head(head, head_len, is_tls, &hpack, &hpack_cap, err, errlen);
+    free(head);
+    if (blen < 0) {
+        free(hpack);
+        return NULL;
+    }
+
+    nk_h2mux_stream *stream = NULL;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int reused = 0;
+        h2mux_conn *c = acquire_conn(m, &reused, err, errlen);
+        if (!c)
+            break;
+        int rc = open_stream_on_conn(c, hpack, (size_t)blen, &stream, err, errlen);
+        if (rc == 0) {
+            conn_unref(c);
+            break;
+        }
+        detach_current(m, c);
+        conn_unref(c);
+        if (rc < 0 || !reused)
+            break;
+    }
+    free(hpack);
+    return stream;
+}
+
+int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
+{
+    if (!s)
+        return -1;
+    h2mux_conn *c = s->conn;
+    pthread_mutex_lock(&c->state_lock);
+    while (!s->headers_done && !s->remote_eof && !s->reset && !s->aborted && !c->dead)
+        pthread_cond_wait(&s->rx_cond, &c->state_lock);
+    int ok = s->headers_done && !s->aborted;
+    int eof_ok = s->remote_eof && !s->aborted && !s->reset;
+    pthread_mutex_unlock(&c->state_lock);
+    if (!ok && !eof_ok) {
+        snprintf(err, errlen, "h2mux: stream reset before response");
+        return -1;
+    }
+    return 0;
+}
+
+int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen)
+{
+    if (nk_h2mux_wait_headers(s, err, errlen) < 0)
+        return -1;
+    unsigned char head[2];
+    size_t got = 0;
+    while (got < 2) {
+        ssize_t n = nk_h2mux_read(s, head + got, 2 - got);
+        if (n <= 0) {
+            snprintf(err, errlen, "VLESS response header: stream closed");
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    if (head[0] != 0) {
+        snprintf(err, errlen, "VLESS response version %u unsupported", head[0]);
+        return -1;
+    }
+    size_t addon = head[1];
+    while (addon) {
+        unsigned char tmp[64];
+        size_t want = addon > sizeof(tmp) ? sizeof(tmp) : addon;
+        ssize_t n = nk_h2mux_read(s, tmp, want);
+        if (n <= 0) {
+            snprintf(err, errlen, "VLESS response addons truncated");
+            return -1;
+        }
+        addon -= (size_t)n;
+    }
+    return 0;
+}
+
+ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len)
+{
+    if (!s || !len)
+        return -1;
+    h2mux_conn *c = s->conn;
+    nk_h2mux *m = c->mux;
+    uint32_t conn_inc = 0, stream_inc = 0;
+    ssize_t ret = 0;
+
+    pthread_mutex_lock(&c->state_lock);
+    for (;;) {
+        if (s->aborted) {
+            ret = -1;
+            break;
+        }
+        if (s->rx_len > 0) {
+            size_t take = s->rx_len < len ? s->rx_len : len;
+            size_t first = s->rx_cap - s->rx_head;
+            if (first > take)
+                first = take;
+            memcpy(buf, s->rx_buf + s->rx_head, first);
+            if (take > first)
+                memcpy((uint8_t *)buf + first, s->rx_buf, take - first);
+            s->rx_head = (s->rx_head + take) % s->rx_cap;
+            s->rx_len -= take;
+            c->recv_conn_unacked += (uint32_t)take;
+            s->recv_stream_unacked += (uint32_t)take;
+            if (c->recv_conn_unacked >= m->conn_wu_thresh) {
+                conn_inc = c->recv_conn_unacked;
+                c->recv_conn_unacked = 0;
+            }
+            if (!s->remote_eof && !s->reset && s->recv_stream_unacked >= m->stream_wu_thresh) {
+                stream_inc = s->recv_stream_unacked;
+                s->recv_stream_unacked = 0;
+            }
+            ret = (ssize_t)take;
+            break;
+        }
+        if (s->remote_eof) {
+            ret = 0;
+            break;
+        }
+        if (s->reset || c->dead) {
+            ret = -1;
+            break;
+        }
+        pthread_cond_wait(&s->rx_cond, &c->state_lock);
+    }
+    pthread_mutex_unlock(&c->state_lock);
+
+    if ((conn_inc || stream_inc) && send_window_updates(c, conn_inc, s->sid, stream_inc) < 0)
+        conn_fail(c);
+    return ret;
+}
+
+int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen)
+{
+    if (!s)
+        return -1;
+    h2mux_conn *c = s->conn;
+    const unsigned char *p = (const unsigned char *)data;
+    while (len) {
+        pthread_mutex_lock(&c->state_lock);
+        struct timespec deadline;
+        int have_deadline = 0;
+        while (!s->aborted && !s->reset && !c->dead &&
+               (c->peer_conn_window <= 0 || s->peer_stream_window <= 0)) {
+            if (!have_deadline) {
+                clock_gettime(CLOCK_REALTIME, &deadline);
+                deadline.tv_sec += H2MUX_TX_TIMEOUT_SEC;
+                have_deadline = 1;
+            }
+            if (pthread_cond_timedwait(&c->tx_cond, &c->state_lock, &deadline) == ETIMEDOUT) {
+                pthread_mutex_unlock(&c->state_lock);
+                snprintf(err, errlen, "h2mux: flow control timeout");
+                return -1;
+            }
+        }
+        if (s->aborted || s->reset || c->dead) {
+            pthread_mutex_unlock(&c->state_lock);
+            snprintf(err, errlen, "h2mux: stream closed");
+            return -1;
+        }
+        uint32_t max_data = c->peer_max_frame;
+        if (c->tls && max_data == 16384u)
+            max_data = 16384u - 9u;
+        size_t n = len;
+        if (n > max_data)
+            n = max_data;
+        if (n > (size_t)c->peer_conn_window)
+            n = (size_t)c->peer_conn_window;
+        if (n > (size_t)s->peer_stream_window)
+            n = (size_t)s->peer_stream_window;
+        c->peer_conn_window -= (int32_t)n;
+        s->peer_stream_window -= (int32_t)n;
+        pthread_mutex_unlock(&c->state_lock);
+
+        pthread_mutex_lock(&c->write_lock);
+        int rc = send_frame_locked(c, H2_FRAME_DATA, 0, s->sid, p, (uint32_t)n);
+        pthread_mutex_unlock(&c->write_lock);
+        if (rc < 0) {
+            conn_fail(c);
+            snprintf(err, errlen, "h2mux: send data failed");
+            return -1;
+        }
+        p += n;
+        len -= n;
+    }
+    return 0;
+}
+
+/* Non-blocking stream cancellation safe to call from the TUN event loop. */
+void nk_h2mux_abort(nk_h2mux_stream *s)
+{
+    if (!s)
+        return;
+    h2mux_conn *c = s->conn;
+    pthread_mutex_lock(&c->state_lock);
+    s->aborted = 1;
+    pthread_cond_signal(&s->rx_cond);
+    pthread_cond_broadcast(&c->tx_cond);
+    pthread_mutex_unlock(&c->state_lock);
+}
+
+void nk_h2mux_close(nk_h2mux_stream *s)
+{
+    if (!s)
+        return;
+    h2mux_conn *c = s->conn;
+    nk_h2mux *m = c->mux;
+    uint32_t sid = s->sid;
+    uint32_t conn_inc = 0;
+    int send_rst = 0;
+    int send_end = 0;
+    int kick_drain = 0;
+
+    pthread_mutex_lock(&c->state_lock);
+    s->aborted = 1;
+    if (!s->unlinked) {
+        size_t b = bucket_for(sid);
+        nk_h2mux_stream **slot = &c->buckets[b];
+        while (*slot && *slot != s)
+            slot = &(*slot)->next;
+        if (*slot == s)
+            *slot = s->next;
+        s->unlinked = 1;
+        if (c->active_streams > 0)
+            c->active_streams--;
+        if (c->active_streams == 0) {
+            c->last_active_ms = monotonic_ms();
+            if (c->goaway_recv)
+                kick_drain = 1;
+        }
+    }
+    if (s->rx_len) {
+        c->recv_conn_unacked += (uint32_t)s->rx_len;
+        s->rx_len = 0;
+    }
+    if (!c->dead) {
+        if (c->recv_conn_unacked >= m->conn_wu_thresh) {
+            conn_inc = c->recv_conn_unacked;
+            c->recv_conn_unacked = 0;
+        }
+        if (!s->reset) {
+            if (s->remote_eof)
+                send_end = 1;
+            else
+                send_rst = 1;
+        }
+    }
+    int fd = c->fd;
+    pthread_mutex_unlock(&c->state_lock);
+
+    if (send_rst || send_end || conn_inc) {
+        unsigned char buf[13 + 13];
+        size_t n = 0;
+        if (conn_inc) {
+            put_frame_hdr(buf + n, H2_FRAME_WINDOW, 0, 0, 4);
+            n += 9;
+            put_be32(buf + n, conn_inc);
+            n += 4;
+        }
+        if (send_rst) {
+            put_frame_hdr(buf + n, H2_FRAME_RST, 0, sid, 4);
+            n += 9;
+            put_be32(buf + n, H2_ERR_CANCEL);
+            n += 4;
+        } else if (send_end) {
+            put_frame_hdr(buf + n, H2_FRAME_DATA, H2_FLAG_END_STREAM, sid, 0);
+            n += 9;
+        }
+        pthread_mutex_lock(&c->write_lock);
+        int rc = raw_write(c, buf, n);
+        pthread_mutex_unlock(&c->write_lock);
+        if (rc < 0)
+            conn_fail(c);
+    }
+    if (kick_drain && fd >= 0)
+        shutdown(fd, SHUT_RDWR);
+
+    pthread_cond_destroy(&s->rx_cond);
+    free(s->rx_buf);
+    free(s);
+    conn_unref(c);
+}

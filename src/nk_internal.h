@@ -134,6 +134,8 @@ typedef struct nk_tls nk_tls;
 typedef struct nk_tls_impl nk_tls_impl;
 typedef struct nk_reality nk_reality;
 typedef struct nk_hy2 nk_hy2;
+typedef struct nk_h2mux nk_h2mux;
+typedef struct nk_h2mux_stream nk_h2mux_stream;
 
 typedef struct {
     const char *sni;
@@ -144,11 +146,13 @@ typedef struct {
     const uint8_t *reality_shortid;
     size_t reality_shortid_len;
     nk_hy2 *hy2;
+    nk_h2mux *h2mux;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
 ssize_t nk_tls_read(nk_tls *t, void *buf, size_t len);
 ssize_t nk_tls_write(nk_tls *t, const void *buf, size_t len);
+int nk_tls_pending(const nk_tls *t);
 void nk_tls_close(nk_tls *t);
 const char *nk_tls_backend(void);
 
@@ -163,6 +167,7 @@ const char *nk_tls_lib_backend(void);
 nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
 ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len);
 ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len);
+int nk_reality_pending(const nk_reality *t);
 void nk_reality_close(nk_reality *t);
 
 /* ---------- HTTP/1.1 client connection ---------- */
@@ -235,6 +240,8 @@ void nk_hconn_drain(nk_hconn *c);
 int nk_h2_init(nk_hconn *c, char *err, size_t errlen);
 int nk_h2_enable_duplex(nk_hconn *c);
 void nk_h2_free_duplex(nk_hconn *c);
+int nk_h2_encode_head(const char *head, size_t len, int is_tls, unsigned char **out, size_t *cap,
+                      char *err, size_t errlen);
 int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
                     size_t errlen);
 int nk_h2_send_data(nk_hconn *c, const void *data, size_t len, char *err, size_t errlen);
@@ -371,6 +378,9 @@ typedef struct {
 } nk_xhttp_opts;
 
 void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *out);
+int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o, const char *host,
+                                   char *buf, size_t cap, size_t *out_len, char *err,
+                                   size_t errlen);
 
 typedef struct nk_xhttp nk_xhttp;
 
@@ -383,6 +393,22 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len);
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen);
 int nk_xhttp_packet_size(const nk_xhttp *x);
 
+/* Multiplexed HTTP/2 stream-one pool (h2mux.c) */
+typedef int (*nk_h2mux_dial_fn)(void *ctx, int *fd, nk_tls **tls, char *err, size_t errlen);
+nk_h2mux *nk_h2mux_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns);
+nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns,
+                              nk_h2mux_dial_fn dial, void *dial_ctx);
+void nk_h2mux_stop(nk_h2mux *m);
+void nk_h2mux_free(nk_h2mux *m);
+int nk_h2mux_packet_size(const nk_h2mux *m);
+nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen);
+int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen);
+int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen);
+ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len);
+int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen);
+void nk_h2mux_abort(nk_h2mux_stream *s);
+void nk_h2mux_close(nk_h2mux_stream *s);
+
 nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns);
 void nk_hy2_stop(nk_hy2 *client);
 void nk_hy2_free(nk_hy2 *client);
@@ -393,6 +419,7 @@ typedef struct nk_link nk_link;
 nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2);
 int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header[320],
                  size_t *hlen, char *err, size_t errlen);
+void nk_link_abort(nk_link *x);
 void nk_link_free(nk_link *x);
 int nk_link_down_fd(const nk_link *x);
 int nk_link_begin_down(nk_link *x, char *err, size_t errlen);

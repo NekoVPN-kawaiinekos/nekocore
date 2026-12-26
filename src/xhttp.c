@@ -166,15 +166,42 @@ static void head_add(nk_hconn *c, const char *fmt, ...)
     c->head_len += (size_t)n;
 }
 
-static void make_padding(nk_xhttp *x, char *out, size_t cap)
+static void make_padding_opts(const nk_xhttp_opts *o, char *out, size_t cap)
 {
-    int n = nk_range_rand(x->o.pad_from, x->o.pad_to);
+    int n = nk_range_rand(o->pad_from, o->pad_to);
     if (n < 0)
         n = 0;
     if ((size_t)n + 1 > cap)
         n = (int)cap - 1;
     memset(out, 'X', (size_t)n);
     out[n] = '\0';
+}
+
+static void add_padding_opts(const nk_xhttp_opts *o, const char *host, nk_hconn *c, char *path,
+                             size_t pathcap, const char *scheme)
+{
+    char pad[2048];
+    make_padding_opts(o, pad, sizeof(pad));
+    if (!o->pad_obfs) {
+        /* default: x_padding in the Referer query */
+        const char *base = o->path && *o->path ? o->path : "/";
+        head_add(c, "Referer: %s://%s%s%sx_padding=%s\r\n", scheme, host, base,
+                 strchr(base, '?') ? "&" : "?", pad);
+        return;
+    }
+    const char *place = o->pad_placement;
+    if (!strcmp(place, "header")) {
+        head_add(c, "%s: %s\r\n", o->pad_header, pad);
+    } else if (!strcmp(place, "queryInHeader")) {
+        head_add(c, "%s: %s://%s%s%s%s=%s\r\n", o->pad_header, scheme, host, path,
+                 strchr(path, '?') ? "&" : "?", o->pad_key, pad);
+    } else if (!strcmp(place, "query")) {
+        size_t n = strlen(path);
+        snprintf(path + n, pathcap - n, "%s%s=%s", strchr(path, '?') ? "&" : "?", o->pad_key,
+                 pad);
+    } else if (!strcmp(place, "cookie")) {
+        head_add(c, "Cookie: %s=%s\r\n", o->pad_key, pad);
+    }
 }
 
 /* Builds the request path with session/seq in path or query. */
@@ -211,28 +238,7 @@ static void build_path(nk_xhttp *x, int with_seq, char *out, size_t cap)
 
 static void add_padding(nk_xhttp *x, nk_hconn *c, char *path, size_t pathcap, const char *scheme)
 {
-    char pad[2048];
-    make_padding(x, pad, sizeof(pad));
-    if (!x->o.pad_obfs) {
-        /* default: x_padding in the Referer query */
-        const char *base = x->o.path && *x->o.path ? x->o.path : "/";
-        head_add(c, "Referer: %s://%s%s%sx_padding=%s\r\n", scheme, x->host, base,
-                 strchr(base, '?') ? "&" : "?", pad);
-        return;
-    }
-    const char *place = x->o.pad_placement;
-    if (!strcmp(place, "header")) {
-        head_add(c, "%s: %s\r\n", x->o.pad_header, pad);
-    } else if (!strcmp(place, "queryInHeader")) {
-        head_add(c, "%s: %s://%s%s%s%s=%s\r\n", x->o.pad_header, scheme, x->host, path,
-                 strchr(path, '?') ? "&" : "?", x->o.pad_key, pad);
-    } else if (!strcmp(place, "query")) {
-        size_t n = strlen(path);
-        snprintf(path + n, pathcap - n, "%s%s=%s", strchr(path, '?') ? "&" : "?", x->o.pad_key,
-                 pad);
-    } else if (!strcmp(place, "cookie")) {
-        head_add(c, "Cookie: %s=%s\r\n", x->o.pad_key, pad);
-    }
+    add_padding_opts(&x->o, x->host, c, path, pathcap, scheme);
 }
 
 static void add_common_headers(nk_xhttp *x, nk_hconn *c, const char *scheme, char *path,
@@ -306,6 +312,47 @@ static const char *scheme_for(const nk_xhttp *x)
     return x->ob->security == NK_SEC_NONE ? "http" : "https";
 }
 
+int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o, const char *host,
+                                   char *buf, size_t cap, size_t *out_len, char *err,
+                                   size_t errlen)
+{
+    nk_hconn tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.head = buf;
+    tmp.head_cap = cap;
+
+    const char *base = o->path;
+    size_t plen = strcspn(base, "?");
+    int slash = (!strcmp(o->sess_placement, "path") || !strcmp(o->seq_placement, "path")) &&
+                plen && base[plen - 1] != '/';
+    char path[2048];
+    if (strlen(base) + 2 >= sizeof(path)) {
+        snprintf(err, errlen, "stream path too long");
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s%.*s%s%s", *base == '/' ? "" : "/", (int)plen, base,
+             slash ? "/" : "", base + plen);
+    head_reset(&tmp);
+    int query_padding = o->pad_obfs && !strcmp(o->pad_placement, "query");
+    if (query_padding)
+        add_padding_opts(o, host, &tmp, path, sizeof(path), "https");
+    head_add(&tmp, "%s %s HTTP/1.1\r\n", o->method, path);
+    head_add(&tmp, "Host: %s\r\n", host);
+    for (size_t i = 0; i < ob->nheaders; i++)
+        head_add(&tmp, "%s: %s\r\n", ob->headers[i].key, ob->headers[i].value);
+    if (!query_padding)
+        add_padding_opts(o, host, &tmp, path, sizeof(path), "https");
+    if (!ob->no_grpc_header)
+        head_add(&tmp, "Content-Type: application/grpc\r\n");
+    head_add(&tmp, "\r\n");
+    if (tmp.head_overflow) {
+        snprintf(err, errlen, "stream request headers too large");
+        return -1;
+    }
+    *out_len = tmp.head_len;
+    return 0;
+}
+
 /* Xray's stream-one carries both directions in the same HTTP/2 request.
  * The stream has neither a session ID nor a per-packet sequence number. */
 static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
@@ -315,34 +362,9 @@ static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
         snprintf(err, errlen, "cannot start duplex REALITY stream");
         return -1;
     }
-    const char *base = x->o.path;
-    size_t plen = strcspn(base, "?");
-    int slash = (!strcmp(x->o.sess_placement, "path") || !strcmp(x->o.seq_placement, "path")) &&
-                plen && base[plen - 1] != '/';
-    char path[2048];
-    if (strlen(base) + 2 >= sizeof(path)) {
-        snprintf(err, errlen, "stream path too long");
+    if (nk_xhttp_build_stream_one_head(x->ob, &x->o, x->host, c->head, c->head_cap, &c->head_len,
+                                       err, errlen) != 0)
         return -1;
-    }
-    snprintf(path, sizeof(path), "%s%.*s%s%s", *base == '/' ? "" : "/", (int)plen,
-             base, slash ? "/" : "", base + plen);
-    head_reset(c);
-    int query_padding = x->o.pad_obfs && !strcmp(x->o.pad_placement, "query");
-    if (query_padding)
-        add_padding(x, c, path, sizeof(path), "https");
-    head_add(c, "%s %s HTTP/1.1\r\n", x->o.method, path);
-    head_add(c, "Host: %s\r\n", x->host);
-    for (size_t i = 0; i < x->ob->nheaders; i++)
-        head_add(c, "%s: %s\r\n", x->ob->headers[i].key, x->ob->headers[i].value);
-    if (!query_padding)
-        add_padding(x, c, path, sizeof(path), "https");
-    if (!x->ob->no_grpc_header)
-        head_add(c, "Content-Type: application/grpc\r\n");
-    head_add(c, "\r\n");
-    if (c->head_overflow) {
-        snprintf(err, errlen, "stream request headers too large");
-        return -1;
-    }
     int rc = nk_hconn_send_head(c, c->head, c->head_len, 1, err, errlen);
     /* There will be no further request headers for this connection. */
     free(c->head);
