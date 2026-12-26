@@ -275,6 +275,7 @@ int nk_tcp_listen(const char *host, int port, char *err, size_t errlen)
  * installs this hook before starting workers. Each outbound socket must be
  * protected by the owning VpnService before it can connect. */
 static int protect_socket = -1;
+static uint32_t outbound_mark = 0;
 static pthread_mutex_t protect_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void nk_set_protect_socket(int fd)
@@ -282,8 +283,21 @@ void nk_set_protect_socket(int fd)
     protect_socket = fd;
 }
 
+void nk_set_outbound_mark(uint32_t mark)
+{
+    outbound_mark = mark;
+}
+
 static int protect_outbound(int fd)
 {
+#if defined(__linux__) && defined(SO_MARK)
+    if (outbound_mark != 0) {
+        if (setsockopt(fd, SOL_SOCKET, SO_MARK, &outbound_mark, sizeof(outbound_mark)) != 0) {
+            NK_LOGW("SO_MARK 0x%x: %s", outbound_mark, strerror(errno));
+            return -1;
+        }
+    }
+#endif
     if (protect_socket < 0)
         return 0;
     union {

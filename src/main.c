@@ -1,12 +1,17 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <linux/if.h>
+#include <linux/if_tun.h>
+#include <sys/ioctl.h>
 #include <sys/un.h>
 #endif
 
@@ -25,9 +30,9 @@ static void usage(FILE *out)
             "nekocore %s - compact Xray-compatible client core\n"
             "\n"
             "usage:\n"
-            "  nekocore run  -c <config> [-p <profile>] [-t <tag>] [-l host:port]\n"
+            "  nekocore run  -c <config> [-test] [-p <profile>] [-t <tag>] [-l host:port]\n"
             "                [--insecure] [--ca <pem>] [--max-conns N] [--http1] [--gid N]\n"
-            "                [--tun-fd N] [-v|-q]\n"
+            "                [--tun <ifname>] [--mtu N] [--mark N] [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
             "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
             "  nekocore list -c <config>\n"
@@ -251,6 +256,26 @@ fail:
         close(opts->tun_fd);
     return NULL;
 }
+
+static int open_tun_device(const char *ifname, char *err, size_t errlen)
+{
+    int fd = open("/dev/net/tun", O_RDWR);
+    if (fd < 0) {
+        snprintf(err, errlen, "open /dev/net/tun: %s", strerror(errno));
+        return -1;
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+    if (ifname && *ifname)
+        snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    if (ioctl(fd, TUNSETIFF, &ifr) != 0) {
+        snprintf(err, errlen, "TUNSETIFF %s: %s", ifname ? ifname : "", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 #endif
 
 static int cmd_run(int argc, char **argv)
@@ -263,8 +288,12 @@ static int cmd_run(int argc, char **argv)
     int insecure = 0;
     int max_conns = 0;
     int http1 = 0;
+    int test_only = 0;
     int gid = 0;
     int tun_fd = -1;
+    int tun_mtu = 0;
+    uint32_t fwmark = 0;
+    const char *tun_name = NULL;
     const char *tun_socket = NULL;
     int verbose = 0;
 
@@ -285,6 +314,8 @@ static int cmd_run(int argc, char **argv)
             max_conns = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--http1"))
             http1 = 1;
+        else if (!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test"))
+            test_only = 1;
         else if (!strcmp(argv[i], "--gid") && i + 1 < argc)
             gid = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tun-fd") && i + 1 < argc) {
@@ -294,7 +325,19 @@ static int cmd_run(int argc, char **argv)
                 return 1;
             tun_fd = (int)value;
         }
+        else if (!strcmp(argv[i], "--mtu") && i + 1 < argc) {
+            tun_mtu = atoi(argv[++i]);
+        }
+        else if (!strcmp(argv[i], "--mark") && i + 1 < argc) {
+            char *end;
+            unsigned long v = strtoul(argv[++i], &end, 0);
+            if (*end || v > UINT32_MAX)
+                return 1;
+            fwmark = (uint32_t)v;
+        }
 #ifdef __linux__
+        else if (!strcmp(argv[i], "--tun") && i + 1 < argc)
+            tun_name = argv[++i];
         else if (!strcmp(argv[i], "--tun-socket") && i + 1 < argc)
             tun_socket = argv[++i];
 #endif
@@ -308,10 +351,27 @@ static int cmd_run(int argc, char **argv)
             return 1;
         }
     }
-    if (tun_socket ? (config || tun_fd >= 0) : !config) {
+    if (tun_socket ? (config || tun_fd >= 0 || tun_name) : !config) {
         usage(stderr);
         return 1;
     }
+    if (!ca) {
+        const char *env_ca = getenv("SSL_CERT_FILE");
+        if (env_ca && *env_ca)
+            ca = env_ca;
+    }
+    int owned_tun_fd = -1;
+#ifdef __linux__
+    if (tun_name && !test_only) {
+        char terr[256];
+        owned_tun_fd = open_tun_device(tun_name, terr, sizeof(terr));
+        if (owned_tun_fd < 0) {
+            fprintf(stderr, "nekocore: %s\n", terr);
+            return 1;
+        }
+        tun_fd = owned_tun_fd;
+    }
+#endif
     if (verbose > 0)
         nk_log_set_level(NK_LOG_DEBUG);
     else if (verbose < 0)
@@ -330,6 +390,8 @@ static int cmd_run(int argc, char **argv)
     opts.http1 = http1;
     opts.gid = gid;
     opts.tun_fd = tun_fd;
+    opts.tun_mtu = tun_mtu;
+    opts.fwmark = fwmark;
 
     nk_config *cfg;
 #ifdef __linux__
@@ -349,6 +411,12 @@ static int cmd_run(int argc, char **argv)
         nk_config_free(cfg);
         return 1;
     }
+    if (test_only) {
+        printf("nekocore: config ok\n");
+        nk_runtime_free(rt);
+        nk_config_free(cfg);
+        return 0;
+    }
 
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -364,6 +432,8 @@ static int cmd_run(int argc, char **argv)
     g_rt = NULL;
     nk_runtime_free(rt);
     nk_config_free(cfg);
+    if (owned_tun_fd >= 0)
+        close(owned_tun_fd);
     return rc == 0 ? 0 : 1;
 }
 

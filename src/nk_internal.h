@@ -121,6 +121,7 @@ typedef struct {
 
 int nk_tcp_listen(const char *host, int port, char *err, size_t errlen);
 void nk_set_protect_socket(int fd);
+void nk_set_outbound_mark(uint32_t mark);
 int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen);
 int nk_udp_connect(const char *host, int port);
 int nk_set_nonblock(int fd, int on);
@@ -406,13 +407,15 @@ struct nk_outbound {
     int dnstt_enc;
     int dnstt_mtu;
     int dnstt_raw;
+    uint32_t fwmark; /* streamSettings.sockopt.mark */
 };
 
 enum {
     NK_IN_SOCKS = 0,
     NK_IN_HTTP,
     NK_IN_TPROXY,
-    NK_IN_DOKODEMO
+    NK_IN_DOKODEMO,
+    NK_IN_REDIRECT
 };
 
 typedef struct {
@@ -423,6 +426,7 @@ typedef struct {
     int dest_port;
     char *user; /* optional inbound auth */
     char *pass;
+    int proto_mask; /* 1=tcp, 2=udp, 3=both */
 } nk_inbound;
 
 typedef struct {
@@ -432,6 +436,8 @@ typedef struct {
     nk_inbound *inbounds;
     size_t ninbounds;
     char *socks_listen;
+    char *tun_name; /* optional Xray JSON protocol:"tun" inbound */
+    int tun_mtu;
 } nk_profile;
 
 struct nk_config {

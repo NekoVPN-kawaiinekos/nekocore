@@ -667,6 +667,11 @@ static int parse_dnstt_json(nk_outbound *ob, nk_arena *a, const nk_json *o, int 
         ob->addr = ob->dnstt_resolver ? ob->dnstt_resolver : ob->dnstt_domain;
     ob->network = NK_NET_DNSTT;
     ob->security = NK_SEC_NONE;
+    {
+        int mk = nk_json_int(nk_json_get(nk_json_get(nk_json_get(o, "streamSettings"), "sockopt"), "mark"), 0);
+        if (mk > 0)
+            ob->fwmark = (uint32_t)mk;
+    }
     outbound_defaults(ob);
     return 0;
 }
@@ -720,6 +725,11 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
 
     if (parse_finalmask_udp(ob, a, nk_json_get(ss, "finalmask")) != 0)
         return -1;
+    {
+        int mk = nk_json_int(nk_json_get(nk_json_get(ss, "sockopt"), "mark"), 0);
+        if (mk > 0)
+            ob->fwmark = (uint32_t)mk;
+    }
     return hy2_valid(ob) ? 0 : -1;
 }
 
@@ -829,6 +839,11 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     }
     if (parse_finalmask_tcp(ob, nk_json_get(ss, "finalmask")) != 0)
         return -1;
+    {
+        int mk = nk_json_int(nk_json_get(nk_json_get(ss, "sockopt"), "mark"), 0);
+        if (mk > 0)
+            ob->fwmark = (uint32_t)mk;
+    }
     outbound_defaults(ob);
     return 0;
 }
@@ -1114,12 +1129,25 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
         for (size_t i = 0; p->inbounds && i < icount; i++) {
             const nk_json *in = nk_json_at(inbounds, i);
             const char *proto = jstr(in, "protocol");
+            if (proto && !strcmp(proto, "tun")) {
+                const nk_json *st = nk_json_get(in, "settings");
+                const char *tname = jstr(st, "name");
+                if (!tname)
+                    tname = jstr(st, "interfaceName");
+                p->tun_name = nk_arena_strdup(a, (tname && *tname) ? tname : "neko0");
+                int mtu = nk_json_int(nk_json_get(st, "MTU"), 0);
+                if (mtu <= 0)
+                    mtu = nk_json_int(nk_json_get(st, "mtu"), 0);
+                p->tun_mtu = (mtu >= 1280 && mtu <= 1500) ? mtu : 1400;
+                continue;
+            }
             int port = nk_json_int(nk_json_get(in, "port"), 0);
             const char *listen = jstr(in, "listen");
             if (!proto || port <= 0)
                 continue;
             nk_inbound ib;
             memset(&ib, 0, sizeof(ib));
+            ib.proto_mask = 3;
             ib.listen = nk_arena_strdup(a, listen ? listen : "127.0.0.1");
             if (!ib.listen)
                 continue;
@@ -1132,6 +1160,16 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
                     ib.user = jstr_dup(a, acct, "user");
                     ib.pass = jstr_dup(a, acct, "pass");
                 }
+                const char *netw = jstr(st, "network");
+                if (netw && *netw) {
+                    int m = 0;
+                    if (strstr(netw, "tcp"))
+                        m |= 1;
+                    if (strstr(netw, "udp"))
+                        m |= 2;
+                    if (m)
+                        ib.proto_mask = m;
+                }
             }
             if (!strcmp(proto, "socks")) {
                 ib.type = NK_IN_SOCKS;
@@ -1143,7 +1181,12 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
             } else if (!strcmp(proto, "dokodemo-door")) {
                 const nk_json *sockopt = nk_json_get(nk_json_get(in, "streamSettings"), "sockopt");
                 const char *tproxy = jstr(sockopt, "tproxy");
-                if (tproxy && strcmp(tproxy, "off")) {
+                if (tproxy && !strcmp(tproxy, "redirect")) {
+                    ib.type = NK_IN_REDIRECT;
+                } else if (tproxy && strcmp(tproxy, "off")) {
+                    /* UDP-only TProxy inbound shares port with TCP redirect in Hybrid mode. */
+                    if (!(ib.proto_mask & 1))
+                        continue;
                     ib.type = NK_IN_TPROXY;
                 } else {
                     const nk_json *settings = nk_json_get(in, "settings");

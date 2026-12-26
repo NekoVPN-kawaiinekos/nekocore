@@ -45,6 +45,7 @@ typedef struct {
     int tun_fd;          /* TUN file descriptor to serve, -1/0 = none (non-root VPN) */
     int tun_mtu;         /* Dual-stack TUN MTU, 1280-1500, 0 = 1500 */
     int tun_control;     /* optional connected supervisor socket, 0 = none */
+    uint32_t fwmark;     /* Linux SO_MARK for outbound sockets, 0 = none */
 } nk_run_opts;
 
 /* ---- configuration ---- */

@@ -4,6 +4,11 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __linux__
+#include <linux/if.h>
+#include <linux/if_tun.h>
+#include <sys/ioctl.h>
+#endif
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -14,6 +19,9 @@
 
 #ifndef IP_TRANSPARENT
 #define IP_TRANSPARENT 19
+#endif
+#ifndef SO_ORIGINAL_DST
+#define SO_ORIGINAL_DST 80
 #endif
 
 #define NK_STACK_SIZE (96 * 1024)
@@ -34,6 +42,7 @@ struct nk_runtime {
     int http1;
     int gid;
     int tun_fd, tun_mtu, tun_control;
+    const char *tun_name;
     char *listen_override;
     pthread_mutex_t lock;
     pthread_cond_t drained;
@@ -517,6 +526,35 @@ static void *conn_entry(void *arg)
         }
         break;
     }
+    case NK_IN_REDIRECT: {
+#ifdef __linux__
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        int ok = getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, &ss, &sl) == 0;
+#ifdef SOL_IPV6
+        if (!ok) {
+            sl = sizeof(ss);
+            ok = getsockopt(fd, SOL_IPV6, SO_ORIGINAL_DST, &ss, &sl) == 0;
+        }
+#endif
+        if (ok) {
+            char host[256] = { 0 };
+            int port = 0;
+            if (ss.ss_family == AF_INET) {
+                struct sockaddr_in *in = (struct sockaddr_in *)&ss;
+                inet_ntop(AF_INET, &in->sin_addr, host, sizeof(host));
+                port = ntohs(in->sin_port);
+            } else if (ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&ss;
+                inet_ntop(AF_INET6, &in6->sin6_addr, host, sizeof(host));
+                port = ntohs(in6->sin6_port);
+            }
+            if (port)
+                tunnel(rt, fd, host, port, NULL, 0);
+        }
+#endif
+        break;
+    }
     case NK_IN_DOKODEMO:
         tunnel(rt, fd, j->dest_host, j->dest_port, NULL, 0);
         break;
@@ -780,8 +818,13 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     rt->http1 = opts->http1;
     rt->gid = opts->gid;
     rt->tun_fd = opts->tun_fd;
-    rt->tun_mtu = opts->tun_mtu ? opts->tun_mtu : 1500;
+    rt->tun_name = p->tun_name;
+    rt->tun_mtu = opts->tun_mtu ? opts->tun_mtu : (p->tun_mtu ? p->tun_mtu : 1500);
     rt->tun_control = opts->tun_control > 0 ? opts->tun_control : -1;
+    if (opts->fwmark)
+        nk_set_outbound_mark(opts->fwmark);
+    else if (pick->fwmark)
+        nk_set_outbound_mark(pick->fwmark);
     rt->stop_pipe[0] = rt->stop_pipe[1] = -1;
     pthread_mutex_init(&rt->lock, NULL);
     pthread_cond_init(&rt->drained, NULL);
@@ -891,6 +934,8 @@ int nk_runtime_run(nk_runtime *rt)
     nk_set_nonblock(rt->stop_pipe[1], 1);
 
     int rc = -1;
+    int run_tun_fd = rt->tun_fd;
+    int owned_tun_fd = -1;
     size_t opened = 0;
     for (size_t i = 0; i < rt->ninbounds; i++) {
         nk_listener *l = &ls[opened++];
@@ -932,14 +977,38 @@ int nk_runtime_run(nk_runtime *rt)
     /* Own lwIP on this thread. A broken VPN must take the proxy listeners
      * down too, otherwise a child with no packet path can look healthy. */
     rc = 0;
-    if (rt->tun_fd > 0) {
-        rc = nk_tun_run(rt->tun_fd, rt->tun_mtu, rt->tun_control, rt->max_conns, rt->ob, &plan.tls,
+#ifdef __linux__
+    if (run_tun_fd <= 0 && rt->tun_name && *rt->tun_name) {
+        owned_tun_fd = open("/dev/net/tun", O_RDWR);
+        if (owned_tun_fd < 0) {
+            NK_LOGE("open /dev/net/tun: %s", strerror(errno));
+            rc = -1;
+            goto finish;
+        }
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof(ifr));
+        ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+        snprintf(ifr.ifr_name, IFNAMSIZ, "%s", rt->tun_name);
+        if (ioctl(owned_tun_fd, TUNSETIFF, &ifr) != 0) {
+            NK_LOGE("TUNSETIFF %s: %s", rt->tun_name, strerror(errno));
+            close(owned_tun_fd);
+            owned_tun_fd = -1;
+            rc = -1;
+            goto finish;
+        }
+        run_tun_fd = owned_tun_fd;
+    }
+#endif
+    if (run_tun_fd > 0) {
+        rc = nk_tun_run(run_tun_fd, rt->tun_mtu, rt->tun_control, rt->max_conns, rt->ob, &plan.tls,
                         plan.h2, &rt->stop, err, sizeof(err));
         if (rc != 0)
             NK_LOGE("%s", err);
     }
 finish:
-    if (rc != 0 || rt->tun_fd > 0)
+    if (owned_tun_fd >= 0)
+        close(owned_tun_fd);
+    if (rc != 0 || run_tun_fd > 0)
         nk_runtime_stop(rt);
     for (size_t i = 0; i < opened; i++) {
         nk_listener *l = &ls[i];
