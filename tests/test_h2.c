@@ -40,7 +40,11 @@ static void duplex(int reset)
     assert(!nk_h2_init(c, err, sizeof(err)));
     assert(!nk_h2_enable_duplex(c));
     assert(!nk_read_full(peer, preface, sizeof(preface)));
-    check_frame(peer, 4, 0, 0, "", 0);
+    /* SETTINGS(INITIAL_WINDOW_SIZE = 2 MiB) + connection WINDOW_UPDATE(4 MiB - 65535) */
+    const unsigned char want_settings[] = { 0, 4, 0x00, 0x20, 0x00, 0x00 };
+    const unsigned char want_conn_wu[] = { 0x00, 0x3f, 0x00, 0x01 };
+    check_frame(peer, 4, 0, 0, (const char *)want_settings, sizeof(want_settings));
+    check_frame(peer, 8, 0, 0, (const char *)want_conn_wu, sizeof(want_conn_wu));
     c->h2_stream = 1;
     c->h2_peer_stream_window = c->h2_peer_window = 3;
     pthread_t thread;
@@ -56,8 +60,7 @@ static void duplex(int reset)
     char buf[10];
     assert(nk_h2_read_body(c, buf, sizeof(buf)) == 1 && buf[0] == 'x');
     check_frame(peer, 6, 1, 0, "12345678", 8);
-    check_frame(peer, 8, 0, 0, "\0\0\0\3", 4);
-    check_frame(peer, 8, 0, 1, "\0\0\0\3", 4);
+    assert(c->h2_recv_conn_unacked == 3 && c->h2_recv_stream_unacked == 3);
     if (reset) {
         const unsigned char rst[] = {0,0,4, 3,0, 0,0,0,1, 0,0,0,8};
         assert(!nk_write_all(peer, rst, sizeof(rst)));

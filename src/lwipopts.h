@@ -20,20 +20,24 @@
 #define MEM_ALIGNMENT 4
 #define MEM_LIBC_MALLOC 1
 #define MEMP_MEM_MALLOC 1
-#define MEM_SIZE (8 * 1024)
-#define PBUF_POOL_SIZE 16
+#define MEM_SIZE (64 * 1024)
+#define PBUF_POOL_SIZE 128
 #define PBUF_POOL_BUFSIZE 1600
-#define MEMP_NUM_PBUF 16
-#define MEMP_NUM_TCP_PCB 16
+#define MEMP_NUM_PBUF 128
+#define MEMP_NUM_TCP_PCB 64
 #define MEMP_NUM_TCP_PCB_LISTEN 1
 #define TCP_LISTEN_BACKLOG 1
-#define MEMP_NUM_TCP_SEG 48
+#define MEMP_NUM_TCP_SEG 256
 
 #define TCP_MSS 1400
-#define TCP_WND (6 * TCP_MSS)
-#define TCP_SND_BUF (6 * TCP_MSS)
-#define TCP_SND_QUEUELEN 12
-#define TCP_QUEUE_OOSEQ 0
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 2
+#define TCP_WND (128 * 1024)
+#define TCP_SND_BUF (128 * 1024)
+#define TCP_SNDLOWAT (16 * TCP_MSS)
+#define TCP_SND_QUEUELEN 256
+#define TCP_QUEUE_OOSEQ 1
+#define LWIP_TCP_SACK_OUT 1
 
 #define LWIP_IPV4 1
 #define LWIP_IPV6 1
@@ -80,8 +84,6 @@
 #define CHECKSUM_CHECK_UDP 0
 #define CHECKSUM_CHECK_IP 0
 #define LWIP_DEBUG 0
-#define LWIP_WND_SCALE 0
-#define LWIP_TCP_SACK_OUT 0
 #define LWIP_TCP_KEEPALIVE 1
 
 /* Provided by tun.c (wraps nk_rand32). */

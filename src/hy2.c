@@ -12,12 +12,17 @@
 #include <time.h>
 #include <unistd.h>
 
-#define FLOW_COUNT 32
-#define WINDOW 32768
+#define FLOW_COUNT 64
+#define INIT_RX_BUF 32768
+#define LOW_WINDOW (64 * 1024)
+#define NORM_RX_WINDOW (2 * 1024 * 1024)
+#define NORM_TX_WINDOW (1024 * 1024)
 #define MAX_UDP 4094
 #define MAX_FRAGS 8
-#define QUIC_MTU 1200
+#define QUIC_MAX_PKT 1500
+#define QUIC_TX_MTU 1350
 #define DGRAM_SIZE 1100
+#define IO_BATCH 256
 
 typedef struct {
     int fd, udp;
@@ -25,11 +30,16 @@ typedef struct {
 } request;
 
 typedef struct {
-    /* The QUIC library borrows unsent and unacknowledged bytes. Reuse
-     * only the portion released by acked_stream_data_offset. */
-    uint8_t tx[WINDOW], rx[WINDOW];
+    /* The QUIC library borrows unsent and unacknowledged bytes in tx. Reuse
+     * only the portion released by acked_stream_data_offset. tx is allocated
+     * once at flow open so its address never moves while unacked data exists.
+     * rx is a ring buffer that starts small (32 KiB) and grows lazily up to
+     * c->rx_window only when a bulk download fills it. */
+    uint8_t *tx;
+    size_t tx_cap;
+    uint8_t *rx;
+    size_t rx_cap, rx_head, rx_len;
     uint64_t ack, sent, end;
-    size_t pending;
     int ready, fin;
 } tcp_buf;
 
@@ -61,11 +71,18 @@ typedef struct {
     uint8_t request[HY2_AUTH_CAP], response[16384];
     size_t ctrl_sent, req_len, req_sent, resp_len;
     unsigned cursor;
+    int more_io;
 } session;
 
 struct nk_hy2 {
     const nk_outbound *ob;
     const char *ca_file;
+    size_t rx_window;
+    size_t tx_window;
+    size_t conn_window;
+    int udp_sockbuf;
+    int pair_buf;
+    unsigned max_flows;
     int control[2];
     pthread_t thread;
     session s;
@@ -96,14 +113,48 @@ static int new_id(ngtcp2_conn *conn, ngtcp2_cid *cid, ngtcp2_stateless_reset_tok
 
 static void grant(ngtcp2_conn *conn, int64_t id, size_t n)
 {
+    if (!n)
+        return;
     ngtcp2_conn_extend_max_stream_offset(conn, id, n);
     ngtcp2_conn_extend_max_offset(conn, n);
+}
+
+static int rx_grow(tcp_buf *b, size_t need, size_t limit)
+{
+    if (need <= b->rx_cap)
+        return 0;
+    if (need > limit)
+        return -1;
+    size_t ncap = b->rx_cap ? b->rx_cap : INIT_RX_BUF;
+    while (ncap < need && ncap < limit)
+        ncap <<= 1;
+    if (ncap > limit)
+        ncap = limit;
+    if (ncap < need)
+        return -1;
+    uint8_t *nb = malloc(ncap);
+    if (!nb)
+        return -1;
+    if (b->rx_len) {
+        size_t first = b->rx_cap - b->rx_head;
+        if (first > b->rx_len)
+            first = b->rx_len;
+        memcpy(nb, b->rx + b->rx_head, first);
+        if (b->rx_len > first)
+            memcpy(nb + first, b->rx, b->rx_len - first);
+    }
+    free(b->rx);
+    b->rx = nb;
+    b->rx_cap = ncap;
+    b->rx_head = 0;
+    return 0;
 }
 
 static int receive_stream(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t offset,
                           const uint8_t *data, size_t len, void *ctx, void *user)
 {
-    session *s = &((nk_hy2 *)ctx)->s;
+    nk_hy2 *c = ctx;
+    session *s = &c->s;
     int fin = flags & NGTCP2_STREAM_DATA_FLAG_FIN;
     if (id == 0 && s->state == AUTH) {
         if (len > sizeof(s->response) - s->resp_len)
@@ -129,21 +180,31 @@ static int receive_stream(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_
         return 0;
     }
     tcp_buf *b = f->tcp;
-    if (len > WINDOW - b->pending)
+    if (len > c->rx_window - b->rx_len)
         return NGTCP2_ERR_CALLBACK_FAILURE;
-    if (len)
-        memcpy(b->rx + b->pending, data, len);
-    b->pending += len;
+    if (b->rx_len + len > b->rx_cap && rx_grow(b, b->rx_len + len, c->rx_window))
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (len) {
+        size_t tail = (b->rx_head + b->rx_len) % b->rx_cap;
+        size_t first = b->rx_cap - tail;
+        if (first > len)
+            first = len;
+        memcpy(b->rx + tail, data, first);
+        if (len > first)
+            memcpy(b->rx, data + first, len - first);
+        b->rx_len += len;
+    }
     if (!b->ready) {
-        int n = hy2_tcp_reply(b->rx, b->pending);
+        /* Before ready, rx_head is always 0 and rx_len <= rx_cap, so contiguous. */
+        int n = hy2_tcp_reply(b->rx, b->rx_len);
         if (n < 0 || (!n && fin)) {
             f->dead = 1;
             return 0;
         }
         if (n) {
             b->ready = 1;
-            b->pending -= n;
-            memmove(b->rx, b->rx + n, b->pending);
+            b->rx_head = (b->rx_head + (size_t)n) % b->rx_cap;
+            b->rx_len -= (size_t)n;
             grant(conn, id, (size_t)n);
         }
     }
@@ -163,8 +224,17 @@ static int acknowledged(ngtcp2_conn *conn, int64_t id, uint64_t offset, uint64_t
 static int stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t error,
                          void *ctx, void *user)
 {
+    (void)conn;
+    (void)flags;
+    (void)id;
+    (void)error;
     flow *f = user;
-    if (f)
+    if (!f)
+        return 0;
+    f->stream = -1;
+    if (f->tcp && f->tcp->ready && f->tcp->rx_len)
+        f->tcp->fin = 1;
+    else
         f->dead = 1;
     return 0;
 }
@@ -187,7 +257,7 @@ static int receive_udp(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data,
     len -= 8 + n;
     if (!len || len > MAX_UDP)
         return 0;
-    for (unsigned i = 0; i < FLOW_COUNT; ++i) {
+    for (unsigned i = 0; i < c->max_flows; ++i) {
         flow *f = &c->slots[i];
         udp_buf *u = f->udp;
         if (!u || u->sid != sid)
@@ -231,6 +301,8 @@ static int start(nk_hy2 *c)
     s->fd = nk_udp_connect(ob->addr, ob->port);
     if (s->fd < 0 || !nk_mbed_rng())
         return -1;
+    setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
+    setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
     socklen_t local = sizeof(s->local), remote = sizeof(s->remote);
     if (getsockname(s->fd, (struct sockaddr *)&s->local, &local) ||
         getpeername(s->fd, (struct sockaddr *)&s->remote, &remote))
@@ -266,15 +338,15 @@ static int start(nk_hy2 *c)
     settings.initial_ts = now();
     settings.handshake_timeout = 10 * NGTCP2_SECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_BBR;
-    settings.max_tx_udp_payload_size = QUIC_MTU;
-    settings.no_pmtud = 1;
+    settings.max_tx_udp_payload_size = QUIC_TX_MTU;
+    settings.no_pmtud = 0;
     s->deadline = settings.initial_ts + 12 * NGTCP2_SECONDS;
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
     params.initial_max_streams_uni = 3;
     params.initial_max_stream_data_uni = 16384;
-    params.initial_max_stream_data_bidi_local = WINDOW;
-    params.initial_max_data = 512 * 1024;
+    params.initial_max_stream_data_bidi_local = c->rx_window;
+    params.initial_max_data = c->conn_window;
     params.max_udp_payload_size = 1500;
     params.max_datagram_frame_size = 16384;
     params.max_idle_timeout = 45 * NGTCP2_SECONDS;
@@ -294,7 +366,11 @@ static void release_flow(session *s, flow *f)
         ngtcp2_conn_shutdown_stream(s->conn, 0, f->stream, 0);
     }
     close(f->req.fd);
-    free(f->tcp);
+    if (f->tcp) {
+        free(f->tcp->tx);
+        free(f->tcp->rx);
+        free(f->tcp);
+    }
     free(f->udp);
     memset(f, 0, sizeof(*f));
     f->req.fd = -1;
@@ -309,7 +385,7 @@ static void reset(nk_hy2 *c)
     hy2_tls_dispose(&s->tls);
     if (s->fd >= 0)
         close(s->fd);
-    for (unsigned i = 0; i < FLOW_COUNT; ++i)
+    for (unsigned i = 0; i < c->max_flows; ++i)
         release_flow(s, &c->slots[i]);
     memset(s, 0, sizeof(*s));
     s->fd = -1;
@@ -317,7 +393,7 @@ static void reset(nk_hy2 *c)
 
 static int accept_flow(nk_hy2 *c, const request *req)
 {
-    for (unsigned i = 0; i < FLOW_COUNT; i++) {
+    for (unsigned i = 0; i < c->max_flows; i++) {
         flow *f = &c->slots[i];
         if (f->req.fd >= 0)
             continue;
@@ -331,8 +407,17 @@ static int accept_flow(nk_hy2 *c, const request *req)
                 f->udp->sid = htonl(++c->next_udp);
         } else {
             f->tcp = calloc(1, sizeof(*f->tcp));
-            if (f->tcp)
+            if (f->tcp) {
+                f->tcp->tx_cap = c->tx_window;
+                f->tcp->rx_cap = INIT_RX_BUF;
+                f->tcp->tx = malloc(f->tcp->tx_cap);
+                f->tcp->rx = malloc(f->tcp->rx_cap);
+                if (!f->tcp->tx || !f->tcp->rx) {
+                    release_flow(&c->s, f);
+                    return 0;
+                }
                 f->tcp->end = hy2_tcp_request(f->tcp->tx, req->address);
+            }
         }
         if (!f->tcp && !f->udp)
             release_flow(&c->s, f);
@@ -344,8 +429,9 @@ static int accept_flow(nk_hy2 *c, const request *req)
 
 static int receive_packets(session *s)
 {
-    for (int i = 0; i < 32; ++i) {
-        uint8_t pkt[1500];
+    uint64_t ts = now();
+    for (int i = 0; i < IO_BATCH; ++i) {
+        uint8_t pkt[QUIC_MAX_PKT];
         ssize_t n = recv(s->fd, pkt, sizeof(pkt), 0);
         if (n < 0) {
             /* An asynchronous ICMP Packet Too Big can refer to an older
@@ -355,13 +441,14 @@ static int receive_packets(session *s)
             return errno == EAGAIN || errno == EINTR ? 0 : -1;
         }
         ngtcp2_pkt_info pi = { 0 };
-        int rc = ngtcp2_conn_read_pkt(s->conn, &s->path, &pi, pkt, (size_t)n, now());
+        int rc = ngtcp2_conn_read_pkt(s->conn, &s->path, &pi, pkt, (size_t)n, ts);
         if (rc) {
             NK_LOGW("hy2: QUIC receive %s (TLS alert %u)", ngtcp2_strerror(rc),
                     (unsigned)ngtcp2_conn_get_tls_alert(s->conn));
             return -1;
         }
     }
+    s->more_io = 1;
     return 0;
 }
 
@@ -382,11 +469,11 @@ static int prepare_streams(nk_hy2 *c)
     }
     if (s->state != READY)
         return 0;
-    for (unsigned i = 0; i < FLOW_COUNT; ++i) {
+    for (unsigned i = 0; i < c->max_flows; ++i) {
         flow *f = &c->slots[i];
         if (f->udp && !s->udp)
             f->dead = 1;
-        if (!f->dead && f->tcp && f->stream < 0) {
+        if (!f->dead && f->tcp && f->stream < 0 && !f->tcp->fin) {
             int rc = ngtcp2_conn_open_bidi_stream(s->conn, &f->stream, f);
             if (rc != 0 && rc != NGTCP2_ERR_STREAM_ID_BLOCKED)
                 return -1;
@@ -395,7 +482,7 @@ static int prepare_streams(nk_hy2 *c)
     return 0;
 }
 
-static ngtcp2_ssize send_udp(session *s, flow *f, uint8_t *pkt, uint64_t ts)
+static ngtcp2_ssize send_udp(session *s, flow *f, uint8_t *pkt, size_t cap, uint64_t ts)
 {
     udp_buf *u = f->udp;
     uint8_t d[DGRAM_SIZE];
@@ -413,14 +500,14 @@ static ngtcp2_ssize send_udp(session *s, flow *f, uint8_t *pkt, uint64_t ts)
     d[7] = (uint8_t)count;
     memcpy(d + off, u->tx + begin, n);
     int accepted = 0;
-    ngtcp2_ssize bytes = ngtcp2_conn_write_datagram(s->conn, NULL, NULL, pkt, QUIC_MTU,
+    ngtcp2_ssize bytes = ngtcp2_conn_write_datagram(s->conn, NULL, NULL, pkt, cap,
                                                    &accepted, 0, 0, d, off + n, ts);
     if (accepted && ++u->index == count)
         u->len = u->index = 0;
     return bytes;
 }
 
-static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, uint64_t ts)
+static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, size_t cap, uint64_t ts)
 {
     /* Empty HTTP/3 SETTINGS. Hysteria uses QUIC DATAGRAM directly. */
     static const uint8_t control[] = { 0, 4, 0 };
@@ -428,14 +515,14 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, uint64_t ts)
     ngtcp2_conn *conn = s->conn;
     ngtcp2_ssize used = 0, n;
     if (s->state == AUTH && s->ctrl_sent < sizeof(control)) {
-        n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, QUIC_MTU, &used, 0, 2,
+        n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, cap, &used, 0, 2,
                                      control + s->ctrl_sent, sizeof(control) - s->ctrl_sent, ts);
         if (used > 0)
             s->ctrl_sent += used;
         return n;
     }
     if (s->state == AUTH && s->req_sent < s->req_len) {
-        n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, QUIC_MTU, &used,
+        n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, cap, &used,
                                      NGTCP2_WRITE_STREAM_FLAG_FIN, 0, s->request + s->req_sent,
                                      s->req_len - s->req_sent, ts);
         if (used > 0)
@@ -443,22 +530,22 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, uint64_t ts)
         return n;
     }
     if (s->state == READY) {
-        for (unsigned i = 0; i < FLOW_COUNT; ++i) {
-            flow *f = &c->slots[s->cursor++ % FLOW_COUNT];
+        for (unsigned i = 0; i < c->max_flows; ++i) {
+            flow *f = &c->slots[s->cursor++ % c->max_flows];
             if (f->dead)
                 continue;
             if (f->udp && f->udp->len)
-                return send_udp(s, f, pkt, ts);
+                return send_udp(s, f, pkt, cap, ts);
             tcp_buf *b = f->tcp;
             if (!b || f->stream < 0 || b->sent == b->end ||
                 !ngtcp2_conn_get_max_stream_data_left2(conn, f->stream) ||
                 !ngtcp2_conn_get_max_data_left2(conn))
                 continue;
-            size_t pos = b->sent % WINDOW;
-            size_t len = b->end - b->sent;
-            if (len > WINDOW - pos)
-                len = WINDOW - pos;
-            n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, QUIC_MTU, &used, 0,
+            size_t pos = (size_t)(b->sent % b->tx_cap);
+            size_t len = (size_t)(b->end - b->sent);
+            if (len > b->tx_cap - pos)
+                len = b->tx_cap - pos;
+            n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, cap, &used, 0,
                                          f->stream, b->tx + pos, len, ts);
             if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
                 continue;
@@ -467,19 +554,23 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, uint64_t ts)
                 continue;
             }
             if (used > 0)
-                b->sent += used;
+                b->sent += (uint64_t)used;
             return n;
         }
     }
-    return ngtcp2_conn_write_pkt(conn, NULL, NULL, pkt, QUIC_MTU, ts);
+    return ngtcp2_conn_write_pkt(conn, NULL, NULL, pkt, cap, ts);
 }
 
 static int transmit(nk_hy2 *c)
 {
     uint64_t ts = now();
-    for (int i = 0; i < 32; ++i) {
-        uint8_t pkt[QUIC_MTU];
-        ngtcp2_ssize n = next_packet(c, pkt, ts);
+    size_t max_pkt = ngtcp2_conn_get_max_tx_udp_payload_size(c->s.conn);
+    if (max_pkt > QUIC_MAX_PKT || !max_pkt)
+        max_pkt = QUIC_TX_MTU;
+    int sent = 0;
+    for (; sent < IO_BATCH; ++sent) {
+        uint8_t pkt[QUIC_MAX_PKT];
+        ngtcp2_ssize n = next_packet(c, pkt, max_pkt, ts);
         if (n < 0) {
             NK_LOGW("hy2: QUIC send %s", ngtcp2_strerror((int)n));
             return -1;
@@ -489,6 +580,8 @@ static int transmit(nk_hy2 *c)
         if (send(c->s.fd, pkt, n, NK_MSG_NOSIGNAL) != n && errno != EAGAIN && errno != EINTR)
             return -1;
     }
+    if (sent == IO_BATCH)
+        c->s.more_io = 1;
     ngtcp2_conn_update_pkt_tx_time(c->s.conn, ts);
     return 0;
 }
@@ -498,39 +591,61 @@ static void service_flow(session *s, flow *f, int events)
     tcp_buf *b = f->tcp;
     if (events & (POLLERR | POLLHUP | POLLNVAL))
         f->dead = 1;
-    if (!f->dead && b && b->ready && b->pending) {
-        ssize_t n = send(f->req.fd, b->rx, b->pending, NK_MSG_NOSIGNAL);
-        if (n > 0) {
-            b->pending -= n;
-            memmove(b->rx, b->rx + n, b->pending);
-            grant(s->conn, f->stream, n);
-        } else if (errno != EAGAIN && errno != EINTR) {
-            f->dead = 1;
-        }
-    }
-    if (b && b->fin && !b->pending)
-        f->dead = 1;
-    if (!f->dead && (events & POLLIN)) {
-        ssize_t n;
-        if (b) {
-            size_t pos = b->end % WINDOW;
-            size_t len = WINDOW - (b->end - b->ack);
-            if (len > WINDOW - pos)
-                len = WINDOW - pos;
-            n = recv(f->req.fd, b->tx + pos, len, 0);
-            if (n > 0)
-                b->end += n;
-        } else {
-            udp_buf *u = f->udp;
-            n = recv(f->req.fd, u->tx, MAX_UDP, 0);
+    if (!f->dead && b && b->ready && b->rx_len) {
+        size_t drained = 0;
+        while (b->rx_len) {
+            size_t chunk = b->rx_cap - b->rx_head;
+            if (chunk > b->rx_len)
+                chunk = b->rx_len;
+            ssize_t n = send(f->req.fd, b->rx + b->rx_head, chunk, NK_MSG_NOSIGNAL);
             if (n > 0) {
-                u->len = n;
-                if (!++u->packet)
-                    ++u->packet;
+                b->rx_head = (b->rx_head + (size_t)n) % b->rx_cap;
+                b->rx_len -= (size_t)n;
+                drained += (size_t)n;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                f->dead = 1;
+                break;
             }
         }
-        if (!n || (n < 0 && errno != EAGAIN && errno != EINTR))
-            f->dead = 1;
+        if (drained && f->stream >= 0)
+            grant(s->conn, f->stream, drained);
+    }
+    if (b && b->fin && !b->rx_len)
+        f->dead = 1;
+    if (!f->dead && (events & POLLIN)) {
+        if (b && !b->fin) {
+            while (b->end - b->ack < b->tx_cap) {
+                size_t pos = (size_t)(b->end % b->tx_cap);
+                size_t len = b->tx_cap - (size_t)(b->end - b->ack);
+                if (len > b->tx_cap - pos)
+                    len = b->tx_cap - pos;
+                ssize_t n = recv(f->req.fd, b->tx + pos, len, 0);
+                if (n > 0) {
+                    b->end += (uint64_t)n;
+                } else if (n < 0 && errno == EINTR) {
+                    continue;
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else {
+                    f->dead = 1;
+                    break;
+                }
+            }
+        } else {
+            udp_buf *u = f->udp;
+            ssize_t n = recv(f->req.fd, u->tx, MAX_UDP, 0);
+            if (n > 0) {
+                u->len = (size_t)n;
+                if (!++u->packet)
+                    ++u->packet;
+            } else if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                f->dead = 1;
+            }
+        }
     }
     if (f->dead)
         release_flow(s, f);
@@ -539,26 +654,33 @@ static void service_flow(session *s, flow *f, int events)
 static int tick(nk_hy2 *c)
 {
     session *s = &c->s;
-    struct pollfd p[FLOW_COUNT + 2] = {
-        { c->control[1], POLLIN, 0 }, { s->fd, POLLIN, 0 }
-    };
+    struct pollfd p[FLOW_COUNT + 2];
+    memset(p, 0, sizeof(p));
+    p[0].fd = c->control[1];
+    p[0].events = POLLIN;
+    p[1].fd = s->fd;
+    p[1].events = POLLIN;
     int wait = -1;
-    if (s->conn) {
+    if (s->more_io) {
+        wait = 0;
+        s->more_io = 0;
+    } else if (s->conn) {
         uint64_t ts = now(), due = ngtcp2_conn_get_expiry2(s->conn);
         if (s->state != READY && s->deadline < due)
             due = s->deadline;
         wait = due <= ts ? 0 : due - ts > NGTCP2_SECONDS ? 1000 :
                (int)((due - ts + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS);
     }
-    for (unsigned i = 0; i < FLOW_COUNT; ++i) {
+    for (unsigned i = 0; i < c->max_flows; ++i) {
         flow *f = &c->slots[i];
         p[i + 2].fd = f->req.fd;
-        if ((f->udp && !f->udp->len) || (f->tcp && f->tcp->end - f->tcp->ack < WINDOW))
+        if ((f->udp && !f->udp->len) ||
+            (f->tcp && !f->tcp->fin && f->tcp->end - f->tcp->ack < f->tcp->tx_cap))
             p[i + 2].events |= POLLIN;
-        if (f->tcp && f->tcp->ready && f->tcp->pending)
+        if (f->tcp && f->tcp->ready && f->tcp->rx_len)
             p[i + 2].events |= POLLOUT;
     }
-    if (poll(p, FLOW_COUNT + 2, wait) < 0)
+    if (poll(p, c->max_flows + 2, wait) < 0)
         return errno == EINTR ? 0 : -1;
     if (p[0].revents) {
         request req;
@@ -577,7 +699,7 @@ static int tick(nk_hy2 *c)
         return -1;
     if (prepare_streams(c))
         return -1;
-    for (unsigned i = 0; i < FLOW_COUNT; i++)
+    for (unsigned i = 0; i < c->max_flows; i++)
         if (c->slots[i].req.fd >= 0)
             service_flow(s, &c->slots[i], p[i + 2].revents);
     return transmit(c);
@@ -598,13 +720,20 @@ static void *worker(void *arg)
     }
 }
 
-nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file)
+nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
 {
     nk_hy2 *c = calloc(1, sizeof(*c));
     if (!c)
         return NULL;
     c->ob = ob;
     c->ca_file = ca_file;
+    int low_mem = max_conns > 0 && max_conns <= 16;
+    c->rx_window = low_mem ? LOW_WINDOW : NORM_RX_WINDOW;
+    c->tx_window = low_mem ? INIT_RX_BUF : NORM_TX_WINDOW;
+    c->conn_window = low_mem ? (512 * 1024) : (8 * 1024 * 1024);
+    c->udp_sockbuf = low_mem ? (256 * 1024) : (4 * 1024 * 1024);
+    c->pair_buf = low_mem ? INIT_RX_BUF : (256 * 1024);
+    c->max_flows = low_mem ? 32 : FLOW_COUNT;
     c->s.fd = -1;
     for (unsigned i = 0; i < FLOW_COUNT; ++i)
         c->slots[i].req.fd = -1;
@@ -654,10 +783,12 @@ int nk_hy2_open(nk_hy2 *c, const char *host, int port, int udp)
     req.fd = pair[1];
     /* A stalled peer must not hold the TUN packet loop indefinitely. */
     struct timeval limit = { 5, 0 };
-    int capacity = udp ? 16384 : WINDOW;
+    int capacity = udp ? 16384 : c->pair_buf;
     setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
         setsockopt(pair[i], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
+        setsockopt(pair[i], SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity));
+    }
     if (nk_set_nonblock(req.fd, 1) ||
         send(c->control[0], &req, sizeof(req), NK_MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(req)) {
         close(pair[0]);

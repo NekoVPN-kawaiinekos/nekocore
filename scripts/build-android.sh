@@ -88,7 +88,7 @@ else
     fi
     BUILD=$BUILD-clang
     mkdir -p "$BUILD"
-    FLAGS="-Os -ffunction-sections -fdata-sections"
+    FLAGS="-O2 -ffunction-sections -fdata-sections"
     LINK_FLAGS="-pthread -Wl,--gc-sections,-z,max-page-size=16384"
     if [[ $ABI == armeabi-v7a ]]; then
         FLAGS+=" -mfpu=vfpv3-d16"

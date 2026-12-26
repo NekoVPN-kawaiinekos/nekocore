@@ -225,11 +225,21 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
         ioff += n;
     }
     while (!nk_is_stopped(&ctx.stop)) {
-        size_t room = (size_t)post - (first ? hlen : 0);
-        ssize_t n = recv(fd, buf + (first ? hlen : 0), room, 0);
+        size_t off = first ? hlen : 0;
+        size_t room = (size_t)post - off;
+        ssize_t n = recv(fd, buf + off, room, 0);
         if (n <= 0)
             break;
-        size_t total = (size_t)n;
+        size_t got = (size_t)n;
+        /* Drain any additional immediately queued bytes up to post size
+         * (zero-latency coalescing for packet-up / large uploads). */
+        while (got < room) {
+            ssize_t more = recv(fd, buf + off + got, room - got, MSG_DONTWAIT);
+            if (more <= 0)
+                break;
+            got += (size_t)more;
+        }
+        size_t total = got;
         if (first) {
             memcpy(buf, hdr, hlen);
             total += hlen;
@@ -715,7 +725,7 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     pthread_cond_init(&rt->drained, NULL);
 
 #ifdef NK_HY2
-    if (pick->network == NK_NET_HY2 && !(rt->hy2 = nk_hy2_new(pick, opts->ca_file))) {
+    if (pick->network == NK_NET_HY2 && !(rt->hy2 = nk_hy2_new(pick, opts->ca_file, rt->max_conns))) {
         nk_err_set(err, "cannot initialize Hysteria 2");
         nk_runtime_free(rt);
         return NULL;

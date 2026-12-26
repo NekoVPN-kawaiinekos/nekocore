@@ -2,12 +2,31 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 struct nk_tls_impl {
     SSL *ssl;
     SSL_CTX *ctx;
+    int owns_ctx;
 };
+
+static pthread_once_t g_ssl_ctx_once = PTHREAD_ONCE_INIT;
+static SSL_CTX *g_shared_ctx;
+
+static void init_shared_ctx(void)
+{
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx)
+        return;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+    if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        return;
+    }
+    g_shared_ctx = ctx;
+}
 
 static void tls_error(char *err, size_t errlen, const char *what)
 {
@@ -25,30 +44,42 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
-    t->ctx = SSL_CTX_new(TLS_client_method());
-    if (!t->ctx) {
-        tls_error(err, errlen, "SSL_CTX_new");
-        free(t);
-        return NULL;
+    if (!cfg->ca_file || !*cfg->ca_file) {
+        pthread_once(&g_ssl_ctx_once, init_shared_ctx);
+        if (g_shared_ctx) {
+            t->ctx = g_shared_ctx;
+            t->owns_ctx = 0;
+        }
     }
-    SSL_CTX_set_min_proto_version(t->ctx, TLS1_2_VERSION);
-    SSL_CTX_set_mode(t->ctx, SSL_MODE_AUTO_RETRY);
-
-    if (cfg->verify) {
-        SSL_CTX_set_verify(t->ctx, SSL_VERIFY_PEER, NULL);
-        if (cfg->ca_file && *cfg->ca_file) {
-            if (SSL_CTX_load_verify_locations(t->ctx, cfg->ca_file, NULL) != 1) {
-                tls_error(err, errlen, "load CA file");
+    if (!t->ctx) {
+        t->ctx = SSL_CTX_new(TLS_client_method());
+        if (!t->ctx) {
+            tls_error(err, errlen, "SSL_CTX_new");
+            free(t);
+            return NULL;
+        }
+        t->owns_ctx = 1;
+        SSL_CTX_set_min_proto_version(t->ctx, TLS1_2_VERSION);
+        SSL_CTX_set_mode(t->ctx, SSL_MODE_AUTO_RETRY);
+        if (cfg->verify) {
+            if (cfg->ca_file && *cfg->ca_file) {
+                if (SSL_CTX_load_verify_locations(t->ctx, cfg->ca_file, NULL) != 1) {
+                    tls_error(err, errlen, "load CA file");
+                    goto fail;
+                }
+            } else if (SSL_CTX_set_default_verify_paths(t->ctx) != 1) {
+                tls_error(err, errlen, "default CA paths");
                 goto fail;
             }
-        } else if (SSL_CTX_set_default_verify_paths(t->ctx) != 1) {
-            tls_error(err, errlen, "default CA paths");
-            goto fail;
         }
-    } else {
-        SSL_CTX_set_verify(t->ctx, SSL_VERIFY_NONE, NULL);
     }
 
+    t->ssl = SSL_new(t->ctx);
+    if (!t->ssl) {
+        tls_error(err, errlen, "SSL_new");
+        goto fail;
+    }
+    SSL_set_verify(t->ssl, cfg->verify ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
     if (cfg->alpn && *cfg->alpn) {
         unsigned char wire[256];
         size_t o = 0;
@@ -65,13 +96,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
             if (*p == ',')
                 p++;
         }
-        SSL_CTX_set_alpn_protos(t->ctx, wire, (unsigned)o);
-    }
-
-    t->ssl = SSL_new(t->ctx);
-    if (!t->ssl) {
-        tls_error(err, errlen, "SSL_new");
-        goto fail;
+        SSL_set_alpn_protos(t->ssl, wire, (unsigned)o);
     }
     SSL_set_fd(t->ssl, fd);
     if (cfg->sni && *cfg->sni)
@@ -90,7 +115,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
 fail:
     if (t->ssl)
         SSL_free(t->ssl);
-    if (t->ctx)
+    if (t->owns_ctx && t->ctx)
         SSL_CTX_free(t->ctx);
     free(t);
     return NULL;
@@ -136,7 +161,7 @@ void nk_tls_lib_close(nk_tls_impl *t)
         SSL_shutdown(t->ssl);
         SSL_free(t->ssl);
     }
-    if (t->ctx)
+    if (t->owns_ctx && t->ctx)
         SSL_CTX_free(t->ctx);
     free(t);
 }

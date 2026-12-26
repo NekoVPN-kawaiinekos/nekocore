@@ -52,14 +52,18 @@ struct nk_reality {
 
     uint64_t c_hs_seq, s_hs_seq, c_ap_seq, s_ap_seq;
     int hs_read_active, ap_read_active, hs_write_active, ap_write_active;
+    nk_aead_ctx *c_ap_ctx;
+    nk_aead_ctx *s_ap_ctx;
 
     uint8_t *transcript;
     size_t transcript_len, transcript_cap;
 
     uint8_t rec[MAX_RECORD];
     size_t rec_len, rec_pos;
+    uint8_t rd_buf[MAX_RECORD + 5];
+    size_t rd_pos, rd_len;
     uint8_t wr_plain[16385];
-    uint8_t wr_cipher[16416];
+    uint8_t wr_cipher[5 + 16416];
     uint8_t scratch[4096 + 8192];
     uint8_t app[MAX_RECORD];
     size_t app_len, app_pos;
@@ -233,6 +237,35 @@ static void make_nonce(const uint8_t iv[12], uint64_t seq, uint8_t nonce[12])
         nonce[11 - i] ^= (uint8_t)(seq >> (8 * i));
 }
 
+static int read_buffered(nk_reality *t, uint8_t *out, size_t len)
+{
+    while (len) {
+        if (t->rd_pos < t->rd_len) {
+            size_t avail = t->rd_len - t->rd_pos;
+            size_t take = avail < len ? avail : len;
+            memcpy(out, t->rd_buf + t->rd_pos, take);
+            t->rd_pos += take;
+            out += take;
+            len -= take;
+            continue;
+        }
+        /* For large reads directly fill caller buffer only if larger than rd_buf;
+         * otherwise read a full chunk into rd_buf to coalesce header + body. */
+        if (len >= sizeof(t->rd_buf)) {
+            return nk_read_full(t->fd, out, len);
+        }
+        ssize_t r;
+        do {
+            r = recv(t->fd, t->rd_buf, sizeof(t->rd_buf), 0);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0)
+            return -1;
+        t->rd_pos = 0;
+        t->rd_len = (size_t)r;
+    }
+    return 0;
+}
+
 /* Reads one record. Skips ChangeCipherSpec records. Returns the inner content
  * type and plaintext. */
 static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, size_t *outlen,
@@ -240,7 +273,7 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
 {
     for (;;) {
         uint8_t hdr[5];
-        if (nk_read_full(t->fd, hdr, 5) != 0) {
+        if (read_buffered(t, hdr, 5) != 0) {
             snprintf(err, errlen, "reality: connection closed");
             return -1;
         }
@@ -249,7 +282,7 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
             snprintf(err, errlen, "reality: record too large");
             return -1;
         }
-        if (nk_read_full(t->fd, t->rec, len) != 0) {
+        if (read_buffered(t, t->rec, len) != 0) {
             snprintf(err, errlen, "reality: short record");
             return -1;
         }
@@ -273,7 +306,10 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
         make_nonce(iv, *seq, nonce);
         (*seq)++;
         size_t plen = 0;
-        if (nk_aead_open(aead, key, nonce, hdr, 5, t->rec, len, out, &plen) != 0) {
+        int rc = (epoch == EPOCH_AP_S2C && t->s_ap_ctx)
+                     ? nk_aead_ctx_open(t->s_ap_ctx, nonce, hdr, 5, t->rec, len, out, &plen)
+                     : nk_aead_open(aead, key, nonce, hdr, 5, t->rec, len, out, &plen);
+        if (rc != 0) {
             snprintf(err, errlen, "reality: record authentication failed");
             return -1;
         }
@@ -307,18 +343,21 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
         uint8_t *inner = t->wr_plain;
         memcpy(inner, data, n);
         inner[n] = type;
-        uint8_t hdr[5];
-        hdr[1] = 0x03;
-        hdr[2] = 0x03;
+        uint8_t *wire = t->wr_cipher;
+        wire[1] = 0x03;
+        wire[2] = 0x03;
         if (key) {
-            hdr[0] = 23;
-            patch_u16(hdr + 3, n + 1 + 16);
+            wire[0] = 23;
+            patch_u16(wire + 3, n + 1 + 16);
             uint8_t nonce[12];
             make_nonce(iv, *seq, nonce);
             (*seq)++;
             size_t clen = 0;
-            uint8_t *ct = t->wr_cipher;
-            if (nk_aead_seal(aead, key, nonce, hdr, 5, inner, n + 1, ct, &clen) != 0) {
+            int rc = (epoch == EPOCH_AP_C2S && t->c_ap_ctx)
+                         ? nk_aead_ctx_seal(t->c_ap_ctx, nonce, wire, 5, inner, n + 1, wire + 5,
+                                            &clen)
+                         : nk_aead_seal(aead, key, nonce, wire, 5, inner, n + 1, wire + 5, &clen);
+            if (rc != 0) {
                 snprintf(err, errlen, "reality: encrypt failed");
                 return -1;
             }
@@ -326,14 +365,16 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
                 snprintf(err, errlen, "reality: unexpected ciphertext length");
                 return -1;
             }
-            if (nk_write_all(t->fd, hdr, 5) != 0 || nk_write_all(t->fd, ct, clen) != 0) {
+            if (nk_write_all(t->fd, wire, 5 + clen) != 0) {
                 snprintf(err, errlen, "reality: write failed");
                 return -1;
             }
         } else {
-            hdr[0] = type;
-            patch_u16(hdr + 3, n);
-            if (nk_write_all(t->fd, hdr, 5) != 0 || (n && nk_write_all(t->fd, data, n) != 0)) {
+            wire[0] = type;
+            patch_u16(wire + 3, n);
+            if (n)
+                memcpy(wire + 5, data, n);
+            if (nk_write_all(t->fd, wire, 5 + n) != 0) {
                 snprintf(err, errlen, "reality: write failed");
                 return -1;
             }
@@ -974,6 +1015,16 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
             goto fail;
     }
 
+    t->c_ap_ctx = nk_aead_ctx_new(t->aead, t->c_ap_key);
+    t->s_ap_ctx = nk_aead_ctx_new(t->aead, t->s_ap_key);
+    if (!t->c_ap_ctx || !t->s_ap_ctx) {
+        snprintf(err, errlen, "reality: aead context init failed");
+        goto fail;
+    }
+    free(t->transcript);
+    t->transcript = NULL;
+    t->transcript_len = t->transcript_cap = 0;
+
     t->ap_read_active = 1;
     t->ap_write_active = 1;
     t->c_ap_seq = t->s_ap_seq = 0;
@@ -993,14 +1044,27 @@ static int key_update(nk_reality *t, int requested, char *err, size_t errlen)
         snprintf(err, errlen, "reality: KeyUpdate failed");
         return -1;
     }
+    nk_aead_ctx *new_s = nk_aead_ctx_new(t->aead, t->s_ap_key);
+    nk_aead_ctx *new_c = nk_aead_ctx_new(t->aead, t->c_ap_key);
+    if (!new_s || !new_c) {
+        nk_aead_ctx_free(new_s);
+        nk_aead_ctx_free(new_c);
+        snprintf(err, errlen, "reality: KeyUpdate aead init failed");
+        return -1;
+    }
+    nk_aead_ctx_free(t->s_ap_ctx);
+    t->s_ap_ctx = new_s;
     t->s_ap_seq = 0;
-    t->c_ap_seq = 0;
     if (requested) {
         uint8_t msg[5] = { 24, 0, 0, 1, 0 };
-        if (write_record(t, EPOCH_AP_C2S, 22, msg, sizeof(msg), err, errlen) != 0)
+        if (write_record(t, EPOCH_AP_C2S, 22, msg, sizeof(msg), err, errlen) != 0) {
+            nk_aead_ctx_free(new_c);
             return -1;
-        t->c_ap_seq = 0;
+        }
     }
+    nk_aead_ctx_free(t->c_ap_ctx);
+    t->c_ap_ctx = new_c;
+    t->c_ap_seq = 0;
     return 0;
 }
 
@@ -1078,6 +1142,8 @@ void nk_reality_close(nk_reality *t)
 {
     if (!t)
         return;
+    nk_aead_ctx_free(t->c_ap_ctx);
+    nk_aead_ctx_free(t->s_ap_ctx);
     pthread_mutex_destroy(&t->writer);
     free(t->transcript);
     memset(t, 0, sizeof(*t));

@@ -74,6 +74,9 @@ void nk_hconn_close(nk_hconn *c)
     c->h2_frame = NULL;
     free(c->h2_hpack);
     c->h2_hpack = NULL;
+    free(c->h2_wbuf);
+    c->h2_wbuf = NULL;
+    c->h2_wbuf_cap = 0;
     c->rpos = c->rlen = c->rcap = 0;
 }
 
@@ -89,6 +92,20 @@ static ssize_t raw_read(nk_hconn *c, void *buf, size_t len)
     }
     if (c->eof)
         return 0;
+    if (c->rbuf && len < c->rcap) {
+        ssize_t n = c->tls ? nk_tls_read(c->tls, c->rbuf, c->rcap)
+                           : recv(c->fd, c->rbuf, c->rcap, 0);
+        if (n <= 0) {
+            c->eof = 1;
+            return n;
+        }
+        c->rpos = 0;
+        c->rlen = (size_t)n;
+        size_t take = (size_t)n < len ? (size_t)n : len;
+        memcpy(buf, c->rbuf, take);
+        c->rpos = take;
+        return (ssize_t)take;
+    }
     ssize_t n = c->tls ? nk_tls_read(c->tls, buf, len) : recv(c->fd, buf, len, 0);
     if (n <= 0)
         c->eof = 1;

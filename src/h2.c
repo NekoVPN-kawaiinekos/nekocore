@@ -22,6 +22,10 @@
 #define H2_FRAME_WINDOW 0x8
 #define H2_FRAME_CONT 0x9
 
+#define H2_LOCAL_STREAM_WINDOW (2 * 1024 * 1024)
+#define H2_LOCAL_CONN_WINDOW   (4 * 1024 * 1024)
+#define H2_WINDOW_UPDATE_THRESH (512 * 1024)
+
 #define H2_FLAG_END_STREAM 0x1
 #define H2_FLAG_ACK 0x1
 #define H2_FLAG_END_HEADERS 0x4
@@ -101,10 +105,9 @@ static int raw_read(nk_hconn *c, void *buf, size_t len)
     return 0;
 }
 
-static int send_frame(nk_hconn *c, uint8_t type, uint8_t flags, uint32_t sid,
-                      const void *payload, uint32_t len)
+static void put_frame_hdr(unsigned char hdr[9], uint8_t type, uint8_t flags, uint32_t sid,
+                          uint32_t len)
 {
-    unsigned char hdr[9];
     hdr[0] = (unsigned char)(len >> 16);
     hdr[1] = (unsigned char)(len >> 8);
     hdr[2] = (unsigned char)len;
@@ -114,11 +117,33 @@ static int send_frame(nk_hconn *c, uint8_t type, uint8_t flags, uint32_t sid,
     hdr[6] = (unsigned char)(sid >> 16);
     hdr[7] = (unsigned char)(sid >> 8);
     hdr[8] = (unsigned char)sid;
-    if (raw_write(c, hdr, sizeof(hdr)) < 0)
-        return -1;
-    if (len && raw_write(c, payload, len) < 0)
-        return -1;
-    return 0;
+}
+
+static int send_frame(nk_hconn *c, uint8_t type, uint8_t flags, uint32_t sid,
+                      const void *payload, uint32_t len)
+{
+    if (!len) {
+        unsigned char hdr[9];
+        put_frame_hdr(hdr, type, flags, sid, 0);
+        return raw_write(c, hdr, sizeof(hdr));
+    }
+    if (len <= 512) {
+        unsigned char buf[9 + 512];
+        put_frame_hdr(buf, type, flags, sid, len);
+        memcpy(buf + 9, payload, len);
+        return raw_write(c, buf, 9 + len);
+    }
+    size_t need = (size_t)len + 9;
+    if (need > c->h2_wbuf_cap) {
+        unsigned char *nb = (unsigned char *)realloc(c->h2_wbuf, need);
+        if (!nb)
+            return -1;
+        c->h2_wbuf = nb;
+        c->h2_wbuf_cap = need;
+    }
+    put_frame_hdr(c->h2_wbuf, type, flags, sid, len);
+    memcpy(c->h2_wbuf + 9, payload, len);
+    return raw_write(c, c->h2_wbuf, need);
 }
 
 static uint32_t be32(const unsigned char *p)
@@ -136,13 +161,35 @@ int nk_h2_init(nk_hconn *c, char *err, size_t errlen)
     c->h2_init_window = 65535;
     c->h2_max_frame = 16384;
     c->h2_frame_cap = 16384;
+    c->h2_recv_conn_unacked = 0;
+    c->h2_recv_stream_unacked = 0;
     c->h2_frame = (unsigned char *)malloc(c->h2_frame_cap);
     if (!c->h2_frame) {
         snprintf(err, errlen, "out of memory");
         return -1;
     }
-    if (raw_write(c, preface, sizeof(preface) - 1) < 0 ||
-        send_frame(c, H2_FRAME_SETTINGS, 0, 0, NULL, 0) < 0) {
+    /* Coalesce client preface + SETTINGS (INITIAL_WINDOW_SIZE = 2 MiB) +
+     * connection WINDOW_UPDATE (to 4 MiB) into a single write/TLS record. */
+    unsigned char init[24 + 9 + 6 + 9 + 4];
+    size_t o = 0;
+    memcpy(init + o, preface, 24);
+    o += 24;
+    put_frame_hdr(init + o, H2_FRAME_SETTINGS, 0, 0, 6);
+    o += 9;
+    init[o++] = 0;
+    init[o++] = 4; /* SETTINGS_INITIAL_WINDOW_SIZE */
+    init[o++] = (unsigned char)(H2_LOCAL_STREAM_WINDOW >> 24);
+    init[o++] = (unsigned char)(H2_LOCAL_STREAM_WINDOW >> 16);
+    init[o++] = (unsigned char)(H2_LOCAL_STREAM_WINDOW >> 8);
+    init[o++] = (unsigned char)H2_LOCAL_STREAM_WINDOW;
+    uint32_t conn_inc = H2_LOCAL_CONN_WINDOW - 65535;
+    put_frame_hdr(init + o, H2_FRAME_WINDOW, 0, 0, 4);
+    o += 9;
+    init[o++] = (unsigned char)(conn_inc >> 24);
+    init[o++] = (unsigned char)(conn_inc >> 16);
+    init[o++] = (unsigned char)(conn_inc >> 8);
+    init[o++] = (unsigned char)conn_inc;
+    if (raw_write(c, init, o) < 0) {
         snprintf(err, errlen, "h2: cannot send preface");
         return -1;
     }
@@ -251,6 +298,11 @@ static int process_frame(nk_hconn *c, int *have_data)
             *have_data = c->h2_frame_len > c->h2_frame_off;
             if (*have_data)
                 return 0;
+            /* Padding-only or empty DATA frame still consumes flow control. */
+            if (c->h2_frame_flow) {
+                c->h2_recv_conn_unacked += c->h2_frame_flow;
+                c->h2_recv_stream_unacked += c->h2_frame_flow;
+            }
         }
         break;
     default:
@@ -491,11 +543,13 @@ int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, cha
 
     c->h2_stream = c->h2_next_stream;
     c->h2_next_stream += 2;
+    c->h2_peer_stream_window = c->h2_init_window;
     c->h2_headers_done = 0;
     c->h2_stream_done = 0;
     c->h2_frame_len = 0;
     c->h2_frame_off = 0;
     c->h2_frame_type = 0xFF;
+    c->h2_recv_stream_unacked = 0;
 
     size_t off = 0;
     int first = 1;
@@ -541,20 +595,28 @@ static int send_data(nk_hconn *c, const void *data, size_t len, char *err, size_
         int32_t window = c->h2_peer_window < c->h2_peer_stream_window ? c->h2_peer_window
                                                                        : c->h2_peer_stream_window;
         if (window <= 0) {
-            int64_t before = (int64_t)c->h2_peer_window + c->h2_peer_stream_window;
-            if (pump(c) < 0) {
-                snprintf(err, errlen, "h2: stream reset while sending");
-                return -1;
-            }
-            if ((int64_t)c->h2_peer_window + c->h2_peer_stream_window <= before) {
-                snprintf(err, errlen, "h2: flow control window exhausted");
-                return -1;
+            /* Non-duplex upload: pump control frames (SETTINGS / WINDOW_UPDATE)
+             * until credit opens, without waiting for response HEADERS/DATA. */
+            while (c->h2_peer_window <= 0 || c->h2_peer_stream_window <= 0) {
+                int have_data = 0;
+                if (read_frame(c) < 0 || process_frame(c, &have_data) < 0) {
+                    snprintf(err, errlen, "h2: stream reset while sending");
+                    return -1;
+                }
+                if (c->h2_stream_done) {
+                    snprintf(err, errlen, "h2: stream closed while sending");
+                    return -1;
+                }
             }
             continue;
         }
         size_t n = len;
-        if (n > c->h2_max_frame)
-            n = c->h2_max_frame;
+        uint32_t max_data = c->h2_max_frame;
+        /* Keep 9-byte H2 frame header + DATA payload inside one 16 KiB TLS record. */
+        if (c->tls && max_data >= 16384 && max_data <= 16384)
+            max_data = 16384 - 9;
+        if (n > max_data)
+            n = max_data;
         if (n > (size_t)window)
             n = (size_t)window;
         if (send_frame(c, H2_FRAME_DATA, 0, c->h2_stream, p, (uint32_t)n) < 0) {
@@ -611,20 +673,43 @@ ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)
             memcpy(buf, c->h2_frame + c->h2_frame_off, n);
             c->h2_frame_off += (uint32_t)n;
             if (c->h2_frame_off == c->h2_frame_len) {
-                unsigned char inc[4];
                 uint32_t v = c->h2_frame_flow;
-                inc[0] = (unsigned char)(v >> 24);
-                inc[1] = (unsigned char)(v >> 16);
-                inc[2] = (unsigned char)(v >> 8);
-                inc[3] = (unsigned char)v;
-                if (c->duplex)
-                    pthread_mutex_lock(&c->duplex->lock);
-                int rc = send_frame(c, H2_FRAME_WINDOW, 0, 0, inc, 4) ||
-                         send_frame(c, H2_FRAME_WINDOW, 0, c->h2_stream, inc, 4);
-                if (c->duplex)
-                    pthread_mutex_unlock(&c->duplex->lock);
-                if (rc)
-                    c->h2_stream_done = 1;
+                c->h2_recv_conn_unacked += v;
+                c->h2_recv_stream_unacked += v;
+                int send_conn = c->h2_recv_conn_unacked >= H2_WINDOW_UPDATE_THRESH;
+                int send_stream = !c->h2_stream_done &&
+                                  c->h2_recv_stream_unacked >= H2_WINDOW_UPDATE_THRESH;
+                if (send_conn || send_stream) {
+                    unsigned char wbuf[26];
+                    size_t wlen = 0;
+                    if (send_conn) {
+                        uint32_t inc = c->h2_recv_conn_unacked;
+                        c->h2_recv_conn_unacked = 0;
+                        put_frame_hdr(wbuf + wlen, H2_FRAME_WINDOW, 0, 0, 4);
+                        wlen += 9;
+                        wbuf[wlen++] = (unsigned char)(inc >> 24);
+                        wbuf[wlen++] = (unsigned char)(inc >> 16);
+                        wbuf[wlen++] = (unsigned char)(inc >> 8);
+                        wbuf[wlen++] = (unsigned char)inc;
+                    }
+                    if (send_stream) {
+                        uint32_t inc = c->h2_recv_stream_unacked;
+                        c->h2_recv_stream_unacked = 0;
+                        put_frame_hdr(wbuf + wlen, H2_FRAME_WINDOW, 0, c->h2_stream, 4);
+                        wlen += 9;
+                        wbuf[wlen++] = (unsigned char)(inc >> 24);
+                        wbuf[wlen++] = (unsigned char)(inc >> 16);
+                        wbuf[wlen++] = (unsigned char)(inc >> 8);
+                        wbuf[wlen++] = (unsigned char)inc;
+                    }
+                    if (c->duplex)
+                        pthread_mutex_lock(&c->duplex->lock);
+                    int rc = raw_write(c, wbuf, wlen);
+                    if (c->duplex)
+                        pthread_mutex_unlock(&c->duplex->lock);
+                    if (rc)
+                        c->h2_stream_done = 1;
+                }
             }
             return (ssize_t)n;
         }

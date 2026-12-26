@@ -94,6 +94,84 @@ int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
     return 0;
 }
 
+struct nk_aead_ctx {
+    int alg;
+    union {
+        mbedtls_chachapoly_context chacha;
+        mbedtls_gcm_context gcm;
+    } u;
+};
+
+nk_aead_ctx *nk_aead_ctx_new(int alg, const uint8_t *key)
+{
+    nk_aead_ctx *c = (nk_aead_ctx *)calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    c->alg = alg;
+    int rc;
+    if (alg == NK_AEAD_CHACHA20POLY1305) {
+        mbedtls_chachapoly_init(&c->u.chacha);
+        rc = mbedtls_chachapoly_setkey(&c->u.chacha, key);
+    } else {
+        mbedtls_gcm_init(&c->u.gcm);
+        rc = mbedtls_gcm_setkey(&c->u.gcm, MBEDTLS_CIPHER_ID_AES, key,
+                                alg == NK_AEAD_AES128GCM ? 128 : 256);
+    }
+    if (rc) {
+        nk_aead_ctx_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void nk_aead_ctx_free(nk_aead_ctx *c)
+{
+    if (!c)
+        return;
+    if (c->alg == NK_AEAD_CHACHA20POLY1305)
+        mbedtls_chachapoly_free(&c->u.chacha);
+    else
+        mbedtls_gcm_free(&c->u.gcm);
+    free(c);
+}
+
+int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen)
+{
+    int rc;
+    if (c->alg == NK_AEAD_CHACHA20POLY1305)
+        rc = mbedtls_chachapoly_encrypt_and_tag(&c->u.chacha, inlen, nonce, aad, aadlen, in, out,
+                                                out + inlen);
+    else
+        rc = mbedtls_gcm_crypt_and_tag(&c->u.gcm, MBEDTLS_GCM_ENCRYPT, inlen, nonce, 12, aad,
+                                       aadlen, in, out, 16, out + inlen);
+    if (rc)
+        return -1;
+    *outlen = inlen + 16;
+    return 0;
+}
+
+int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen)
+{
+    if (inlen < 16)
+        return -1;
+    size_t clen = inlen - 16;
+    int rc;
+    if (c->alg == NK_AEAD_CHACHA20POLY1305)
+        rc = mbedtls_chachapoly_auth_decrypt(&c->u.chacha, clen, nonce, aad, aadlen, in + clen, in,
+                                             out);
+    else
+        rc = mbedtls_gcm_auth_decrypt(&c->u.gcm, clen, nonce, 12, aad, aadlen, in + clen, 16, in,
+                                      out);
+    if (rc)
+        return -1;
+    *outlen = clen;
+    return 0;
+}
+
 #elif defined(NK_TLS_OPENSSL)
 
 #include <openssl/evp.h>
@@ -199,6 +277,88 @@ int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
 out:
     EVP_CIPHER_CTX_free(ctx);
     return rc;
+}
+
+struct nk_aead_ctx {
+    EVP_CIPHER_CTX *enc;
+    EVP_CIPHER_CTX *dec;
+};
+
+nk_aead_ctx *nk_aead_ctx_new(int alg, const uint8_t *key)
+{
+    nk_aead_ctx *c = (nk_aead_ctx *)calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    const EVP_CIPHER *cipher = aead_cipher(alg);
+    c->enc = EVP_CIPHER_CTX_new();
+    c->dec = EVP_CIPHER_CTX_new();
+    if (!c->enc || !c->dec ||
+        EVP_EncryptInit_ex(c->enc, cipher, NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(c->enc, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_EncryptInit_ex(c->enc, NULL, NULL, key, NULL) != 1 ||
+        EVP_DecryptInit_ex(c->dec, cipher, NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(c->dec, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_DecryptInit_ex(c->dec, NULL, NULL, key, NULL) != 1) {
+        nk_aead_ctx_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void nk_aead_ctx_free(nk_aead_ctx *c)
+{
+    if (!c)
+        return;
+    if (c->enc)
+        EVP_CIPHER_CTX_free(c->enc);
+    if (c->dec)
+        EVP_CIPHER_CTX_free(c->dec);
+    free(c);
+}
+
+int nk_aead_ctx_seal(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen)
+{
+    int len = 0, total = 0;
+    if (EVP_EncryptInit_ex(c->enc, NULL, NULL, NULL, nonce) != 1)
+        return -1;
+    if (aadlen && EVP_EncryptUpdate(c->enc, NULL, &len, aad, (int)aadlen) != 1)
+        return -1;
+    if (inlen && EVP_EncryptUpdate(c->enc, out, &len, in, (int)inlen) != 1)
+        return -1;
+    total = len;
+    if (EVP_EncryptFinal_ex(c->enc, out + total, &len) != 1)
+        return -1;
+    total += len;
+    if (EVP_CIPHER_CTX_ctrl(c->enc, EVP_CTRL_AEAD_GET_TAG, 16, out + total) != 1)
+        return -1;
+    *outlen = (size_t)total + 16;
+    return 0;
+}
+
+int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen)
+{
+    if (inlen < 16)
+        return -1;
+    size_t clen = inlen - 16;
+    int len = 0, total = 0;
+    if (EVP_DecryptInit_ex(c->dec, NULL, NULL, NULL, nonce) != 1)
+        return -1;
+    if (aadlen && EVP_DecryptUpdate(c->dec, NULL, &len, aad, (int)aadlen) != 1)
+        return -1;
+    if (clen && EVP_DecryptUpdate(c->dec, out, &len, in, (int)clen) != 1)
+        return -1;
+    total = len;
+    if (EVP_CIPHER_CTX_ctrl(c->dec, EVP_CTRL_AEAD_SET_TAG, 16, (void *)(in + clen)) != 1)
+        return -1;
+    if (EVP_DecryptFinal_ex(c->dec, out + total, &len) != 1)
+        return -1;
+    total += len;
+    *outlen = (size_t)total;
+    return 0;
 }
 
 #else

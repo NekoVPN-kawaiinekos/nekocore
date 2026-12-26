@@ -208,6 +208,10 @@ typedef struct {
     uint32_t h2_frame_sid;
     unsigned char *h2_hpack;
     size_t h2_hpack_cap;
+    unsigned char *h2_wbuf;
+    size_t h2_wbuf_cap;
+    uint32_t h2_recv_conn_unacked;
+    uint32_t h2_recv_stream_unacked;
 } nk_hconn;
 
 int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
@@ -379,7 +383,7 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len);
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen);
 int nk_xhttp_packet_size(const nk_xhttp *x);
 
-nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file);
+nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns);
 void nk_hy2_stop(nk_hy2 *client);
 void nk_hy2_free(nk_hy2 *client);
 int nk_hy2_open(nk_hy2 *client, const char *host, int port, int udp);
@@ -456,6 +460,16 @@ int nk_aead_seal(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_
 int nk_aead_open(int alg, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad,
                  size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
                  size_t *outlen);
+
+typedef struct nk_aead_ctx nk_aead_ctx;
+nk_aead_ctx *nk_aead_ctx_new(int alg, const uint8_t *key);
+void nk_aead_ctx_free(nk_aead_ctx *ctx);
+int nk_aead_ctx_seal(nk_aead_ctx *ctx, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen);
+int nk_aead_ctx_open(nk_aead_ctx *ctx, const uint8_t *nonce, const uint8_t *aad,
+                     size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
+                     size_t *outlen);
 
 /* ---------- ML-KEM-768 (third_party/mlkem) ---------- */
 

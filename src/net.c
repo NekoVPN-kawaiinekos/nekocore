@@ -1,5 +1,6 @@
 #include "nk_internal.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -9,6 +10,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 int nk_set_nonblock(int fd, int on)
@@ -129,52 +131,200 @@ int nk_udp_connect(const char *host, int port)
 }
 #endif
 
+/* Small thread-safe DNS cache for outbound server hostnames (60s TTL). */
+#define DNS_CACHE_CAP 8
+#define DNS_CACHE_TTL 60
+
+typedef struct {
+    char host[256];
+    int port;
+    int socktype;
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    time_t expires;
+} dns_entry;
+
+static dns_entry g_dns_cache[DNS_CACHE_CAP];
+static pthread_mutex_t g_dns_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int parse_literal_addr(const char *host, int port, struct sockaddr_storage *out,
+                              socklen_t *outlen)
+{
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        struct sockaddr_in *in = (struct sockaddr_in *)out;
+        memset(in, 0, sizeof(*in));
+        in->sin_family = AF_INET;
+        in->sin_port = htons((uint16_t)port);
+        in->sin_addr = v4;
+        *outlen = sizeof(*in);
+        return 0;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)out;
+        memset(in6, 0, sizeof(*in6));
+        in6->sin6_family = AF_INET6;
+        in6->sin6_port = htons((uint16_t)port);
+        in6->sin6_addr = v6;
+        *outlen = sizeof(*in6);
+        return 0;
+    }
+    return -1;
+}
+
+static int dns_cache_lookup(const char *host, int port, int socktype, struct sockaddr_storage *out,
+                            socklen_t *outlen)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int found = 0;
+    pthread_mutex_lock(&g_dns_lock);
+    for (int i = 0; i < DNS_CACHE_CAP; i++) {
+        dns_entry *e = &g_dns_cache[i];
+        if (e->expires > ts.tv_sec && e->port == port && e->socktype == socktype &&
+            !strcmp(e->host, host)) {
+            *out = e->addr;
+            *outlen = e->addrlen;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dns_lock);
+    return found ? 0 : -1;
+}
+
+static void dns_cache_store(const char *host, int port, int socktype, const struct sockaddr *addr,
+                            socklen_t addrlen)
+{
+    if (!host || strlen(host) >= sizeof(g_dns_cache[0].host) || addrlen > sizeof(struct sockaddr_storage))
+        return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    pthread_mutex_lock(&g_dns_lock);
+    int slot = 0;
+    time_t oldest = g_dns_cache[0].expires;
+    for (int i = 0; i < DNS_CACHE_CAP; i++) {
+        dns_entry *e = &g_dns_cache[i];
+        if (e->port == port && e->socktype == socktype && !strcmp(e->host, host)) {
+            slot = i;
+            break;
+        }
+        if (e->expires <= ts.tv_sec) {
+            slot = i;
+            break;
+        }
+        if (e->expires < oldest) {
+            oldest = e->expires;
+            slot = i;
+        }
+    }
+    dns_entry *e = &g_dns_cache[slot];
+    snprintf(e->host, sizeof(e->host), "%s", host);
+    e->port = port;
+    e->socktype = socktype;
+    memcpy(&e->addr, addr, addrlen);
+    e->addrlen = addrlen;
+    e->expires = ts.tv_sec + DNS_CACHE_TTL;
+    pthread_mutex_unlock(&g_dns_lock);
+}
+
+static void dns_cache_invalidate(const char *host, int port, int socktype)
+{
+    pthread_mutex_lock(&g_dns_lock);
+    for (int i = 0; i < DNS_CACHE_CAP; i++) {
+        dns_entry *e = &g_dns_cache[i];
+        if (e->port == port && e->socktype == socktype && !strcmp(e->host, host))
+            e->expires = 0;
+    }
+    pthread_mutex_unlock(&g_dns_lock);
+}
+
+static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int timeout_ms,
+                            int *last_errno)
+{
+    int fd = socket(addr->sa_family, SOCK_STREAM, 0);
+    if (fd < 0) {
+        *last_errno = errno;
+        return -1;
+    }
+    if (protect_outbound(fd) != 0) {
+        *last_errno = EACCES;
+        close(fd);
+        return -2;
+    }
+    nk_set_nonblock(fd, 1);
+    int rc = connect(fd, addr, addrlen);
+    if (rc == 0) {
+        nk_set_nonblock(fd, 0);
+        return fd;
+    }
+    if (errno == EINPROGRESS) {
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        rc = poll(&pfd, 1, timeout_ms);
+        if (rc > 0) {
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen);
+            if (soerr == 0) {
+                nk_set_nonblock(fd, 0);
+                return fd;
+            }
+            *last_errno = soerr;
+        } else {
+            *last_errno = rc == 0 ? ETIMEDOUT : errno;
+        }
+    } else {
+        *last_errno = errno;
+    }
+    close(fd);
+    return -1;
+}
+
 int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen)
 {
+    int last_errno = 0;
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+
+    if (parse_literal_addr(host, port, &ss, &slen) == 0) {
+        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno);
+        if (fd >= 0) {
+            nk_set_nodelay(fd);
+            return fd;
+        }
+        snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(last_errno));
+        return -1;
+    }
+
+    if (dns_cache_lookup(host, port, SOCK_STREAM, &ss, &slen) == 0) {
+        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno);
+        if (fd >= 0) {
+            nk_set_nodelay(fd);
+            return fd;
+        }
+        if (fd == -2) {
+            snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(last_errno));
+            return -1;
+        }
+        dns_cache_invalidate(host, port, SOCK_STREAM);
+    }
+
     struct addrinfo *res = NULL;
     if (resolve(host, port, &res, SOCK_STREAM, err, errlen) != 0)
         return -1;
 
     int fd = -1;
-    int last_errno = 0;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) {
-            last_errno = errno;
-            continue;
+        fd = tcp_connect_addr(ai->ai_addr, ai->ai_addrlen, timeout_ms, &last_errno);
+        if (fd >= 0) {
+            dns_cache_store(host, port, SOCK_STREAM, ai->ai_addr, ai->ai_addrlen);
+            break;
         }
-        if (protect_outbound(fd) != 0) {
-            last_errno = EACCES;
-            close(fd);
+        if (fd == -2) {
             fd = -1;
             break;
         }
-        nk_set_nonblock(fd, 1);
-        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-        if (rc == 0) {
-            nk_set_nonblock(fd, 0);
-            break;
-        }
-        if (errno == EINPROGRESS) {
-            struct pollfd pfd = { fd, POLLOUT, 0 };
-            rc = poll(&pfd, 1, timeout_ms);
-            if (rc > 0) {
-                int soerr = 0;
-                socklen_t slen = sizeof(soerr);
-                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen);
-                if (soerr == 0) {
-                    nk_set_nonblock(fd, 0);
-                    break;
-                }
-                last_errno = soerr;
-            } else {
-                last_errno = rc == 0 ? ETIMEDOUT : errno;
-            }
-        } else {
-            last_errno = errno;
-        }
-        close(fd);
-        fd = -1;
     }
     freeaddrinfo(res);
     if (fd < 0)

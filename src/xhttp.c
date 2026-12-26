@@ -3,7 +3,15 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 struct nk_xhttp {
     const nk_outbound *ob;
@@ -18,6 +26,7 @@ struct nk_xhttp {
     int seq;
     int h2;
     size_t head_cap;
+    uint64_t last_post_ms;
 };
 
 /* ------------------------------------------------------------------ */
@@ -64,8 +73,10 @@ void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *o)
     if (o->data_in_header || o->data_in_cookie) {
         int chunk = ob->up_chunk > 0 ? ob->up_chunk : 4096;
         o->post_size = max_post < chunk ? max_post : chunk;
-    } else {
+    } else if (o->mode == NK_MODE_STREAM_ONE) {
         o->post_size = max_post < 16384 ? max_post : 16384;
+    } else {
+        o->post_size = max_post < 131072 ? max_post : 131072;
     }
     if (o->post_size < 512)
         o->post_size = 512;
@@ -270,7 +281,9 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     if (x->o.mode == NK_MODE_PACKET_UP)
         nk_uuid_generate(x->session);
 
-    x->head_cap = x->o.mode == NK_MODE_STREAM_ONE ? 8192 : (size_t)x->o.post_size * 4 / 3 + 8192;
+    x->head_cap = (x->o.data_in_header || x->o.data_in_cookie)
+                      ? (size_t)x->o.post_size * 4 / 3 + 8192
+                      : 8192;
     return x;
 }
 
@@ -455,6 +468,14 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         snprintf(err, errlen, "upload request headers too large");
         return -1;
     }
+    if (x->seq > 0 && x->o.min_interval_ms > 0) {
+        uint64_t now = monotonic_ms();
+        uint64_t elapsed = now >= x->last_post_ms ? now - x->last_post_ms : 0;
+        if (elapsed < (uint64_t)x->o.min_interval_ms)
+            usleep((useconds_t)((uint64_t)x->o.min_interval_ms - elapsed) * 1000u);
+    }
+    x->last_post_ms = monotonic_ms();
+
     if (nk_hconn_send_head(&x->up, (char *)x->up.head, x->up.head_len, body_len > 0, err,
                            errlen) < 0)
         goto fail;
@@ -478,8 +499,6 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         x->up_open = 0;
     }
     x->seq++;
-    if (x->o.min_interval_ms > 0)
-        usleep((useconds_t)x->o.min_interval_ms * 1000);
     return 0;
 
 fail:
