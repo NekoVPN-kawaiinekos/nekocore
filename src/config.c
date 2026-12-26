@@ -1147,6 +1147,7 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
                 continue;
             nk_inbound ib;
             memset(&ib, 0, sizeof(ib));
+            ib.tag = jstr_dup(a, in, "tag");
             ib.proto_mask = 3;
             ib.listen = nk_arena_strdup(a, listen ? listen : "127.0.0.1");
             if (!ib.listen)
@@ -1241,6 +1242,182 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
     }
     if (!p->remark && p->nout)
         p->remark = nk_arena_strdup(a, p->outbounds[0].tag);
+
+    /* Record direct/block outbound tags so Xray/sing-box routing rules resolve custom tag names. */
+    const char *direct_tags[16], *block_tags[16];
+    size_t ndirect = 0, nblock = 0;
+    for (size_t i = 0; outs && i < outs->u.array.count; i++) {
+        const nk_json *ob = nk_json_at(outs, i);
+        const char *proto = jstr(ob, "protocol");
+        if (!proto)
+            proto = jstr(ob, "type");
+        const char *tag = jstr(ob, "tag");
+        if (!proto || !tag || !*tag)
+            continue;
+        if ((!strcasecmp(proto, "freedom") || !strcasecmp(proto, "direct")) && ndirect < 16)
+            direct_tags[ndirect++] = tag;
+        else if ((!strcasecmp(proto, "blackhole") || !strcasecmp(proto, "block")) && nblock < 16)
+            block_tags[nblock++] = tag;
+    }
+
+    /* Parse Xray "routing" and/or sing-box "route" sections. */
+    const nk_json *xray_routing = nk_json_get(o, "routing");
+    const nk_json *sb_route = nk_json_get(o, "route");
+    if (sb_route && sb_route->type == NK_JSON_OBJECT) {
+        const nk_json *rsets = nk_json_get(sb_route, "rule_set");
+        if (rsets && rsets->type == NK_JSON_ARRAY && rsets->u.array.count > 0) {
+            p->rule_sets = (nk_ruleset_spec *)nk_arena_calloc(a, rsets->u.array.count * sizeof(nk_ruleset_spec));
+            for (size_t i = 0; p->rule_sets && i < rsets->u.array.count; i++) {
+                const nk_json *rs = nk_json_at(rsets, i);
+                const char *rtag = jstr(rs, "tag");
+                const char *rpath = jstr(rs, "path");
+                if (!rtag || !*rtag || !rpath || !*rpath)
+                    continue;
+                p->rule_sets[p->nrule_sets].tag = nk_arena_strdup(a, rtag);
+                p->rule_sets[p->nrule_sets].path = nk_arena_strdup(a, rpath);
+                p->rule_sets[p->nrule_sets].format = jstr_dup(a, rs, "format");
+                p->nrule_sets++;
+            }
+        }
+        const char *fin = jstr(sb_route, "final");
+        if (fin) {
+            if (!strcasecmp(fin, "direct") || !strcasecmp(fin, "freedom"))
+                p->default_action = NK_ROUTE_DIRECT;
+            else if (!strcasecmp(fin, "block") || !strcasecmp(fin, "reject") || !strcasecmp(fin, "blackhole"))
+                p->default_action = NK_ROUTE_BLOCK;
+            for (size_t k = 0; k < ndirect; k++)
+                if (!strcmp(fin, direct_tags[k]))
+                    p->default_action = NK_ROUTE_DIRECT;
+            for (size_t k = 0; k < nblock; k++)
+                if (!strcmp(fin, block_tags[k]))
+                    p->default_action = NK_ROUTE_BLOCK;
+        }
+    }
+
+    const nk_json *xr_rules = xray_routing ? nk_json_get(xray_routing, "rules") : NULL;
+    const nk_json *sb_rules = sb_route ? nk_json_get(sb_route, "rules") : NULL;
+    size_t total_rules = (xr_rules && xr_rules->type == NK_JSON_ARRAY ? xr_rules->u.array.count : 0) +
+                         (sb_rules && sb_rules->type == NK_JSON_ARRAY ? sb_rules->u.array.count : 0);
+    if (total_rules > 0) {
+        p->route_rules = (nk_route_rule_spec *)nk_arena_calloc(a, total_rules * sizeof(nk_route_rule_spec));
+        const nk_json *lists[2] = { xr_rules, sb_rules };
+        for (int li = 0; p->route_rules && li < 2; li++) {
+            const nk_json *rl = lists[li];
+            if (!rl || rl->type != NK_JSON_ARRAY)
+                continue;
+            for (size_t i = 0; i < rl->u.array.count; i++) {
+                const nk_json *jr = nk_json_at(rl, i);
+                if (!jr || jr->type != NK_JSON_OBJECT)
+                    continue;
+                nk_route_rule_spec sp;
+                memset(&sp, 0, sizeof(sp));
+
+                const char *act_s = jstr(jr, "action");
+                const char *ob_tag = jstr(jr, "outboundTag");
+                if (!ob_tag)
+                    ob_tag = jstr(jr, "outbound");
+                if (act_s && !strcasecmp(act_s, "reject")) {
+                    sp.action = NK_ROUTE_BLOCK;
+                } else if (act_s && !strcasecmp(act_s, "direct")) {
+                    sp.action = NK_ROUTE_DIRECT;
+                } else if (ob_tag) {
+                    if (!strcasecmp(ob_tag, "direct") || !strcasecmp(ob_tag, "freedom"))
+                        sp.action = NK_ROUTE_DIRECT;
+                    else if (!strcasecmp(ob_tag, "block") || !strcasecmp(ob_tag, "blackhole") ||
+                             !strcasecmp(ob_tag, "reject"))
+                        sp.action = NK_ROUTE_BLOCK;
+                    for (size_t k = 0; k < ndirect; k++)
+                        if (!strcmp(ob_tag, direct_tags[k]))
+                            sp.action = NK_ROUTE_DIRECT;
+                    for (size_t k = 0; k < nblock; k++)
+                        if (!strcmp(ob_tag, block_tags[k]))
+                            sp.action = NK_ROUTE_BLOCK;
+                }
+
+                /* Helper macro to copy string or string-array JSON fields into the arena. */
+                #define COPY_STR_LIST(jval, dst_arr, dst_cnt) do { \
+                    const nk_json *_v = (jval); \
+                    if (_v && _v->type == NK_JSON_STRING && _v->u.string.len > 0) { \
+                        (dst_arr) = (char **)nk_arena_calloc(a, sizeof(char *)); \
+                        if (dst_arr) { (dst_arr)[0] = nk_arena_strndup(a, _v->u.string.ptr, _v->u.string.len); (dst_cnt) = 1; } \
+                    } else if (_v && _v->type == NK_JSON_ARRAY && _v->u.array.count > 0) { \
+                        (dst_arr) = (char **)nk_arena_calloc(a, _v->u.array.count * sizeof(char *)); \
+                        for (size_t _k = 0; (dst_arr) && _k < _v->u.array.count; _k++) { \
+                            const nk_json *_it = nk_json_at(_v, _k); \
+                            if (_it && _it->type == NK_JSON_STRING && _it->u.string.len > 0) \
+                                (dst_arr)[(dst_cnt)++] = nk_arena_strndup(a, _it->u.string.ptr, _it->u.string.len); \
+                        } \
+                    } \
+                } while (0)
+
+                COPY_STR_LIST(nk_json_get(jr, "domain"), sp.domains, sp.ndomains);
+                COPY_STR_LIST(nk_json_get(jr, "domain_suffix"), sp.domain_suffix, sp.ndomain_suffix);
+                COPY_STR_LIST(nk_json_get(jr, "domain_keyword"), sp.domain_keyword, sp.ndomain_keyword);
+                COPY_STR_LIST(nk_json_get(jr, "domain_regex"), sp.domain_regex, sp.ndomain_regex);
+                const nk_json *jip = nk_json_get(jr, "ip");
+                if (!jip)
+                    jip = nk_json_get(jr, "ip_cidr");
+                COPY_STR_LIST(jip, sp.ips, sp.nips);
+                COPY_STR_LIST(nk_json_get(jr, "rule_set"), sp.rule_sets, sp.nrule_sets);
+                const nk_json *jin = nk_json_get(jr, "inboundTag");
+                if (!jin)
+                    jin = nk_json_get(jr, "inbound");
+                COPY_STR_LIST(jin, sp.inbound_tags, sp.ninbound_tags);
+                #undef COPY_STR_LIST
+
+                /* Ports (string "80,443", number 443, or array of numbers / port_range) */
+                const nk_json *jp = nk_json_get(jr, "port");
+                const nk_json *jpr = nk_json_get(jr, "port_range");
+                char pbuf[512];
+                size_t plen = 0;
+                pbuf[0] = '\0';
+                if (jp && jp->type == NK_JSON_STRING && jp->u.string.len > 0) {
+                    plen += (size_t)snprintf(pbuf + plen, sizeof(pbuf) - plen, "%.*s",
+                                             (int)jp->u.string.len, jp->u.string.ptr);
+                } else if (jp && jp->type == NK_JSON_NUMBER) {
+                    plen += (size_t)snprintf(pbuf + plen, sizeof(pbuf) - plen, "%d", (int)jp->u.number);
+                } else if (jp && jp->type == NK_JSON_ARRAY) {
+                    for (size_t k = 0; k < jp->u.array.count && plen + 8 < sizeof(pbuf); k++) {
+                        const nk_json *it = nk_json_at(jp, k);
+                        if (it && it->type == NK_JSON_NUMBER)
+                            plen += (size_t)snprintf(pbuf + plen, sizeof(pbuf) - plen, "%s%d",
+                                                     plen ? "," : "", (int)it->u.number);
+                    }
+                }
+                if (jpr && jpr->type == NK_JSON_STRING && jpr->u.string.len > 0 && plen + 16 < sizeof(pbuf)) {
+                    plen += (size_t)snprintf(pbuf + plen, sizeof(pbuf) - plen, "%s%.*s",
+                                             plen ? "," : "", (int)jpr->u.string.len, jpr->u.string.ptr);
+                } else if (jpr && jpr->type == NK_JSON_ARRAY) {
+                    for (size_t k = 0; k < jpr->u.array.count && plen + 16 < sizeof(pbuf); k++) {
+                        const nk_json *it = nk_json_at(jpr, k);
+                        if (it && it->type == NK_JSON_STRING && it->u.string.len > 0)
+                            plen += (size_t)snprintf(pbuf + plen, sizeof(pbuf) - plen, "%s%.*s",
+                                                     plen ? "," : "", (int)it->u.string.len, it->u.string.ptr);
+                    }
+                }
+                if (plen > 0)
+                    sp.port_spec = nk_arena_strdup(a, pbuf);
+
+                const nk_json *jnet = nk_json_get(jr, "network");
+                if (jnet && jnet->type == NK_JSON_STRING) {
+                    if (strstr(jnet->u.string.ptr, "tcp")) sp.proto_mask |= 1;
+                    if (strstr(jnet->u.string.ptr, "udp")) sp.proto_mask |= 2;
+                } else if (jnet && jnet->type == NK_JSON_ARRAY) {
+                    for (size_t k = 0; k < jnet->u.array.count; k++) {
+                        const nk_json *it = nk_json_at(jnet, k);
+                        if (it && it->type == NK_JSON_STRING) {
+                            if (!strcasecmp(it->u.string.ptr, "tcp")) sp.proto_mask |= 1;
+                            if (!strcasecmp(it->u.string.ptr, "udp")) sp.proto_mask |= 2;
+                        }
+                    }
+                }
+                sp.ip_is_private = nk_json_bool(nk_json_get(jr, "ip_is_private"), 0);
+                sp.invert = nk_json_bool(nk_json_get(jr, "invert"), 0);
+
+                p->route_rules[p->nroute_rules++] = sp;
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1386,6 +1563,14 @@ nk_config *nk_config_load_file(const char *path, nk_error *err)
     }
     nk_config *cfg = nk_config_load_string(buf, got, err);
     free(buf);
+    if (cfg) {
+        const char *slash = strrchr(path, '/');
+        if (slash && slash > path) {
+            char *dir = nk_arena_strndup(cfg->arena, path, (size_t)(slash - path));
+            for (size_t i = 0; dir && i < cfg->nprofiles; i++)
+                cfg->profiles[i].config_dir = dir;
+        }
+    }
     return cfg;
 }
 

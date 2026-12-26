@@ -31,8 +31,9 @@ static void usage(FILE *out)
             "\n"
             "usage:\n"
             "  nekocore run  -c <config> [-test] [-p <profile>] [-t <tag>] [-l host:port]\n"
-            "                [--insecure] [--ca <pem>] [--max-conns N] [--http1] [--gid N]\n"
-            "                [--tun <ifname>] [--mtu N] [--mark N] [--tun-fd N] [-v|-q]\n"
+            "                [--insecure] [--ca <pem>] [--asset-dir <dir>] [--max-conns N]\n"
+            "                [--http1] [--gid N] [--tun <ifname>] [--mtu N] [--mark N]\n"
+            "                [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
             "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
             "  nekocore list -c <config>\n"
@@ -284,6 +285,7 @@ static int cmd_run(int argc, char **argv)
     const char *listen = NULL;
     const char *tag = NULL;
     const char *ca = NULL;
+    const char *asset_dir = NULL;
     int profile = -1;
     int insecure = 0;
     int max_conns = 0;
@@ -308,6 +310,8 @@ static int cmd_run(int argc, char **argv)
             profile = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ca") && i + 1 < argc)
             ca = argv[++i];
+        else if (!strcmp(argv[i], "--asset-dir") && i + 1 < argc)
+            asset_dir = argv[++i];
         else if (!strcmp(argv[i], "--insecure"))
             insecure = 1;
         else if (!strcmp(argv[i], "--max-conns") && i + 1 < argc)
@@ -392,6 +396,7 @@ static int cmd_run(int argc, char **argv)
     opts.tun_fd = tun_fd;
     opts.tun_mtu = tun_mtu;
     opts.fwmark = fwmark;
+    opts.asset_dir = asset_dir;
 
     nk_config *cfg;
 #ifdef __linux__

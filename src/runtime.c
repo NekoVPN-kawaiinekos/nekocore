@@ -29,6 +29,7 @@
 
 struct nk_runtime {
     nk_config *cfg;
+    nk_router *router;
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
     nk_dnstt *dnstt;
@@ -67,6 +68,7 @@ typedef struct conn_job {
     struct conn_job *next;
     int fd;
     int type;
+    const char *tag;
     char dest_host[256];
     int dest_port;
     const char *user;
@@ -286,6 +288,115 @@ static void tunnel(nk_runtime *rt, int fd, const char *host, int port,
     nk_link_free(xh);
 }
 
+static void tunnel_direct(nk_runtime *rt, int fd, const char *host, int port,
+                          const uint8_t *initial, size_t initial_len)
+{
+    char err[256] = { 0 };
+    int remote = nk_tcp_connect(host, port, 10000, err, sizeof(err));
+    if (remote < 0) {
+        NK_LOGW("direct %s:%d: %s", host, port, err);
+        return;
+    }
+    nk_set_nodelay(remote);
+    if (initial && initial_len && write_all_tcp(remote, initial, initial_len) < 0) {
+        close(remote);
+        return;
+    }
+    unsigned char buf[16384];
+    int c_eof = 0, r_eof = 0;
+    while (!rt->stop && !(c_eof && r_eof)) {
+        struct pollfd pf[2];
+        int nfds = 0;
+        int ci = -1, ri = -1;
+        if (!c_eof) {
+            ci = nfds;
+            pf[nfds].fd = fd;
+            pf[nfds].events = POLLIN;
+            pf[nfds].revents = 0;
+            nfds++;
+        }
+        if (!r_eof) {
+            ri = nfds;
+            pf[nfds].fd = remote;
+            pf[nfds].events = POLLIN;
+            pf[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(pf, (nfds_t)nfds, 1000);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        if (ci >= 0 && (pf[ci].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                c_eof = 1;
+                shutdown(remote, SHUT_WR);
+            } else if (write_all_tcp(remote, buf, (size_t)n) < 0) {
+                break;
+            }
+        }
+        if (ri >= 0 && (pf[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = recv(remote, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                r_eof = 1;
+                shutdown(fd, SHUT_WR);
+            } else if (write_all_tcp(fd, buf, (size_t)n) < 0) {
+                break;
+            }
+        }
+    }
+    close(remote);
+}
+
+static void route_and_tunnel(nk_runtime *rt, int fd, const char *in_tag, const char *host, int port,
+                             const uint8_t *initial, size_t initial_len)
+{
+    if (!nk_router_has_rules(rt->router)) {
+        tunnel(rt, fd, host, port, initial, initial_len);
+        return;
+    }
+
+    uint8_t peek_buf[2048];
+    const uint8_t *init = initial;
+    size_t ilen = initial_len;
+    char sniffed[256] = { 0 };
+    int host_is_ip = nk_ip_is_literal(host);
+
+    if (host_is_ip) {
+        if (init && ilen > 0) {
+            nk_sniff_host(init, ilen, sniffed);
+        } else {
+            struct pollfd pf = { fd, POLLIN, 0 };
+            if (poll(&pf, 1, 100) > 0 && (pf.revents & POLLIN)) {
+                ssize_t n = recv(fd, peek_buf, sizeof(peek_buf), 0);
+                if (n > 0) {
+                    init = peek_buf;
+                    ilen = (size_t)n;
+                    nk_sniff_host(init, ilen, sniffed);
+                }
+            }
+        }
+    }
+
+    const char *match_host = sniffed[0] ? sniffed : host;
+    const char *match_ip = host_is_ip ? host : NULL;
+    int action = nk_router_match(rt->router, in_tag, 0, match_host, match_ip, port);
+    if (action == NK_ROUTE_BLOCK) {
+        NK_LOGD("route block %s:%d", match_host, port);
+        return;
+    }
+    if (action == NK_ROUTE_DIRECT) {
+        NK_LOGD("route direct %s:%d", match_host, port);
+        tunnel_direct(rt, fd, host, port, init, ilen);
+        return;
+    }
+    tunnel(rt, fd, host, port, init, ilen);
+}
+
 /* ------------------------------------------------------------------ */
 /* inbounds                                                            */
 /* ------------------------------------------------------------------ */
@@ -297,7 +408,7 @@ void nk_probe_tunnel(nk_runtime *rt, int fd)
     tunnel(rt, fd, "www.gstatic.com", 443, NULL, 0);
 }
 
-static void handle_socks(nk_runtime *rt, int fd, const char *user, const char *pass)
+static void handle_socks(nk_runtime *rt, int fd, const char *in_tag, const char *user, const char *pass)
 {
     char host[256];
     int port = 0;
@@ -331,7 +442,7 @@ static void handle_socks(nk_runtime *rt, int fd, const char *user, const char *p
         return;
     }
     NK_LOGI("connect %s:%d", host, port);
-    tunnel(rt, fd, host, port, NULL, 0);
+    route_and_tunnel(rt, fd, in_tag, host, port, NULL, 0);
 }
 
 typedef struct {
@@ -376,7 +487,7 @@ static int hb_read_line(http_buf *hb, char *line, size_t cap)
     }
 }
 
-static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pass)
+static void handle_http(nk_runtime *rt, int fd, const char *in_tag, const char *user, const char *pass)
 {
     http_buf hb;
     hb.fd = fd;
@@ -446,7 +557,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
         if (write_all_tcp(fd, ok, sizeof(ok) - 1) < 0)
             return;
         NK_LOGI("http connect %s:%d", host, port);
-        tunnel(rt, fd, host, port, extra_len ? extra : NULL, extra_len);
+        route_and_tunnel(rt, fd, in_tag, host, port, extra_len ? extra : NULL, extra_len);
         return;
     }
 
@@ -485,7 +596,7 @@ static void handle_http(nk_runtime *rt, int fd, const char *user, const char *pa
         rl += extra_len;
     }
     NK_LOGI("http forward %s", origin);
-    tunnel(rt, fd, host, oport, (const uint8_t *)req, rl);
+    route_and_tunnel(rt, fd, in_tag, host, oport, (const uint8_t *)req, rl);
     return;
 
 bad_authority: {
@@ -501,10 +612,10 @@ static void *conn_entry(void *arg)
     int fd = j->fd;
     switch (j->type) {
     case NK_IN_SOCKS:
-        handle_socks(rt, fd, j->user, j->pass);
+        handle_socks(rt, fd, j->tag, j->user, j->pass);
         break;
     case NK_IN_HTTP:
-        handle_http(rt, fd, j->user, j->pass);
+        handle_http(rt, fd, j->tag, j->user, j->pass);
         break;
     case NK_IN_TPROXY: {
         struct sockaddr_storage ss;
@@ -522,7 +633,7 @@ static void *conn_entry(void *arg)
                 port = ntohs(in6->sin6_port);
             }
             if (port)
-                tunnel(rt, fd, host, port, NULL, 0);
+                route_and_tunnel(rt, fd, j->tag, host, port, NULL, 0);
         }
         break;
     }
@@ -550,13 +661,13 @@ static void *conn_entry(void *arg)
                 port = ntohs(in6->sin6_port);
             }
             if (port)
-                tunnel(rt, fd, host, port, NULL, 0);
+                route_and_tunnel(rt, fd, j->tag, host, port, NULL, 0);
         }
 #endif
         break;
     }
     case NK_IN_DOKODEMO:
-        tunnel(rt, fd, j->dest_host, j->dest_port, NULL, 0);
+        route_and_tunnel(rt, fd, j->tag, j->dest_host, j->dest_port, NULL, 0);
         break;
     default:
         break;
@@ -600,6 +711,7 @@ static void spawn_conn(nk_listener *l, int fd)
     j->rt = rt;
     j->fd = fd;
     j->type = l->in.type;
+    j->tag = l->in.tag;
     if (l->in.dest_host)
         snprintf(j->dest_host, sizeof(j->dest_host), "%s", l->in.dest_host);
     j->dest_port = l->in.dest_port;
@@ -825,6 +937,15 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         nk_set_outbound_mark(opts->fwmark);
     else if (pick->fwmark)
         nk_set_outbound_mark(pick->fwmark);
+    {
+        char rerr[256] = { 0 };
+        rt->router = nk_router_build(p, opts->asset_dir, rerr, sizeof(rerr));
+        if (!rt->router && rerr[0]) {
+            nk_err_set(err, "%s", rerr);
+            nk_runtime_free(rt);
+            return NULL;
+        }
+    }
     rt->stop_pipe[0] = rt->stop_pipe[1] = -1;
     pthread_mutex_init(&rt->lock, NULL);
     pthread_cond_init(&rt->drained, NULL);
@@ -1001,7 +1122,7 @@ int nk_runtime_run(nk_runtime *rt)
 #endif
     if (run_tun_fd > 0) {
         rc = nk_tun_run(run_tun_fd, rt->tun_mtu, rt->tun_control, rt->max_conns, rt->ob, &plan.tls,
-                        plan.h2, &rt->stop, err, sizeof(err));
+                        plan.h2, rt->router, &rt->stop, err, sizeof(err));
         if (rc != 0)
             NK_LOGE("%s", err);
     }
@@ -1074,6 +1195,7 @@ void nk_runtime_free(nk_runtime *rt)
 #endif
     nk_h2mux_free(rt->h2mux);
     nk_dnstt_free(rt->dnstt);
+    nk_router_free(rt->router);
     free(rt->listen_override);
     free(rt->inbounds);
     pthread_cond_destroy(&rt->drained);

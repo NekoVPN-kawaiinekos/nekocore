@@ -46,6 +46,7 @@ typedef struct {
     int tun_mtu;         /* Dual-stack TUN MTU, 1280-1500, 0 = 1500 */
     int tun_control;     /* optional connected supervisor socket, 0 = none */
     uint32_t fwmark;     /* Linux SO_MARK for outbound sockets, 0 = none */
+    const char *asset_dir; /* directory for geosite.dat/geoip.dat/.srs/.db; NULL = env/config dir */
 } nk_run_opts;
 
 /* ---- configuration ---- */

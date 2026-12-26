@@ -420,6 +420,7 @@ enum {
 
 typedef struct {
     int type;
+    char *tag;
     char *listen;
     int port;
     char *dest_host; /* dokodemo-door target */
@@ -428,6 +429,40 @@ typedef struct {
     char *pass;
     int proto_mask; /* 1=tcp, 2=udp, 3=both */
 } nk_inbound;
+
+enum {
+    NK_ROUTE_PROXY = 0,
+    NK_ROUTE_DIRECT = 1,
+    NK_ROUTE_BLOCK = 2
+};
+
+typedef struct {
+    char *tag;
+    char *path;
+    char *format; /* "binary", "source", or NULL (auto by extension/magic) */
+} nk_ruleset_spec;
+
+typedef struct {
+    char **domains; /* Xray prefixes (geosite:, ext:, domain:, full:, keyword:, regexp:) or bare */
+    size_t ndomains;
+    char **domain_suffix;
+    size_t ndomain_suffix;
+    char **domain_keyword;
+    size_t ndomain_keyword;
+    char **domain_regex;
+    size_t ndomain_regex;
+    char **ips; /* geoip:, ext:, or CIDR/IP */
+    size_t nips;
+    char **rule_sets; /* sing-box rule_set tags */
+    size_t nrule_sets;
+    char **inbound_tags;
+    size_t ninbound_tags;
+    char *port_spec; /* e.g. "53,80,443,1000-2000" */
+    int proto_mask; /* 0=any, 1=tcp, 2=udp, 3=both */
+    int ip_is_private;
+    int invert;
+    int action; /* NK_ROUTE_PROXY | NK_ROUTE_DIRECT | NK_ROUTE_BLOCK */
+} nk_route_rule_spec;
 
 typedef struct {
     char *remark;
@@ -438,6 +473,12 @@ typedef struct {
     char *socks_listen;
     char *tun_name; /* optional Xray JSON protocol:"tun" inbound */
     int tun_mtu;
+    nk_ruleset_spec *rule_sets;
+    size_t nrule_sets;
+    nk_route_rule_spec *route_rules;
+    size_t nroute_rules;
+    int default_action; /* NK_ROUTE_PROXY | NK_ROUTE_DIRECT | NK_ROUTE_BLOCK */
+    char *config_dir; /* directory containing the loaded config file, if any */
 } nk_profile;
 
 struct nk_config {
@@ -626,8 +667,22 @@ int nk_fetch_api(const char *path, const char *connect_host, const char *bearer,
 
 void nk_probe_tunnel(nk_runtime *rt, int fd);
 
+typedef struct nk_router nk_router;
+
+int nk_zlib_inflate(const uint8_t *in, size_t in_len, size_t max_out,
+                    uint8_t **out_ptr, size_t *out_len);
+
+nk_router *nk_router_build(const nk_profile *prof, const char *asset_dir,
+                           char *err, size_t errlen);
+void nk_router_free(nk_router *r);
+int nk_router_has_rules(const nk_router *r);
+int nk_router_match(const nk_router *r, const char *inbound_tag, int is_udp,
+                    const char *host, const char *ip_str, int port);
+int nk_sniff_host(const uint8_t *data, size_t len, char out[256]);
+int nk_ip_is_literal(const char *host);
+
 int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-               volatile int *stop, char *err, size_t errlen);
+               const nk_router *router, volatile int *stop, char *err, size_t errlen);
 
 /* ---------- SOCKS5 inbound ---------- */
 

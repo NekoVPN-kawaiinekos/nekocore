@@ -53,6 +53,7 @@ typedef struct tcp_sess {
     uint16_t port;
 
     nk_link *xh;
+    int direct_fd;
     pthread_t up;
     pthread_t down;
     int up_started;
@@ -87,6 +88,7 @@ typedef struct {
     char host[IPADDR_STRLEN_MAX];
 
     nk_link *xh;
+    int direct_fd;
     pthread_t up;
     pthread_t down;
     int up_started;
@@ -110,6 +112,7 @@ struct tun_ctx {
     const nk_outbound *ob;
     nk_tls_cfg tls;
     int h2;
+    const nk_router *router;
     int post_size;
     size_t tcp_ring_size;
     struct netif netif;
@@ -289,6 +292,32 @@ out:
     return NULL;
 }
 
+static void *udp_direct_down_main(void *arg)
+{
+    udp_flow *f = (udp_flow *)arg;
+    tun_ctx *c = f->ctx;
+    uint8_t pkt[TUN_MTU];
+    const size_t iplen = IP_IS_V6(&f->src_ip) ? IP6_HLEN : IP_HLEN;
+    const size_t max_payload = c->netif.mtu - iplen - 8;
+
+    while (!nk_is_stopped(&f->stop)) {
+        struct pollfd pf = { f->direct_fd, POLLIN, 0 };
+        int pr = poll(&pf, 1, 500);
+        if (pr <= 0)
+            continue;
+        ssize_t n = recv(f->direct_fd, pkt + iplen + 8, max_payload, 0);
+        if (n <= 0)
+            break;
+        udp_reply(f, pkt, iplen, (size_t)n);
+    }
+    nk_set_stopped(&f->stop);
+    pthread_mutex_lock(&f->lock);
+    pthread_cond_broadcast(&f->cond);
+    pthread_mutex_unlock(&f->lock);
+    wake(c);
+    return NULL;
+}
+
 static void *udp_up_main(void *arg)
 {
     udp_flow *f = (udp_flow *)arg;
@@ -299,6 +328,50 @@ static void *udp_up_main(void *arg)
     int sent_header = 0;
     uint8_t ubuf[TUN_MTU + 320 + 4];
     uint8_t dgram[TUN_MTU];
+
+    if (nk_router_has_rules(c->router)) {
+        int action = nk_router_match(c->router, "tun-in", 1, NULL, f->host, f->dst_port);
+        if (action == NK_ROUTE_BLOCK)
+            goto done;
+        if (action == NK_ROUTE_DIRECT) {
+            int dfd = nk_udp_connect(f->host, f->dst_port);
+            if (dfd < 0)
+                goto done;
+            f->direct_fd = dfd;
+            pthread_attr_t dattr;
+            pthread_attr_init(&dattr);
+            pthread_attr_setstacksize(&dattr, 96 * 1024);
+            int drc = pthread_create(&f->down, &dattr, udp_direct_down_main, f);
+            pthread_attr_destroy(&dattr);
+            if (drc == 0) {
+                f->down_started = 1;
+                while (!nk_is_stopped(&f->stop)) {
+                    pthread_mutex_lock(&f->lock);
+                    while (!nk_is_stopped(&f->stop) && f->txq->count == 0)
+                        pthread_cond_wait(&f->cond, &f->lock);
+                    if (nk_is_stopped(&f->stop)) {
+                        pthread_mutex_unlock(&f->lock);
+                        break;
+                    }
+                    size_t len = f->txq->len[f->txq->head];
+                    memcpy(dgram, f->txq->data[f->txq->head], len);
+                    f->txq->head = (f->txq->head + 1) % UDP_Q_SLOTS;
+                    f->txq->count--;
+                    pthread_mutex_unlock(&f->lock);
+                    if (send(dfd, dgram, len, NK_MSG_NOSIGNAL) < 0)
+                        break;
+                    __atomic_store_n(&f->last_activity, sys_now(), __ATOMIC_RELAXED);
+                }
+                nk_set_stopped(&f->stop);
+                shutdown(dfd, SHUT_RDWR);
+                pthread_join(f->down, NULL);
+                f->down_started = 0;
+            }
+            close(dfd);
+            f->direct_fd = -1;
+            goto done;
+        }
+    }
 
     nk_link *xh = nk_link_new(c->ob, &c->tls, c->h2);
     if (!xh)
@@ -502,6 +575,8 @@ static void sess_signal_stop(tcp_sess *s)
     pthread_mutex_lock(&s->lock);
     if (s->xh)
         nk_link_abort(s->xh);
+    if (s->direct_fd > 0)
+        shutdown(s->direct_fd, SHUT_RDWR);
     pthread_cond_broadcast(&s->rx_cond);
     pthread_cond_broadcast(&s->tx_cond);
     pthread_mutex_unlock(&s->lock);
@@ -584,6 +659,29 @@ out:
     return NULL;
 }
 
+static void *tcp_direct_down_main(void *arg)
+{
+    tcp_sess *s = (tcp_sess *)arg;
+    uint8_t *tmp = (uint8_t *)malloc(16384);
+    if (!tmp)
+        goto out;
+    while (!nk_is_stopped(&s->stop)) {
+        ssize_t n = recv(s->direct_fd, tmp, 16384, 0);
+        if (n <= 0)
+            break;
+        if (ring_put(s, tmp, (size_t)n) != 0)
+            break;
+    }
+out:
+    free(tmp);
+    nk_set_stopped(&s->stop);
+    pthread_mutex_lock(&s->lock);
+    pthread_cond_broadcast(&s->tx_cond);
+    pthread_mutex_unlock(&s->lock);
+    wake(s->ctx);
+    return NULL;
+}
+
 static void *tcp_up_main(void *arg)
 {
     tcp_sess *s = (tcp_sess *)arg;
@@ -593,6 +691,107 @@ static void *tcp_up_main(void *arg)
     size_t hlen = 0;
     int sent_header = 0;
     uint8_t *ubuf = NULL;
+
+    if (nk_router_has_rules(c->router)) {
+        /* Wait briefly (<=100 ms) for first payload bytes so TLS SNI / HTTP Host
+         * can be sniffed for geosite / .srs domain rules on TUN connections. */
+        char sniffed[256] = { 0 };
+        pthread_mutex_lock(&s->lock);
+        if (!nk_is_stopped(&s->stop) && s->tx_read == s->tx_write && !s->tx_eof) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000;
+            }
+            pthread_cond_timedwait(&s->tx_cond, &s->lock, &ts);
+        }
+        size_t avail = s->tx_write - s->tx_read;
+        if (avail > 0) {
+            uint8_t peek[2048];
+            size_t pn = avail < sizeof(peek) ? avail : sizeof(peek);
+            size_t head = s->tx_read % s->tx_cap;
+            size_t first = s->tx_cap - head;
+            if (first > pn)
+                first = pn;
+            memcpy(peek, s->tx_ring + head, first);
+            if (pn > first)
+                memcpy(peek + first, s->tx_ring, pn - first);
+            nk_sniff_host(peek, pn, sniffed);
+        }
+        pthread_mutex_unlock(&s->lock);
+
+        int action = nk_router_match(c->router, "tun-in", 0,
+                                     sniffed[0] ? sniffed : s->host, s->host, s->port);
+        if (action == NK_ROUTE_BLOCK)
+            goto done;
+        if (action == NK_ROUTE_DIRECT) {
+            int dfd = nk_tcp_connect(s->host, s->port, 10000, err, sizeof(err));
+            if (dfd < 0)
+                goto done;
+            nk_set_nodelay(dfd);
+            pthread_mutex_lock(&s->lock);
+            s->direct_fd = dfd;
+            pthread_mutex_unlock(&s->lock);
+            ubuf = (uint8_t *)malloc(16384);
+            if (!ubuf) {
+                pthread_mutex_lock(&s->lock);
+                s->direct_fd = -1;
+                pthread_mutex_unlock(&s->lock);
+                close(dfd);
+                goto done;
+            }
+            pthread_attr_t dattr;
+            pthread_attr_init(&dattr);
+            pthread_attr_setstacksize(&dattr, 96 * 1024);
+            int drc = pthread_create(&s->down, &dattr, tcp_direct_down_main, s);
+            pthread_attr_destroy(&dattr);
+            if (drc == 0) {
+                s->down_started = 1;
+                while (!nk_is_stopped(&s->stop)) {
+                    pthread_mutex_lock(&s->lock);
+                    while (!nk_is_stopped(&s->stop) && s->tx_read == s->tx_write && !s->tx_eof)
+                        pthread_cond_wait(&s->tx_cond, &s->lock);
+                    if (nk_is_stopped(&s->stop)) {
+                        pthread_mutex_unlock(&s->lock);
+                        break;
+                    }
+                    size_t av = s->tx_write - s->tx_read;
+                    if (av == 0 && s->tx_eof) {
+                        pthread_mutex_unlock(&s->lock);
+                        shutdown(dfd, SHUT_WR);
+                        break;
+                    }
+                    size_t n = av < 16384 ? av : 16384;
+                    size_t head = s->tx_read % s->tx_cap;
+                    size_t first = s->tx_cap - head;
+                    if (first > n)
+                        first = n;
+                    memcpy(ubuf, s->tx_ring + head, first);
+                    if (n > first)
+                        memcpy(ubuf + first, s->tx_ring, n - first);
+                    s->tx_read += n;
+                    s->tx_ack_pending += n;
+                    pthread_mutex_unlock(&s->lock);
+                    wake(c);
+                    if (nk_write_all(dfd, ubuf, n) != 0) {
+                        nk_set_stopped(&s->stop);
+                        break;
+                    }
+                }
+                if (nk_is_stopped(&s->stop))
+                    shutdown(dfd, SHUT_RDWR);
+                pthread_join(s->down, NULL);
+                s->down_started = 0;
+            }
+            pthread_mutex_lock(&s->lock);
+            s->direct_fd = -1;
+            pthread_mutex_unlock(&s->lock);
+            close(dfd);
+            goto done;
+        }
+    }
 
     nk_link *xh = nk_link_new(c->ob, &c->tls, c->h2);
     if (!xh)
@@ -1035,7 +1234,7 @@ static void handle_packet(tun_ctx *c, const uint8_t *pkt, size_t len)
 /* ------------------------------------------------------------------ */
 
 int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-               volatile int *stop, char *err, size_t errlen)
+               const nk_router *router, volatile int *stop, char *err, size_t errlen)
 {
     static int lwip_ready;
     if (!lwip_ready) {
@@ -1046,6 +1245,7 @@ int nk_tun_run(int tun_fd, int mtu, int control, int max_conns, const nk_outboun
     tun_ctx c;
     memset(&c, 0, sizeof(c));
     c.tun_fd = tun_fd;
+    c.router = router;
     c.max_tcp = max_conns < TUN_MAX_TCP ? max_conns : TUN_MAX_TCP;
     c.max_udp = max_conns < TUN_MAX_UDP ? max_conns : TUN_MAX_UDP;
     c.tcp_ring_size = (max_conns > 0 && max_conns <= 16) ? TCP_RING_LOW : TCP_RING_NORM;
