@@ -49,10 +49,12 @@ Fetch and inspect a subscription:
 
 ## Documentation
 
-- [Building](docs/BUILDING.md) — Linux, static musl router builds (`mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`), and Android NDK
-- [Configuration & Routing](docs/CONFIGURATION.md) — CLI flags, inbounds, outbounds, and Xray / sing-box geofiles
-- [Architecture & Memory](docs/ARCHITECTURE.md) — code layout, protocol notes, and measured RAM usage
-- [nekobridge](docs/BRIDGE.md) — optional loopback TLS 1.2 → TLS 1.3 proxy for legacy browsers
+Full docs live on the [Wiki](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki):
+
+- [Building](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Building) — Linux, static musl router builds (`mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`), and Android NDK
+- [Configuration & Routing](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Configuration-and-Routing) — CLI flags, inbounds, outbounds, and Xray / sing-box geofiles
+- [Architecture & Memory](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Architecture-and-Memory) — code layout, protocol notes, and measured RAM usage
+- [nekobridge](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/nekobridge) — optional loopback TLS 1.2 → TLS 1.3 proxy for legacy browsers
 
 ## License
 
