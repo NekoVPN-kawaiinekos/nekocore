@@ -143,6 +143,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
         p->tls.alpn = p->h2 ? "h2" : "http/1.1";
     }
     p->tls.verify = !(rt->insecure || ob->allow_insecure);
+    p->tls.max_tls12 = ob->tls_max12;
     p->tls.ca_file = rt->ca_file;
     return 0;
 }

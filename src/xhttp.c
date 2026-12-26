@@ -399,6 +399,7 @@ static int build_dl_tls_plan(const nk_outbound *dl, const nk_tls_cfg *base_tls, 
             (dl->security != NK_SEC_NONE && !dl->alpn && base_h2);
     p->tls.alpn = p->h2 ? "h2" : "http/1.1";
     p->tls.verify = base_tls->verify && !dl->allow_insecure;
+    p->tls.max_tls12 = dl->tls_max12;
     p->tls.ca_file = base_tls->ca_file;
     return 0;
 }

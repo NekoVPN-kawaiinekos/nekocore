@@ -21,7 +21,7 @@ int main(void)
         "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
         "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\",\"flow\":\"\"}]}]},"
         "\"streamSettings\":{\"network\":\"xhttp\",\"security\":\"tls\","
-        "\"tlsSettings\":{\"serverName\":\"cdn.example.com\",\"alpn\":[\"h2\"]},"
+        "\"tlsSettings\":{\"serverName\":\"cdn.example.com\",\"alpn\":[\"h2\"],\"maxVersion\":\"1.2\"},"
         "\"xhttpSettings\":{\"mode\":\"packet-up\",\"host\":\"cdn.example.com\","
         "\"path\":\"/video/chunk/\",\"scMaxEachPostBytes\":\"800-1500\","
         "\"headers\":{\"User-Agent\":\"test\"}}}}]}]";
@@ -37,6 +37,7 @@ int main(void)
         const char *listen = nk_config_socks_listen(cfg, 0);
         CHECK(listen && !strcmp(listen, "127.0.0.1:10808"));
         nk_profile *p = &cfg->profiles[0];
+        CHECK(p->outbounds[0].tls_max12 == 1);
         CHECK(p->ninbounds == 2);
         if (p->ninbounds == 2) {
             CHECK(p->inbounds[1].user && !strcmp(p->inbounds[1].user, "alice"));
@@ -132,7 +133,7 @@ int main(void)
         "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
         "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\",\"flow\":\"\"}]}]},"
         "\"streamSettings\":{\"network\":\"xhttp\",\"security\":\"tls\","
-        "\"tlsSettings\":{\"serverName\":\"cdn.example.com\",\"alpn\":[\"h2\"]},"
+        "\"tlsSettings\":{\"serverName\":\"cdn.example.com\",\"alpn\":[\"h2\"],\"maxVersion\":\"1.2\"},"
         "\"xhttpSettings\":{\"mode\":\"auto\",\"host\":\"cdn.example.com\",\"path\":\"/api/v1\","
         "\"headers\":{\"X-Outer\":\"one\",\"User-Agent\":\"outer-ua\",\"Cookie\":\"a=1\"},"
         "\"uplinkHTTPMethod\":\"PUT\",\"downlinkHTTPMethod\":\"PATCH\","

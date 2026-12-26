@@ -488,9 +488,9 @@ def main():
                 expect_reject=True,
             )
 
-            # 6. Standard TLS (with --ca verification!) + XHTTP stream-one & stream-up
+            # 6. Standard TLS (with --ca verification + maxVersion 1.2 + Lumia 720 UA!) + XHTTP
             run_client_case(
-                "tls-xhttp-stream-one",
+                "tls12-xhttp-lumia",
                 {
                     "protocol": "vless",
                     "settings": {
@@ -501,8 +501,18 @@ def main():
                     "streamSettings": {
                         "network": "xhttp",
                         "security": "tls",
-                        "xhttpSettings": {"path": "/tls", "mode": "stream-one"},
-                        "tlsSettings": {"serverName": "localhost", "alpn": ["h2"]},
+                        "xhttpSettings": {
+                            "path": "/tls",
+                            "mode": "packet-up",
+                            "headers": {
+                                "User-Agent": "Mozilla/5.0 (Windows Phone 10.0; Android 6.0.1; NOKIA; Lumia 720) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/52.0.2743.116 Mobile Safari/537.36 Edge/15.15254"
+                            },
+                        },
+                        "tlsSettings": {
+                            "serverName": "localhost",
+                            "alpn": ["h2"],
+                            "maxVersion": "1.2",
+                        },
                     },
                 },
                 check_udp=True,

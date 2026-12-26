@@ -161,6 +161,9 @@ static void parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json 
         dl->sni = jstr_dup(a, ts, "serverName");
         dl->alpn = json_join_alpn(a, nk_json_get(ts, "alpn"));
         dl->allow_insecure = nk_json_bool(nk_json_get(ts, "allowInsecure"), 0);
+        const char *mv = jstr(ts, "maxVersion");
+        if (mv && (!strcmp(mv, "1.2") || !strcasecmp(mv, "TLS1.2") || !strcasecmp(mv, "TLSv1.2")))
+            dl->tls_max12 = 1;
         dl->fingerprint = jstr_dup(a, ts, "fingerprint");
     }
     const nk_json *rs = nk_json_get(ds, "realitySettings");
@@ -786,6 +789,9 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         ob->sni = jstr_dup(a, ts, "serverName");
         ob->alpn = json_join_alpn(a, nk_json_get(ts, "alpn"));
         ob->allow_insecure = nk_json_bool(nk_json_get(ts, "allowInsecure"), 0);
+        const char *mv = jstr(ts, "maxVersion");
+        if (mv && (!strcmp(mv, "1.2") || !strcasecmp(mv, "TLS1.2") || !strcasecmp(mv, "TLSv1.2")))
+            ob->tls_max12 = 1;
         ob->fingerprint = jstr_dup(a, ts, "fingerprint");
     }
     const nk_json *rs = nk_json_get(ss, "realitySettings");

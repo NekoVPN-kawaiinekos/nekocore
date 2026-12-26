@@ -228,6 +228,8 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         goto fail;
     }
     SSL_set_verify(t->ssl, cfg->verify ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
+    if (cfg->max_tls12)
+        SSL_set_max_proto_version(t->ssl, TLS1_2_VERSION);
     if (cfg->alpn && *cfg->alpn) {
         unsigned char wire[256];
         size_t o = 0;

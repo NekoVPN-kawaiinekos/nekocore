@@ -161,6 +161,7 @@ typedef struct {
     const char *sni;
     const char *alpn; /* comma separated, may be NULL */
     int verify;
+    int max_tls12;
     const char *ca_file;
     const uint8_t *reality_pubkey; /* 32 bytes, enables REALITY when set */
     const uint8_t *reality_shortid;
@@ -346,6 +347,7 @@ struct nk_outbound {
     char *sni;
     char *alpn;
     int allow_insecure;
+    int tls_max12;
     char *fingerprint;
 
     /* xhttp */

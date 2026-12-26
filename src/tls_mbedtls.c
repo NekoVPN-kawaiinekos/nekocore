@@ -300,9 +300,14 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
 #endif
 #if defined(MBEDTLS_SSL_VERSION_TLS1_2)
     mbedtls_ssl_conf_min_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+    if (cfg->max_tls12)
+        mbedtls_ssl_conf_max_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
 #else
     mbedtls_ssl_conf_min_version(&t->conf, MBEDTLS_SSL_MAJOR_VERSION_3,
                                 MBEDTLS_SSL_MINOR_VERSION_3);
+    if (cfg->max_tls12)
+        mbedtls_ssl_conf_max_version(&t->conf, MBEDTLS_SSL_MAJOR_VERSION_3,
+                                    MBEDTLS_SSL_MINOR_VERSION_3);
 #endif
 
     if (cfg->verify) {
@@ -359,8 +364,9 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
     }
 #if defined(MBEDTLS_SSL_SESSION_TICKETS)
     if (cfg->sni && *cfg->sni) {
-        snprintf(t->cache_key, sizeof(t->cache_key), "%d|%s|%s|%s", cfg->verify ? 1 : 0, cfg->sni,
-                 cfg->alpn ? cfg->alpn : "", cfg->ca_file ? cfg->ca_file : "");
+        snprintf(t->cache_key, sizeof(t->cache_key), "%d|%d|%s|%s|%s", cfg->verify ? 1 : 0,
+                 cfg->max_tls12 ? 1 : 0, cfg->sni, cfg->alpn ? cfg->alpn : "",
+                 cfg->ca_file ? cfg->ca_file : "");
         mbedtls_ssl_session *cached = sess_cache_pop(t->cache_key);
         if (cached) {
             mbedtls_ssl_set_session(&t->ssl, cached);
