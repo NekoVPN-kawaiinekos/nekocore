@@ -2084,7 +2084,8 @@ static int wg_post_cmd(nk_wg *wg, wg_cmd *c)
     wg->cmd_tail = c;
     pthread_mutex_unlock(&wg->cmd_lock);
     uint8_t b = 1;
-    (void)write(wg->wake_pipe[1], &b, 1);
+    ssize_t ignored = write(wg->wake_pipe[1], &b, 1);
+    (void)ignored;
     return 0;
 }
 
@@ -2581,7 +2582,8 @@ void nk_wg_stop(nk_wg *wg)
     nk_set_stopped((int *)&wg->stop);
     if (wg->wake_pipe[1] >= 0) {
         uint8_t b = 1;
-        (void)write(wg->wake_pipe[1], &b, 1);
+        ssize_t ignored = write(wg->wake_pipe[1], &b, 1);
+        (void)ignored;
     }
 }
 
