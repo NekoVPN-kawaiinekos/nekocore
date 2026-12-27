@@ -2,13 +2,21 @@
 #include "nk_internal.h"
 
 #include <arpa/inet.h>
-#include <assert.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#define CHECK(cond)                                                               \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+            abort();                                                              \
+        }                                                                         \
+    } while (0)
 
 /* Build a minimal valid TLS ClientHello record with an SNI extension. */
 static size_t build_client_hello(uint8_t *out, size_t cap, const char *sni)
@@ -19,7 +27,7 @@ static size_t build_client_hello(uint8_t *out, size_t cap, const char *sni)
     /* handshake body: ver(2) + rand(32) + sid(1) + cs(2+2) + cm(1+1) + exts(2+exts_len) */
     size_t hs_body = 2 + 32 + 1 + 4 + 2 + 2 + exts_len;
     size_t total = 5 + 4 + hs_body;
-    assert(total <= cap);
+    CHECK(total <= cap);
 
     size_t o = 0;
     out[o++] = 22;
@@ -60,7 +68,7 @@ static size_t build_client_hello(uint8_t *out, size_t cap, const char *sni)
     out[o++] = (uint8_t)(slen & 0xff);
     memcpy(out + o, sni, slen);
     o += slen;
-    assert(o == total);
+    CHECK(o == total);
     return o;
 }
 
@@ -71,20 +79,20 @@ static void test_sni_tls_fragment(void)
     size_t chlen = build_client_hello(ch, sizeof(ch), host);
 
     size_t soff = 0, slen = 0;
-    assert(nk_tls_find_sni(ch, chlen, &soff, &slen) == 1);
-    assert(slen == strlen(host));
-    assert(memcmp(ch + soff, host, slen) == 0);
+    CHECK(nk_tls_find_sni(ch, chlen, &soff, &slen) == 1);
+    CHECK(slen == strlen(host));
+    CHECK(memcmp(ch + soff, host, slen) == 0);
 
     /* Record-level SNI fragmentation over socketpair */
     int sp[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
     nk_tcp_frag_spec spec;
     memset(&spec, 0, sizeof(spec));
     spec.enabled = 1;
     spec.sni_split_record = 1;
     nk_tcp_frag_state st;
     memset(&st, 0, sizeof(st));
-    assert(nk_tcp_frag_write(sp[0], &st, &spec, ch, chlen) == (ssize_t)chlen);
+    CHECK(nk_tcp_frag_write(sp[0], &st, &spec, ch, chlen) == (ssize_t)chlen);
     shutdown(sp[0], SHUT_WR);
 
     uint8_t wire[512];
@@ -103,38 +111,38 @@ static void test_sni_tls_fragment(void)
     size_t rlen = 0, pos = 0;
     int nrecs = 0;
     while (pos < wlen) {
-        assert(pos + 5 <= wlen);
-        assert(wire[pos] == 22 && wire[pos + 1] == 0x03 && wire[pos + 2] == 0x01);
+        CHECK(pos + 5 <= wlen);
+        CHECK(wire[pos] == 22 && wire[pos + 1] == 0x03 && wire[pos + 2] == 0x01);
         size_t flen = ((size_t)wire[pos + 3] << 8) | wire[pos + 4];
-        assert(flen > 0 && pos + 5 + flen <= wlen);
+        CHECK(flen > 0 && pos + 5 + flen <= wlen);
         memcpy(reasm + rlen, wire + pos + 5, flen);
         rlen += flen;
         pos += 5 + flen;
         nrecs++;
     }
-    assert(nrecs >= 2);
-    assert(rlen == chlen - 5);
-    assert(memcmp(reasm, ch + 5, rlen) == 0);
+    CHECK(nrecs >= 2);
+    CHECK(rlen == chlen - 5);
+    CHECK(memcmp(reasm, ch + 5, rlen) == 0);
     /* Verify the full SNI string does NOT appear intact inside any single TLS record */
-    assert(memmem(wire, wlen, host, strlen(host)) == NULL);
+    CHECK(memmem(wire, wlen, host, strlen(host)) == NULL);
 
     /* Packet-level SNI fragmentation over loopback TCP */
     int lfd = nk_tcp_listen("127.0.0.1", 0, (char[128]){ 0 }, 128);
-    assert(lfd >= 0);
+    CHECK(lfd >= 0);
     struct sockaddr_in sa;
     socklen_t salen = sizeof(sa);
-    assert(getsockname(lfd, (struct sockaddr *)&sa, &salen) == 0);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &salen) == 0);
     int cfd = nk_tcp_connect("127.0.0.1", ntohs(sa.sin_port), 2000, (char[128]){ 0 }, 128);
-    assert(cfd >= 0);
+    CHECK(cfd >= 0);
     int afd = accept(lfd, NULL, NULL);
-    assert(afd >= 0);
+    CHECK(afd >= 0);
 
     memset(&spec, 0, sizeof(spec));
     spec.enabled = 1;
     spec.sni_split_packet = 1;
     spec.fallback_delay_ms = 5;
     memset(&st, 0, sizeof(st));
-    assert(nk_tcp_frag_write(cfd, &st, &spec, ch, chlen) == (ssize_t)chlen);
+    CHECK(nk_tcp_frag_write(cfd, &st, &spec, ch, chlen) == (ssize_t)chlen);
     shutdown(cfd, SHUT_WR);
 
     wlen = 0;
@@ -144,7 +152,7 @@ static void test_sni_tls_fragment(void)
             break;
         wlen += (size_t)n;
     }
-    assert(wlen == chlen && memcmp(wire, ch, chlen) == 0);
+    CHECK(wlen == chlen && memcmp(wire, ch, chlen) == 0);
     close(afd);
     close(cfd);
     close(lfd);
@@ -180,19 +188,19 @@ static void test_wg_configs(void)
         "}";
     nk_error err = { 0 };
     nk_config *cfg = nk_config_load_string(sb_json, sizeof(sb_json) - 1, &err);
-    assert(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
+    CHECK(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
     const nk_outbound *ob = &cfg->profiles[0].outbounds[0];
-    assert(ob->network == NK_NET_WG);
-    assert(strcmp(ob->addr, "1.2.3.4") == 0 && ob->port == 51820);
-    assert(ob->wg_mtu == 1408 && ob->wg_keepalive == 25);
-    assert(ob->wg_local_v4 && strcmp(ob->wg_local_v4, "10.0.0.2/32") == 0);
-    assert(ob->wg_local_v6 && strcmp(ob->wg_local_v6, "fd00::2/128") == 0);
-    assert(ob->awg.jc == 5 && ob->awg.s1 == 17 && ob->awg.s4 == 29);
-    assert(ob->awg.h1.lo == 1000 && ob->awg.h1.hi == 2000);
-    assert(ob->awg.h2.lo == 3000 && ob->awg.h2.hi == 3000);
-    assert(ob->awg.i_spec[0] != NULL && ob->awg.header_protection_key != NULL);
-    assert(ob->awg.content_pad.lo == 5 && ob->awg.content_pad.hi == 31);
-    assert(ob->awg.random_trailers == 1);
+    CHECK(ob->network == NK_NET_WG);
+    CHECK(strcmp(ob->addr, "1.2.3.4") == 0 && ob->port == 51820);
+    CHECK(ob->wg_mtu == 1408 && ob->wg_keepalive == 25);
+    CHECK(ob->wg_local_v4 && strcmp(ob->wg_local_v4, "10.0.0.2/32") == 0);
+    CHECK(ob->wg_local_v6 && strcmp(ob->wg_local_v6, "fd00::2/128") == 0);
+    CHECK(ob->awg.jc == 5 && ob->awg.s1 == 17 && ob->awg.s4 == 29);
+    CHECK(ob->awg.h1.lo == 1000 && ob->awg.h1.hi == 2000);
+    CHECK(ob->awg.h2.lo == 3000 && ob->awg.h2.hi == 3000);
+    CHECK(ob->awg.i_spec[0] != NULL && ob->awg.header_protection_key != NULL);
+    CHECK(ob->awg.content_pad.lo == 5 && ob->awg.content_pad.hi == 31);
+    CHECK(ob->awg.random_trailers == 1);
     nk_config_free(cfg);
 
     /* 2. Xray WireGuard JSON outbound + direct TLS fragment */
@@ -211,13 +219,13 @@ static void test_wg_configs(void)
         "  ]"
         "}";
     cfg = nk_config_load_string(xr_json, sizeof(xr_json) - 1, &err);
-    assert(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
+    CHECK(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
     ob = &cfg->profiles[0].outbounds[0];
-    assert(ob->network == NK_NET_WG && ob->port == 2408 && ob->wg_has_reserved == 1);
-    assert(ob->wg_reserved[0] == 12 && ob->wg_reserved[1] == 34 && ob->wg_reserved[2] == 56);
-    assert(cfg->profiles[0].direct_frag.enabled == 1);
-    assert(cfg->profiles[0].direct_frag.sni_split_packet == 1);
-    assert(cfg->profiles[0].direct_frag.fallback_delay_ms == 250);
+    CHECK(ob->network == NK_NET_WG && ob->port == 2408 && ob->wg_has_reserved == 1);
+    CHECK(ob->wg_reserved[0] == 12 && ob->wg_reserved[1] == 34 && ob->wg_reserved[2] == 56);
+    CHECK(cfg->profiles[0].direct_frag.enabled == 1);
+    CHECK(cfg->profiles[0].direct_frag.sni_split_packet == 1);
+    CHECK(cfg->profiles[0].direct_frag.fallback_delay_ms == 250);
     nk_config_free(cfg);
 
     /* 3. Native AmneziaWG .conf INI file */
@@ -236,11 +244,11 @@ static void test_wg_configs(void)
         "Endpoint = 9.8.7.6:443\n"
         "PersistentKeepalive = 20\n";
     cfg = nk_config_load_string(ini, sizeof(ini) - 1, &err);
-    assert(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
+    CHECK(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
     ob = &cfg->profiles[0].outbounds[0];
-    assert(ob->network == NK_NET_WG && strcmp(ob->addr, "9.8.7.6") == 0 && ob->port == 443);
-    assert(ob->wg_mtu == 1360 && ob->wg_keepalive == 20 && strcmp(ob->wg_dns, "1.1.1.1") == 0);
-    assert(ob->awg.jc == 4 && ob->awg.s1 == 15 && ob->awg.h1.lo == 12345 && ob->awg.i_spec[0] != NULL);
+    CHECK(ob->network == NK_NET_WG && strcmp(ob->addr, "9.8.7.6") == 0 && ob->port == 443);
+    CHECK(ob->wg_mtu == 1360 && ob->wg_keepalive == 20 && strcmp(ob->wg_dns, "1.1.1.1") == 0);
+    CHECK(ob->awg.jc == 4 && ob->awg.s1 == 15 && ob->awg.h1.lo == 12345 && ob->awg.i_spec[0] != NULL);
     nk_config_free(cfg);
 
     /* 4. awg:// share link */
@@ -249,18 +257,18 @@ static void test_wg_configs(void)
         "?publickey=3nk7jdnkcL95Fc%2Fz%2BGCiH7jOovEKhFkLIGPT%2BU%2FuLEQ%3D"
         "&address=10.9.0.2/32&jc=3&jmin=10&jmax=50&s1=10&s2=20&h1=111&h4=444#MyAWG";
     cfg = nk_config_load_string(uri, sizeof(uri) - 1, &err);
-    assert(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
+    CHECK(cfg != NULL && cfg->nprofiles == 1 && cfg->profiles[0].nout == 1);
     ob = &cfg->profiles[0].outbounds[0];
-    assert(ob->network == NK_NET_WG && strcmp(ob->addr, "5.6.7.8") == 0 && ob->port == 51820);
-    assert(ob->awg.jc == 3 && ob->awg.s1 == 10 && ob->awg.h4.lo == 444);
-    assert(strcmp(cfg->profiles[0].remark, "MyAWG") == 0);
+    CHECK(ob->network == NK_NET_WG && strcmp(ob->addr, "5.6.7.8") == 0 && ob->port == 51820);
+    CHECK(ob->awg.jc == 3 && ob->awg.s1 == 10 && ob->awg.h4.lo == 444);
+    CHECK(strcmp(cfg->profiles[0].remark, "MyAWG") == 0);
     nk_config_free(cfg);
 }
 
 int main(void)
 {
     int rc = nk_wg_test_self_check();
-    assert(rc == 0);
+    CHECK(rc == 0);
     test_wg_configs();
     test_sni_tls_fragment();
     printf("test_wg ok\n");
