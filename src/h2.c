@@ -55,7 +55,7 @@ int nk_h2_enable_duplex(nk_hconn *c)
     pthread_condattr_t attr;
     int has_attr = (pthread_condattr_init(&attr) == 0);
     if (has_attr) {
-#if defined(CLOCK_MONOTONIC)
+#if defined(CLOCK_MONOTONIC) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
         if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0)
             d->mono_clock = 1;
 #endif

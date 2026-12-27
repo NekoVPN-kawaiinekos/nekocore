@@ -1198,7 +1198,7 @@ static err_t tcp_accept_cb(void *arg, struct tcp_pcb *pcb, err_t err)
         pthread_condattr_t cattr;
         int has_cattr = (pthread_condattr_init(&cattr) == 0);
         if (has_cattr) {
-#if defined(CLOCK_MONOTONIC)
+#if defined(CLOCK_MONOTONIC) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
             if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0)
                 s->mono_clock = 1;
 #endif

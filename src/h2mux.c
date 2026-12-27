@@ -824,7 +824,7 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
     {
         pthread_condattr_t ca;
         pthread_condattr_init(&ca);
-#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__)
+#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
         pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
 #endif
         pthread_cond_init(&c->tx_cond, &ca);
@@ -1351,7 +1351,7 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
                 return 0;
             }
             if (!have_deadline) {
-#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__)
+#if defined(_POSIX_CLOCK_SELECTION) && !defined(__APPLE__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
                 clock_gettime(CLOCK_MONOTONIC, &deadline);
 #else
                 clock_gettime(CLOCK_REALTIME, &deadline);
