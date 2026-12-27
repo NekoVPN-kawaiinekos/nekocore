@@ -1063,16 +1063,15 @@ static void *hy2_dial_worker(void *arg)
     res.ob_idx = -1;
 
     int blocked = 0;
-    nk_srv_outbound *ob = nk_srv_route_outbound(srv->cfg, srv->inb, 0, job->host, job->port,
-                                                &blocked);
+    nk_srv_outbound *ob = NULL;
+    int fd = nk_srv_route_and_dial(srv->cfg, srv->inb, 0, job->host, job->port, 10000,
+                                   &ob, &blocked, res.err, sizeof(res.err));
     if (blocked) {
         res.blocked = 1;
         snprintf(res.err, sizeof(res.err), "blocked");
     } else {
         if (ob)
             res.ob_idx = (int)(ob - srv->cfg->outbounds);
-        int fd = nk_srv_dial_outbound(ob, job->host, job->port, 0, 10000,
-                                      res.err, sizeof(res.err));
         if (fd >= 0 && nk_srv_check_resolved_block(srv->cfg, srv->inb, 0,
                                                    job->host, job->port, fd)) {
             close(fd);

@@ -181,10 +181,12 @@ static int read_vless_header_stream(nk_srv_inbound *inb, nk_srv_vstream *vs,
 }
 
 /* Dials an upstream TCP or UDP socket honoring freedom outbound bind_iface,
- * send_through, and fwmark. */
+ * send_through, and fwmark, or delegates to VLESS outbound chaining. */
 int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
                          int timeout_ms, char *err, size_t errlen)
 {
+    if (ob && ob->kind == NK_SRV_OB_VLESS)
+        return nk_srv_chain_dial(ob, host, port, is_udp, timeout_ms, err, errlen);
     if (!ob || (!ob->bind_iface[0] && !ob->send_through[0] && ob->fwmark == 0)) {
         if (is_udp)
             return nk_udp_connect(host, port);
@@ -350,7 +352,55 @@ nk_srv_outbound *nk_srv_route_outbound(nk_srv_cfg *cfg, nk_srv_inbound *inb, int
     int act = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
     if (cfg->router && nk_router_has_rules(cfg->router))
         act = nk_router_match(cfg->router, inb ? inb->tag : NULL, is_udp, host, ip_str, port);
+    if (act >= NK_SRV_ACT_BAL_BASE &&
+        (size_t)(act - NK_SRV_ACT_BAL_BASE) < cfg->nbalancers) {
+        int cand[4];
+        size_t nc = nk_srv_balancer_pick(cfg, act - NK_SRV_ACT_BAL_BASE, cand, 4);
+        if (nc > 0)
+            return resolve_outbound(cfg, NK_SRV_ACT_OB_BASE + cand[0], blocked_out);
+    }
     return resolve_outbound(cfg, act, blocked_out);
+}
+
+int nk_srv_route_and_dial(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
+                          const char *host, int port, int timeout_ms,
+                          nk_srv_outbound **ob_out, int *blocked_out,
+                          char *err, size_t errlen)
+{
+    *blocked_out = 0;
+    *ob_out = NULL;
+    const char *ip_str = nk_ip_is_literal(host) ? host : NULL;
+    int act = NK_SRV_ACT_OB_BASE + cfg->default_ob_idx;
+    if (cfg->router && nk_router_has_rules(cfg->router))
+        act = nk_router_match(cfg->router, inb ? inb->tag : NULL, is_udp, host, ip_str, port);
+
+    if (act >= NK_SRV_ACT_BAL_BASE &&
+        (size_t)(act - NK_SRV_ACT_BAL_BASE) < cfg->nbalancers) {
+        int cands[16];
+        size_t nc = nk_srv_balancer_pick(cfg, act - NK_SRV_ACT_BAL_BASE, cands, 16);
+        for (size_t i = 0; i < nc; i++) {
+            int blk = 0;
+            nk_srv_outbound *ob = resolve_outbound(cfg, NK_SRV_ACT_OB_BASE + cands[i], &blk);
+            if (blk || !ob)
+                continue;
+            err[0] = '\0';
+            int fd = nk_srv_dial_outbound(ob, host, port, is_udp, timeout_ms, err, errlen);
+            if (fd >= 0) {
+                *ob_out = ob;
+                return fd;
+            }
+            NK_LOGD("balancer failover: '%s' -> %s:%d failed (%s)", ob->tag, host, port, err);
+        }
+        if (!err[0])
+            snprintf(err, errlen, "all balancer outbounds failed for %s:%d", host, port);
+        return -1;
+    }
+
+    nk_srv_outbound *ob = resolve_outbound(cfg, act, blocked_out);
+    if (*blocked_out)
+        return -1;
+    *ob_out = ob;
+    return nk_srv_dial_outbound(ob, host, port, is_udp, timeout_ms, err, errlen);
 }
 
 int nk_srv_check_resolved_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
@@ -386,14 +436,14 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
 
     int is_udp = req.cmd == VLESS_CMD_UDP;
     int blocked = 0;
-    nk_srv_outbound *ob = nk_srv_route_outbound(cfg, inb, is_udp, req.host, req.port, &blocked);
+    nk_srv_outbound *ob = NULL;
+    int remote_fd = nk_srv_route_and_dial(cfg, inb, is_udp, req.host, req.port, 10000,
+                                          &ob, &blocked, err, sizeof(err));
     if (blocked) {
         NK_LOGD("[%s] blocked %s %s:%d (user=%s)", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, req.email[0] ? req.email : "-");
         return;
     }
-
-    int remote_fd = nk_srv_dial_outbound(ob, req.host, req.port, is_udp, 10000, err, sizeof(err));
     if (remote_fd < 0) {
         NK_LOGD("[%s] dial %s %s:%d failed: %s", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, err);

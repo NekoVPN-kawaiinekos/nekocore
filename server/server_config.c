@@ -298,6 +298,212 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
     return 0;
 }
 
+static void srv_jrange(const nk_json *v, int *from, int *to)
+{
+    if (!v)
+        return;
+    if (v->type == NK_JSON_NUMBER) {
+        *from = *to = (int)v->u.number;
+    } else if (v->type == NK_JSON_STRING) {
+        const char *s = nk_json_string(v, NULL);
+        if (!s)
+            return;
+        char *end = NULL;
+        long a = strtol(s, &end, 10);
+        if (end == s)
+            return;
+        *from = *to = (int)a;
+        if (*end == '-') {
+            char *e2 = NULL;
+            long b = strtol(end + 1, &e2, 10);
+            if (e2 != end + 1 && b >= a)
+                *to = (int)b;
+        }
+    }
+}
+
+static char *srv_join_alpn(nk_arena *a, const nk_json *v)
+{
+    if (!v)
+        return NULL;
+    if (v->type == NK_JSON_STRING) {
+        const char *s = nk_json_string(v, NULL);
+        return s && *s && !nk_has_ctl_or_space(s) ? nk_arena_strdup(a, s) : NULL;
+    }
+    if (v->type != NK_JSON_ARRAY || v->u.array.count == 0)
+        return NULL;
+    char buf[256] = { 0 };
+    size_t o = 0;
+    for (size_t i = 0; i < v->u.array.count; i++) {
+        const char *s = nk_json_string(nk_json_at(v, i), NULL);
+        if (!s || !*s || nk_has_ctl_or_space(s))
+            continue;
+        size_t n = strlen(s);
+        if (o + (o ? 1 : 0) + n + 1 >= sizeof(buf))
+            break;
+        if (o)
+            buf[o++] = ',';
+        memcpy(buf + o, s, n);
+        o += n;
+        buf[o] = '\0';
+    }
+    return o ? nk_arena_strdup(a, buf) : NULL;
+}
+
+static void srv_copy_headers(nk_arena *a, const nk_json *h, nk_outbound *v)
+{
+    if (!h || h->type != NK_JSON_OBJECT || h->u.object.count == 0)
+        return;
+    nk_kv *arr = (nk_kv *)nk_arena_calloc(a, h->u.object.count * sizeof(nk_kv));
+    if (!arr)
+        return;
+    size_t n = 0;
+    for (size_t i = 0; i < h->u.object.count; i++) {
+        const char *k = nk_json_string(h->u.object.keys[i], NULL);
+        const char *val = nk_json_string(h->u.object.values[i], NULL);
+        if (!k || !*k || !val || nk_has_ctl_or_space(k) || nk_has_ctl(val))
+            continue;
+        arr[n].key = nk_arena_strdup(a, k);
+        arr[n].value = nk_arena_strdup(a, val);
+        n++;
+    }
+    v->headers = arr;
+    v->nheaders = n;
+}
+
+static int parse_vless_outbound(nk_arena *a, const nk_json *jo, nk_srv_outbound *ob)
+{
+    const nk_json *settings = nk_json_get(jo, "settings");
+    const nk_json *vnext = nk_json_at(nk_json_get(settings, "vnext"), 0);
+    if (!vnext || vnext->type != NK_JSON_OBJECT)
+        return -1;
+    const char *addr = jstr(vnext, "address");
+    int port = nk_json_int(nk_json_get(vnext, "port"), 443);
+    const nk_json *u0 = nk_json_at(nk_json_get(vnext, "users"), 0);
+    const char *uid = u0 ? jstr(u0, "id") : NULL;
+    if (!addr || !*addr || nk_has_ctl_or_space(addr) || port < 1 || port > 65535 ||
+        !uid || !*uid)
+        return -1;
+
+    nk_outbound *v = (nk_outbound *)nk_arena_calloc(a, sizeof(*v));
+    if (!v)
+        return -1;
+    v->tag = ob->tag;
+    v->addr = nk_arena_strdup(a, addr);
+    v->port = port;
+    v->uuid = nk_arena_strdup(a, uid);
+    v->flow = jstr_dup(a, u0, "flow");
+
+    const nk_json *ss = nk_json_get(jo, "streamSettings");
+    int net = parse_network(jstr(ss, "network"));
+    v->network = net >= 0 ? net : NK_NET_TCP;
+
+    const char *sec = jstr(ss, "security");
+    if (sec && !strcasecmp(sec, "tls"))
+        v->security = NK_SEC_TLS;
+    else if (sec && !strcasecmp(sec, "reality"))
+        v->security = NK_SEC_REALITY;
+    else
+        v->security = NK_SEC_NONE;
+
+    const nk_json *ts = nk_json_get(ss, "tlsSettings");
+    if (ts && ts->type == NK_JSON_OBJECT) {
+        const char *sni = jstr(ts, "serverName");
+        if (sni && *sni && !nk_has_ctl_or_space(sni))
+            v->sni = nk_arena_strdup(a, sni);
+        v->alpn = srv_join_alpn(a, nk_json_get(ts, "alpn"));
+        v->allow_insecure = nk_json_bool(nk_json_get(ts, "allowInsecure"), 0);
+        const char *mv = jstr(ts, "maxVersion");
+        if (mv && (!strcmp(mv, "1.2") || !strcasecmp(mv, "TLS1.2") || !strcasecmp(mv, "TLSv1.2")))
+            v->tls_max12 = 1;
+    }
+    const nk_json *rs = nk_json_get(ss, "realitySettings");
+    if (rs && rs->type == NK_JSON_OBJECT) {
+        const char *sni = jstr(rs, "serverName");
+        if (sni && *sni && !nk_has_ctl_or_space(sni))
+            v->sni = nk_arena_strdup(a, sni);
+        v->r_pubkey = jstr_dup(a, rs, "publicKey");
+        if (!v->r_pubkey)
+            v->r_pubkey = jstr_dup(a, rs, "password");
+        v->r_shortid = jstr_dup(a, rs, "shortId");
+        v->r_spiderx = jstr_dup(a, rs, "spiderX");
+        v->alpn = srv_join_alpn(a, nk_json_get(rs, "alpn"));
+    }
+
+    if (v->network == NK_NET_XHTTP) {
+        const nk_json *xs = nk_json_get(ss, "xhttpSettings");
+        if (!xs)
+            xs = nk_json_get(ss, "splithttpSettings");
+        if (xs && xs->type == NK_JSON_OBJECT) {
+            v->xp_mode = jstr_dup(a, xs, "mode");
+            v->xp_host = jstr_dup(a, xs, "host");
+            v->xp_path = jstr_dup(a, xs, "path");
+            v->up_method = jstr_dup(a, xs, "uplinkHTTPMethod");
+            v->down_method = jstr_dup(a, xs, "downlinkHTTPMethod");
+            v->no_grpc_header = nk_json_bool(nk_json_get(xs, "noGRPCHeader"), 0);
+            int from = 0, to = 0;
+            srv_jrange(nk_json_get(xs, "scMaxEachPostBytes"), &from, &to);
+            if (to > 0)
+                v->sc_max_post = to;
+            from = to = 0;
+            srv_jrange(nk_json_get(xs, "scMinPostsIntervalMs"), &from, &to);
+            if (from > 0 || to > 0) {
+                v->sc_min_ms = from > 0 ? from : to;
+                v->sc_min_ms_to = to >= v->sc_min_ms ? to : v->sc_min_ms;
+            }
+            const nk_json *xm = nk_json_get(xs, "xmux");
+            if (xm && xm->type == NK_JSON_OBJECT) {
+                int ka = nk_json_int(nk_json_get(xm, "hKeepAlivePeriod"), 0);
+                if (ka > 0)
+                    v->xmux_keepalive_sec = ka;
+                from = to = 0;
+                srv_jrange(nk_json_get(xm, "hMaxRequestTimes"), &from, &to);
+                if (to > 0) {
+                    v->xmux_max_req_from = from > 0 ? from : to;
+                    v->xmux_max_req_to = to >= v->xmux_max_req_from ? to : v->xmux_max_req_from;
+                }
+                from = to = 0;
+                srv_jrange(nk_json_get(xm, "hMaxReusableSecs"), &from, &to);
+                if (to > 0) {
+                    v->xmux_max_sec_from = from > 0 ? from : to;
+                    v->xmux_max_sec_to = to >= v->xmux_max_sec_from ? to : v->xmux_max_sec_from;
+                }
+            }
+            srv_copy_headers(a, nk_json_get(xs, "headers"), v);
+        }
+        if (!v->xp_path)
+            v->xp_path = nk_arena_strdup(a, "/");
+        if (!v->xp_mode)
+            v->xp_mode = nk_arena_strdup(a, "auto");
+    } else if (v->network == NK_NET_WS || v->network == NK_NET_HTTPUPGRADE) {
+        const nk_json *ws = nk_json_get(ss, v->network == NK_NET_WS ? "wsSettings"
+                                                                    : "httpupgradeSettings");
+        if (ws && ws->type == NK_JSON_OBJECT) {
+            v->xp_path = jstr_dup(a, ws, "path");
+            v->xp_host = jstr_dup(a, ws, "host");
+            srv_copy_headers(a, nk_json_get(ws, "headers"), v);
+        }
+        if (!v->xp_path)
+            v->xp_path = nk_arena_strdup(a, "/");
+    } else if (v->network == NK_NET_GRPC) {
+        const nk_json *gs = nk_json_get(ss, "grpcSettings");
+        if (gs && gs->type == NK_JSON_OBJECT) {
+            v->grpc_service = jstr_dup(a, gs, "serviceName");
+            v->grpc_authority = jstr_dup(a, gs, "authority");
+            v->grpc_multi = nk_json_bool(nk_json_get(gs, "multiMode"), 0);
+        }
+    }
+
+    ob->kind = NK_SRV_OB_VLESS;
+    ob->vless = v;
+    char perr[256] = { 0 };
+    if (nk_srv_chain_prepare_outbound(ob, perr, sizeof(perr)) != 0) {
+        NK_LOGW("%s", perr);
+        return -1;
+    }
+    return 0;
+}
+
 static void parse_server_outbounds(nk_arena *a, const nk_json *root, nk_srv_cfg *cfg)
 {
     const nk_json *obs = nk_json_get(root, "outbounds");
@@ -317,14 +523,16 @@ static void parse_server_outbounds(nk_arena *a, const nk_json *root, nk_srv_cfg 
             continue;
         int is_block = !strcasecmp(proto, "blackhole") || !strcasecmp(proto, "block");
         int is_freedom = !strcasecmp(proto, "freedom") || !strcasecmp(proto, "direct");
-        if (!is_block && !is_freedom) {
+        int is_vless = !strcasecmp(proto, "vless");
+        if (!is_block && !is_freedom && !is_vless) {
             NK_LOGW("outbound '%s' (protocol=%s) not supported natively, falling back to direct",
                     tag ? tag : "-", proto);
             continue;
         }
         nk_srv_outbound *ob = &cfg->outbounds[cfg->noutbounds];
         ob->tag = tag && *tag ? nk_arena_strdup(a, tag)
-                              : nk_arena_strdup(a, is_block ? "block" : "direct");
+                              : nk_arena_strdup(a, is_block ? "block" : (is_vless ? "vless-out" : "direct"));
+        ob->kind = is_block ? NK_SRV_OB_BLOCK : (is_vless ? NK_SRV_OB_VLESS : NK_SRV_OB_FREEDOM);
         ob->is_block = is_block;
         const char *st = jstr(jo, "sendThrough");
         if (st && *st && strcmp(st, "0.0.0.0") != 0 && strcmp(st, "::") != 0)
@@ -337,7 +545,14 @@ static void parse_server_outbounds(nk_arena *a, const nk_json *root, nk_srv_cfg 
         int mark = nk_json_int(nk_json_get(so, "mark"), 0);
         if (mark > 0)
             ob->fwmark = (uint32_t)mark;
-        if (!is_block && cfg->default_ob_idx < 0)
+        if (is_vless) {
+            if (parse_vless_outbound(a, jo, ob) != 0) {
+                NK_LOGW("skipping invalid vless outbound '%s'", ob->tag);
+                memset(ob, 0, sizeof(*ob));
+                continue;
+            }
+        }
+        if (is_freedom && cfg->default_ob_idx < 0)
             cfg->default_ob_idx = (int)cfg->noutbounds;
         cfg->noutbounds++;
     }
@@ -345,6 +560,7 @@ static void parse_server_outbounds(nk_arena *a, const nk_json *root, nk_srv_cfg 
     if (cfg->default_ob_idx < 0) {
         nk_srv_outbound *def = &cfg->outbounds[cfg->noutbounds];
         def->tag = nk_arena_strdup(a, "direct");
+        def->kind = NK_SRV_OB_FREEDOM;
         def->is_block = 0;
         cfg->default_ob_idx = (int)cfg->noutbounds;
         cfg->noutbounds++;
@@ -360,6 +576,120 @@ static int find_outbound_idx(const nk_srv_cfg *cfg, const char *tag)
             return (int)i;
     }
     return -1;
+}
+
+static int find_balancer_idx(const nk_srv_cfg *cfg, const char *tag)
+{
+    if (!tag || !*tag)
+        return -1;
+    for (size_t i = 0; i < cfg->nbalancers; i++) {
+        if (cfg->balancers[i].tag && !strcasecmp(cfg->balancers[i].tag, tag))
+            return (int)i;
+    }
+    return -1;
+}
+
+static int parse_duration_ms(const char *s, int def_ms)
+{
+    if (!s || !*s)
+        return def_ms;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || v <= 0)
+        return def_ms;
+    if (*end == 'm' && end[1] == 's')
+        return (int)v;
+    if (*end == 'm')
+        return (int)(v * 60000L);
+    if (*end == 'h')
+        return (int)(v * 3600000L);
+    return (int)(v * 1000L);
+}
+
+static void parse_server_balancers(nk_arena *a, const nk_json *root, nk_srv_cfg *cfg)
+{
+    const nk_json *bo = nk_json_get(root, "burstObservatory");
+    const nk_json *pc = nk_json_get(bo, "pingConfig");
+    const char *iv = jstr(pc, "interval");
+    if (!iv)
+        iv = jstr(nk_json_get(root, "observatory"), "probeInterval");
+    cfg->probe_interval_ms = parse_duration_ms(iv, 15000);
+
+    const nk_json *routing = nk_json_get(root, "routing");
+    const nk_json *bals = nk_json_get(routing, "balancers");
+    if (!bals || bals->type != NK_JSON_ARRAY || bals->u.array.count == 0)
+        return;
+
+    cfg->balancers = (nk_srv_balancer *)nk_arena_calloc(
+        a, bals->u.array.count * sizeof(nk_srv_balancer));
+    if (!cfg->balancers)
+        return;
+
+    for (size_t i = 0; i < bals->u.array.count; i++) {
+        const nk_json *jb = nk_json_at(bals, i);
+        if (!jb || jb->type != NK_JSON_OBJECT)
+            continue;
+        const char *tag = jstr(jb, "tag");
+        if (!tag || !*tag)
+            continue;
+        nk_srv_balancer *b = &cfg->balancers[cfg->nbalancers];
+        b->tag = nk_arena_strdup(a, tag);
+        b->fallback_idx = find_outbound_idx(cfg, jstr(jb, "fallbackTag"));
+        const char *stype = jstr(nk_json_get(jb, "strategy"), "type");
+        if (stype && !strcasecmp(stype, "roundRobin"))
+            b->strategy = 1;
+        else if (stype && !strcasecmp(stype, "random"))
+            b->strategy = 2;
+        else
+            b->strategy = 0; /* leastPing */
+
+        const nk_json *sels = nk_json_get(jb, "selector");
+        if (sels && sels->type == NK_JSON_ARRAY && cfg->noutbounds > 0) {
+            int *matched = (int *)nk_arena_calloc(a, cfg->noutbounds * sizeof(int));
+            size_t nm = 0;
+            for (size_t si = 0; matched && si < sels->u.array.count; si++) {
+                const char *pat = nk_json_string(nk_json_at(sels, si), NULL);
+                if (!pat || !*pat)
+                    continue;
+                /* Exact match first, otherwise Xray prefix match */
+                int exact = find_outbound_idx(cfg, pat);
+                if (exact >= 0) {
+                    int dup = 0;
+                    for (size_t k = 0; k < nm; k++)
+                        if (matched[k] == exact)
+                            dup = 1;
+                    if (!dup)
+                        matched[nm++] = exact;
+                    continue;
+                }
+                size_t plen = strlen(pat);
+                for (size_t oi = 0; oi < cfg->noutbounds; oi++) {
+                    if (!cfg->outbounds[oi].tag || cfg->outbounds[oi].is_block)
+                        continue;
+                    if (strncasecmp(cfg->outbounds[oi].tag, pat, plen) == 0) {
+                        int dup = 0;
+                        for (size_t k = 0; k < nm; k++)
+                            if (matched[k] == (int)oi)
+                                dup = 1;
+                        if (!dup)
+                            matched[nm++] = (int)oi;
+                    }
+                }
+            }
+            b->ob_indices = matched;
+            b->nob = nm;
+            if (nm > 0) {
+                b->rtt_ms = (int *)malloc(nm * sizeof(int));
+                if (b->rtt_ms) {
+                    for (size_t k = 0; k < nm; k++)
+                        b->rtt_ms[k] = -1;
+                }
+            }
+        }
+        pthread_mutex_init(&b->lock, NULL);
+        b->lock_init = 1;
+        cfg->nbalancers++;
+    }
 }
 
 static void parse_server_routing(nk_arena *a, const nk_json *root, nk_srv_cfg *cfg)
@@ -419,6 +749,7 @@ static void parse_server_routing(nk_arena *a, const nk_json *root, nk_srv_cfg *c
             const char *ob = jstr(jr, "outboundTag");
             if (!ob)
                 ob = jstr(jr, "outbound");
+            const char *bal = jstr(jr, "balancerTag");
             /* Skip Remnawave's internal REMNAWAVE_API routing rule */
             if (ob && !strcmp(ob, "REMNAWAVE_API"))
                 continue;
@@ -429,6 +760,10 @@ static void parse_server_routing(nk_arena *a, const nk_json *root, nk_srv_cfg *c
             const char *act = jstr(jr, "action");
             if (act && (!strcasecmp(act, "reject") || !strcasecmp(act, "block"))) {
                 sp.action = NK_ROUTE_BLOCK;
+            } else if (bal) {
+                int bi = find_balancer_idx(cfg, bal);
+                if (bi >= 0)
+                    sp.action = NK_SRV_ACT_BAL_BASE + bi;
             } else if (ob) {
                 int oi = find_outbound_idx(cfg, ob);
                 if (oi >= 0)
@@ -538,6 +873,7 @@ nk_srv_cfg *nk_srv_config_parse(const char *json, size_t len, const char *config
     }
 
     parse_server_outbounds(a, root, cfg);
+    parse_server_balancers(a, root, cfg);
 
     if (config_dir && *config_dir)
         cfg->route_prof.config_dir = nk_arena_strdup(a, config_dir);
@@ -641,12 +977,20 @@ void nk_srv_config_free(nk_srv_cfg *cfg)
 {
     if (!cfg)
         return;
+    nk_srv_chain_stop_probes(cfg);
     for (size_t i = 0; i < cfg->ninbounds; i++) {
         nk_srv_tls_ctx_free(cfg->inbounds[i].tls_ctx);
         nk_srv_reality_ctx_free(cfg->inbounds[i].reality_ctx);
         nk_srv_xhttp_hub_free(cfg->inbounds[i].xhttp_hub);
         nk_srv_hy2_ctx_free(cfg->inbounds[i].hy2_ctx);
         nk_srv_inbound_free_clients(&cfg->inbounds[i]);
+    }
+    for (size_t i = 0; i < cfg->noutbounds; i++)
+        nk_srv_chain_free_outbound(&cfg->outbounds[i]);
+    for (size_t i = 0; i < cfg->nbalancers; i++) {
+        free(cfg->balancers[i].rtt_ms);
+        if (cfg->balancers[i].lock_init)
+            pthread_mutex_destroy(&cfg->balancers[i].lock);
     }
     nk_srv_stats_free(cfg->stats);
     nk_router_free(cfg->router);

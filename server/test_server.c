@@ -265,6 +265,67 @@ static void test_hy2_auth_and_config(void)
     printf("  hysteria2 auth + config parse: OK\n");
 }
 
+static void test_vless_chain_and_balancer_config(void)
+{
+    static const char json[] =
+        "{"
+        "  \"inbounds\": [{"
+        "    \"tag\": \"in-1\","
+        "    \"listen\": \"127.0.0.1\","
+        "    \"port\": 7433,"
+        "    \"protocol\": \"vless\","
+        "    \"settings\": {\"clients\": [{\"id\": \"11111111-2222-3333-4444-555555555555\", \"email\": \"u1\"}]},"
+        "    \"streamSettings\": {\"network\": \"xhttp\", \"security\": \"none\"}"
+        "  }],"
+        "  \"outbounds\": ["
+        "    {\"tag\": \"DIRECT\", \"protocol\": \"freedom\"},"
+        "    {\"tag\": \"BRIDGE_1\", \"protocol\": \"vless\","
+        "     \"settings\": {\"vnext\": [{\"address\": \"127.0.0.1\", \"port\": 443, \"users\": [{\"id\": \"11111111-2222-3333-4444-555555555555\"}]}]},"
+        "     \"streamSettings\": {\"network\": \"xhttp\", \"security\": \"tls\","
+        "       \"tlsSettings\": {\"alpn\": [\"h2\"], \"serverName\": \"cdn.example.com\"},"
+        "       \"xhttpSettings\": {\"mode\": \"packet-up\", \"host\": \"cdn.example.com\", \"path\": \"/v\", \"headers\": {\"User-Agent\": \"TestUA\"}}}},"
+        "    {\"tag\": \"BRIDGE_2\", \"protocol\": \"vless\","
+        "     \"settings\": {\"vnext\": [{\"address\": \"127.0.0.2\", \"port\": 443, \"users\": [{\"id\": \"11111111-2222-3333-4444-555555555555\"}]}]},"
+        "     \"streamSettings\": {\"network\": \"xhttp\", \"security\": \"tls\","
+        "       \"tlsSettings\": {\"alpn\": [\"h2\"], \"serverName\": \"cdn.example.com\"},"
+        "       \"xhttpSettings\": {\"mode\": \"packet-up\", \"path\": \"/v\"}}}"
+        "  ],"
+        "  \"burstObservatory\": {\"pingConfig\": {\"interval\": \"12s\"}},"
+        "  \"routing\": {"
+        "    \"balancers\": [{\"tag\": \"bridge_bal\", \"selector\": [\"BRIDGE_1\", \"BRIDGE_2\"], \"strategy\": {\"type\": \"leastPing\"}, \"fallbackTag\": \"BRIDGE_1\"}],"
+        "    \"rules\": [{\"type\": \"field\", \"domain\": [\"domain:ai.example\"], \"balancerTag\": \"bridge_bal\"}]"
+        "  }"
+        "}";
+    nk_error err;
+    memset(&err, 0, sizeof(err));
+    nk_srv_cfg *cfg = nk_srv_config_parse(json, sizeof(json) - 1, NULL, NULL, &err);
+    assert(cfg != NULL);
+    assert(cfg->noutbounds == 3);
+    assert(cfg->outbounds[1].kind == NK_SRV_OB_VLESS);
+    assert(cfg->outbounds[1].vless != NULL);
+    assert(cfg->outbounds[1].vless->network == NK_NET_XHTTP);
+    assert(cfg->outbounds[1].vless_h2 == 1);
+    assert(cfg->outbounds[1].vless->nheaders == 1);
+    assert(cfg->nbalancers == 1);
+    assert(cfg->balancers[0].nob == 2);
+    assert(cfg->balancers[0].fallback_idx == 1);
+    assert(cfg->probe_interval_ms == 12000);
+
+    /* Simulate leastPing RTT ordering: BRIDGE_2 (20ms) faster than BRIDGE_1 (80ms) */
+    cfg->balancers[0].rtt_ms[0] = 80;
+    cfg->balancers[0].rtt_ms[1] = 20;
+    int picks[4];
+    size_t np = nk_srv_balancer_pick(cfg, 0, picks, 4);
+    assert(np == 2 && picks[0] == 2 && picks[1] == 1);
+
+    int blocked = 0;
+    nk_srv_outbound *ob = nk_srv_route_outbound(cfg, &cfg->inbounds[0], 0, "chat.ai.example", 443, &blocked);
+    assert(!blocked && ob == &cfg->outbounds[2]);
+
+    nk_srv_config_free(cfg);
+    printf("  vless outbound chain + balancer parse/pick: OK\n");
+}
+
 int main(void)
 {
     test_ed25519_rfc8032();
@@ -273,6 +334,7 @@ int main(void)
     test_hpack_decode();
     test_config_parse();
     test_hy2_auth_and_config();
+    test_vless_chain_and_balancer_config();
     printf("All server unit tests passed!\n");
     return 0;
 }

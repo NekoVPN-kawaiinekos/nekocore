@@ -8,8 +8,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Routing action base for named server outbounds (returned verbatim by nk_router_match). */
-#define NK_SRV_ACT_OB_BASE 100
+/* Routing action bases for named server outbounds and balancers
+ * (returned verbatim by nk_router_match). */
+#define NK_SRV_ACT_OB_BASE  100
+#define NK_SRV_ACT_BAL_BASE 10000
 
 /* ------------------------------------------------------------------ */
 /* Configuration model (parsed from Xray-compatible server JSON)       */
@@ -37,16 +39,44 @@ typedef struct nk_srv_xhttp_hub nk_srv_xhttp_hub;
 typedef struct nk_srv_hy2_ctx nk_srv_hy2_ctx;
 typedef struct nk_srv_stats nk_srv_stats;
 
+enum {
+    NK_SRV_OB_FREEDOM = 0,
+    NK_SRV_OB_BLOCK = 1,
+    NK_SRV_OB_VLESS = 2
+};
+
 typedef struct {
     char *tag;
-    int is_block;
+    int kind;     /* NK_SRV_OB_FREEDOM | NK_SRV_OB_BLOCK | NK_SRV_OB_VLESS */
+    int is_block; /* 1 when kind == NK_SRV_OB_BLOCK */
     int disabled; /* removed dynamically via API */
     char bind_iface[32];
     char send_through[64];
     uint32_t fwmark;
     uint64_t uplink;
     uint64_t downlink;
+
+    /* Chained VLESS client outbound state (when kind == NK_SRV_OB_VLESS) */
+    nk_outbound *vless;
+    nk_tls_cfg vless_tls;
+    uint8_t reality_pub[32];
+    uint8_t reality_sid[8];
+    size_t reality_sid_len;
+    int vless_h2;
+    nk_h2mux *h2mux;
 } nk_srv_outbound;
+
+typedef struct {
+    char *tag;
+    int *ob_indices;
+    size_t nob;
+    int fallback_idx;
+    int strategy; /* 0=leastPing, 1=roundRobin, 2=random */
+    int *rtt_ms;  /* heap-allocated probe RTT per member (-1 = down/unprobed) */
+    uint32_t rr_cursor;
+    pthread_mutex_t lock;
+    int lock_init;
+} nk_srv_balancer;
 
 typedef struct {
     char *tag;
@@ -110,6 +140,13 @@ typedef struct {
     nk_srv_outbound *outbounds;
     size_t noutbounds;
     int default_ob_idx; /* index of default freedom outbound */
+
+    nk_srv_balancer *balancers;
+    size_t nbalancers;
+    int probe_interval_ms;
+    pthread_t probe_tid;
+    int probe_started;
+    volatile int probe_stop;
 
     /* Optional routing rules (reuses src/geo.c via nk_profile fields) */
     nk_profile route_prof;
@@ -288,8 +325,21 @@ nk_srv_outbound *nk_srv_route_outbound(nk_srv_cfg *cfg, nk_srv_inbound *inb, int
                                        const char *host, int port, int *blocked_out);
 int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
                          int timeout_ms, char *err, size_t errlen);
+int nk_srv_route_and_dial(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
+                          const char *host, int port, int timeout_ms,
+                          nk_srv_outbound **ob_out, int *blocked_out,
+                          char *err, size_t errlen);
 int nk_srv_check_resolved_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp,
                                 const char *host, int port, int remote_fd);
+
+/* Chained VLESS outbounds & balancers (server_chain.c) */
+int nk_srv_chain_prepare_outbound(nk_srv_outbound *ob, char *err, size_t errlen);
+void nk_srv_chain_free_outbound(nk_srv_outbound *ob);
+int nk_srv_chain_dial(const nk_srv_outbound *ob, const char *host, int port, int is_udp,
+                      int timeout_ms, char *err, size_t errlen);
+void nk_srv_chain_start_probes(nk_srv_cfg *cfg);
+void nk_srv_chain_stop_probes(nk_srv_cfg *cfg);
+size_t nk_srv_balancer_pick(nk_srv_cfg *cfg, int bal_idx, int *out_indices, size_t max_n);
 
 /* ------------------------------------------------------------------ */
 /* Hysteria 2 QUIC server (server_hy2.c, enabled with QUIC=1)          */

@@ -430,6 +430,7 @@ int main(int argc, char **argv)
 
     int active_conns = 0;
     cfg->active_conns_ptr = &active_conns;
+    nk_srv_chain_start_probes(cfg);
 
     pthread_t api_tid;
     int has_api = 0;

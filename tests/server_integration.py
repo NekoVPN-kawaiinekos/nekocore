@@ -714,6 +714,108 @@ def main():
 
             peak_rss = read_rss_kib(srv.pid)
             print(f"  nekoserver RSS: idle={idle_rss/1024:.2f} MiB, post-test={peak_rss/1024:.2f} MiB")
+
+            # 12. 2-hop VLESS outbound chaining + leastPing balancer dead-node failover
+            # Edge nekoserver routes via bridge_balancer [DEAD_BRIDGE, LIVE_XHTTP_PACKET_UP_H2]
+            # -> main nekoserver (p_tls_xhttp) -> tcp_echo + udp_echo!
+            p_edge = free_port()
+            p_dead = free_port()
+            edge_cfg = {
+                "inbounds": [
+                    {
+                        "tag": "edge-in",
+                        "listen": "127.0.0.1",
+                        "port": p_edge,
+                        "protocol": "vless",
+                        "settings": {"clients": [{"id": uuid, "email": "edge-user"}]},
+                        "streamSettings": {
+                            "network": "xhttp",
+                            "security": "none",
+                            "xhttpSettings": {"path": "/edge"},
+                        },
+                    }
+                ],
+                "outbounds": [
+                    {"tag": "DIRECT", "protocol": "freedom"},
+                    {
+                        "tag": "BRIDGE_DEAD",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{"address": "127.0.0.1", "port": p_dead, "users": [{"id": uuid}]}]
+                        },
+                        "streamSettings": {
+                            "network": "xhttp",
+                            "security": "tls",
+                            "tlsSettings": {"alpn": ["h2"], "serverName": "localhost", "allowInsecure": True},
+                            "xhttpSettings": {"mode": "packet-up", "path": "/tls"},
+                        },
+                    },
+                    {
+                        "tag": "BRIDGE_LIVE",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{"address": "127.0.0.1", "port": p_tls_xhttp, "users": [{"id": uuid}]}]
+                        },
+                        "streamSettings": {
+                            "network": "xhttp",
+                            "security": "tls",
+                            "tlsSettings": {"alpn": ["h2"], "serverName": "localhost", "allowInsecure": True},
+                            "xhttpSettings": {
+                                "mode": "packet-up",
+                                "host": "localhost",
+                                "path": "/tls",
+                                "headers": {"User-Agent": "BridgeTest/1.0"},
+                            },
+                        },
+                    },
+                ],
+                "routing": {
+                    "balancers": [
+                        {
+                            "tag": "bridge_balancer",
+                            "selector": ["BRIDGE_DEAD", "BRIDGE_LIVE"],
+                            "strategy": {"type": "leastPing"},
+                            "fallbackTag": "BRIDGE_DEAD",
+                        }
+                    ],
+                    "rules": [
+                        {"type": "field", "network": "tcp,udp", "balancerTag": "bridge_balancer"}
+                    ],
+                },
+            }
+            edge_api = os.path.join(td, "edge-api.sock")
+            edge_srv = subprocess.Popen(
+                [server_bin, "run", "-c", "stdin", "--api-socket", edge_api],
+                stdin=subprocess.PIPE,
+            )
+            edge_srv.stdin.write(json.dumps(edge_cfg).encode())
+            edge_srv.stdin.close()
+            try:
+                wait_port(p_edge)
+                run_client_case(
+                    "vless-chain-balancer-failover",
+                    {
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{"address": "127.0.0.1", "port": p_edge, "users": [{"id": uuid}]}]
+                        },
+                        "streamSettings": {
+                            "network": "xhttp",
+                            "security": "none",
+                            "xhttpSettings": {"path": "/edge", "mode": "packet-up"},
+                        },
+                    },
+                    check_udp=True,
+                )
+                st, e_ostats = unix_api_call(edge_api, "GET", "/stats/outbounds")
+                assert st == 200 and any(
+                    o["outbound"] == "BRIDGE_LIVE" and o["uplink"] > 0 and o["downlink"] > 0
+                    for o in e_ostats["outbounds"]
+                ), f"expected BRIDGE_LIVE traffic, got {e_ostats}"
+                print("  2-hop VLESS chain + balancer failover stats (BRIDGE_LIVE): OK")
+            finally:
+                edge_srv.terminate()
+                edge_srv.wait(timeout=5)
         finally:
             srv.terminate()
             srv.wait(timeout=5)
