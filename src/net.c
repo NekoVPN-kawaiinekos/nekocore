@@ -327,6 +327,11 @@ static uint64_t net_mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+int nk_protect_fd(int fd)
+{
+    return protect_outbound(fd);
+}
+
 static int protect_outbound(int fd)
 {
 #if defined(__linux__) && defined(SO_MARK)

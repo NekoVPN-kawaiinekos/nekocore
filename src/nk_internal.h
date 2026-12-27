@@ -125,6 +125,7 @@ typedef struct {
 
 int nk_tcp_listen(const char *host, int port, char *err, size_t errlen);
 void nk_set_protect_socket(int fd);
+int nk_protect_fd(int fd);
 void nk_set_outbound_mark(uint32_t mark);
 int nk_tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen);
 int nk_tcp_connect_http(const char *host, int port, int timeout_ms, char *err, size_t errlen);

@@ -2471,6 +2471,11 @@ nk_wg *nk_wg_new(const nk_outbound *ob, int max_conns, char *err, size_t errlen)
         nk_wg_free(wg);
         return NULL;
     }
+    if (nk_protect_fd(wg->udp_fd) != 0) {
+        snprintf(err, errlen, "wireguard: protect udp socket failed");
+        nk_wg_free(wg);
+        return NULL;
+    }
     nk_set_nonblock(wg->udp_fd, 1);
 
     if (pipe(wg->wake_pipe) != 0) {
