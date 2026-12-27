@@ -9,7 +9,7 @@ jobs:
   openssl:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev pkg-config valgrind
       - name: Build and test (OpenSSL, -Werror)
@@ -26,14 +26,14 @@ jobs:
           make CFLAGS="-O1 -g" -j"$(nproc)" test
           for t in build/openssl/test_*; do
             echo "valgrind $t"
-            valgrind --leak-check=full --show-leak-kinds=definite,indirect --error-exitcode=1 "$t"
+            OPENSSL_ia32cap=0 valgrind --leak-check=full --show-leak-kinds=definite,indirect --track-origins=yes --error-exitcode=1 "$t"
           done
 
   mbedtls:
     runs-on: ubuntu-latest
     container: debian:trixie-slim
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install dependencies
         run: apt-get update && apt-get install -y gcc libc6-dev make libmbedtls-dev pkg-config python3 openssl
       - name: Build and test (mbedTLS 3.6 + nekobridge, -Werror)
