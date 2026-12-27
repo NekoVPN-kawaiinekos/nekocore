@@ -117,8 +117,39 @@ typedef struct {
     uint32_t last_activity;
 } udp_flow;
 
+static pthread_once_t g_lwip_once = PTHREAD_ONCE_INIT;
+
+static void lwip_init_cb(void)
+{
+    lwip_init();
+}
+
+void nk_lwip_init_once(void)
+{
+    pthread_once(&g_lwip_once, lwip_init_cb);
+}
+
+#define TUN_WG_NAT_CAP 256
+
+typedef struct {
+    int used;
+    int is_v6;
+    uint8_t proto;
+    uint16_t sport;
+    uint16_t dport;
+    uint8_t dst_ip[16];
+    uint8_t orig_src[16];
+    uint32_t last_ms;
+} tun_wg_nat;
+
 struct tun_ctx {
     int tun_fd, vnet;
+    pthread_mutex_t write_lock;
+    pthread_mutex_t wg_nat_lock;
+    tun_wg_nat wg_nat[TUN_WG_NAT_CAP];
+    uint8_t wg_local_v4[4];
+    uint8_t wg_local_v6[16];
+    int wg_has_v4, wg_has_v6;
     uint8_t *aggregate;
     size_t agg_len, agg_ip, agg_mss;
     int wake_pipe[2];
@@ -1209,11 +1240,197 @@ fail:
     return ERR_ABRT;
 }
 
-/* Called from the vendored lwIP input path: the VPN netif accepts every
- * destination address. */
+/* Called from the vendored lwIP input path: only the TUN netif ("nk") accepts
+ * every destination address; WireGuard netif ("wg") uses normal IP matching. */
 int nk_tun_lwip_accept(struct netif *netif)
 {
-    return netif != NULL && netif->state != NULL;
+    return netif != NULL && netif->state != NULL &&
+           netif->name[0] == 'n' && netif->name[1] == 'k';
+}
+
+/* Incremental RFC 1624 checksum update when replacing an IPv4 or IPv6 address. */
+static uint16_t csum_update_bytes(uint16_t old_csum, const uint8_t *old_b, const uint8_t *new_b,
+                                  size_t len)
+{
+    uint32_t sum = (uint32_t)(~old_csum & 0xffffu);
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        uint16_t o = (uint16_t)(((uint16_t)old_b[i] << 8) | old_b[i + 1]);
+        uint16_t n = (uint16_t)(((uint16_t)new_b[i] << 8) | new_b[i + 1]);
+        sum += (uint32_t)(~o & 0xffffu) + n;
+    }
+    while (sum >> 16)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xffffu);
+}
+
+static void tun_wg_rewrite_ip(uint8_t *pkt, size_t len, int is_v6, int is_src,
+                              const uint8_t *old_ip, const uint8_t *new_ip)
+{
+    size_t off;
+    uint8_t proto;
+    if (!is_v6) {
+        off = (size_t)(pkt[0] & 15) * 4u;
+        proto = pkt[9];
+        size_t ip_off = is_src ? 12 : 16;
+        memcpy(pkt + ip_off, new_ip, 4);
+        uint16_t hc = csum_update_bytes(get16(pkt + 10), old_ip, new_ip, 4);
+        put16(pkt + 10, hc);
+    } else {
+        off = IP6_HLEN;
+        proto = pkt[6];
+        size_t ip_off = is_src ? 8 : 24;
+        memcpy(pkt + ip_off, new_ip, 16);
+    }
+    size_t alen = is_v6 ? 16 : 4;
+    if (proto == IP_PROTO_TCP && off + 20 <= len) {
+        uint16_t tc = csum_update_bytes(get16(pkt + off + 16), old_ip, new_ip, alen);
+        put16(pkt + off + 16, tc);
+    } else if (proto == IP_PROTO_UDP && off + 8 <= len) {
+        uint16_t uc = get16(pkt + off + 6);
+        if (uc != 0 || is_v6) {
+            uc = csum_update_bytes(uc, old_ip, new_ip, alen);
+            put16(pkt + off + 6, uc ? uc : 0xffffu);
+        }
+    } else if (is_v6 && proto == 58 && off + 4 <= len) {
+        /* ICMPv6 checksum covers IPv6 pseudo-header */
+        uint16_t ic = csum_update_bytes(get16(pkt + off + 2), old_ip, new_ip, 16);
+        put16(pkt + off + 2, ic);
+    }
+}
+
+static void tun_wg_rx_cb(void *user, const uint8_t *pkt, size_t len)
+{
+    tun_ctx *c = (tun_ctx *)user;
+    if (!c || len < 20 || len > TUN_MTU)
+        return;
+    uint8_t copy[TUN_MTU];
+    memcpy(copy, pkt, len);
+    int is_v6 = (copy[0] >> 4) == 6;
+    size_t off;
+    uint8_t proto;
+    uint8_t src_ip[16] = { 0 }, dst_ip[16] = { 0 };
+    if (!is_v6) {
+        off = (size_t)(copy[0] & 15) * 4u;
+        if (off < 20 || off > len)
+            return;
+        proto = copy[9];
+        memcpy(src_ip, copy + 12, 4);
+        memcpy(dst_ip, copy + 16, 4);
+    } else {
+        if (len < 40)
+            return;
+        off = 40;
+        proto = copy[6];
+        memcpy(src_ip, copy + 8, 16);
+        memcpy(dst_ip, copy + 24, 16);
+    }
+    uint16_t sport = 0, dport = 0;
+    if ((proto == IP_PROTO_TCP || proto == IP_PROTO_UDP) && off + 4 <= len) {
+        sport = get16(copy + off);
+        dport = get16(copy + off + 2);
+    } else if ((proto == 1 || proto == 58) && off + 8 <= len) {
+        /* ICMP Echo Reply: match on identifier */
+        dport = get16(copy + off + 4);
+    }
+
+    uint8_t orig_src[16] = { 0 };
+    int found = 0;
+    pthread_mutex_lock(&c->wg_nat_lock);
+    for (int i = 0; i < TUN_WG_NAT_CAP; i++) {
+        tun_wg_nat *e = &c->wg_nat[i];
+        if (!e->used || e->is_v6 != is_v6 || e->proto != proto)
+            continue;
+        if (e->sport == dport && ((proto == 1 || proto == 58) || e->dport == sport) &&
+            memcmp(e->dst_ip, src_ip, is_v6 ? 16 : 4) == 0) {
+            memcpy(orig_src, e->orig_src, is_v6 ? 16 : 4);
+            e->last_ms = monotonic_ms();
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->wg_nat_lock);
+    if (!found)
+        return;
+
+    tun_wg_rewrite_ip(copy, len, is_v6, 0, dst_ip, orig_src);
+    pthread_mutex_lock(&c->write_lock);
+    (void)tun_write_packet(c, copy, len);
+    pthread_mutex_unlock(&c->write_lock);
+}
+
+static int tun_wg_forward(tun_ctx *c, const uint8_t *pkt, size_t len, int is_v6, uint8_t proto,
+                          size_t off, const ip_addr_t *src, const ip_addr_t *dst)
+{
+    if (!c->tls.wg)
+        return 0;
+    if (!is_v6 && !c->wg_has_v4)
+        return 0;
+    if (is_v6 && !c->wg_has_v6)
+        return 0;
+    if (len > TUN_MTU)
+        return 1;
+
+    uint16_t sport = 0, dport = 0;
+    if ((proto == IP_PROTO_TCP || proto == IP_PROTO_UDP) && off + 4 <= len) {
+        sport = get16(pkt + off);
+        dport = get16(pkt + off + 2);
+    } else if ((proto == 1 || proto == 58) && off + 8 <= len) {
+        sport = get16(pkt + off + 4);
+    }
+
+    /* Honor split routing rules if configured */
+    if (c->router && nk_router_has_rules(c->router)) {
+        char dstr[IPADDR_STRLEN_MAX];
+        ipaddr_ntoa_r(dst, dstr, sizeof(dstr));
+        int act = nk_router_match(c->router, c->tun_tag, proto == IP_PROTO_UDP, NULL, dstr, dport);
+        if (act == NK_ROUTE_BLOCK)
+            return 1;
+        if (act == NK_ROUTE_DIRECT)
+            return 0; /* let lwIP / direct UDP forward handle it */
+    }
+
+    uint8_t src_b[16] = { 0 }, dst_b[16] = { 0 };
+    if (!is_v6) {
+        memcpy(src_b, &ip_2_ip4(src)->addr, 4);
+        memcpy(dst_b, &ip_2_ip4(dst)->addr, 4);
+    } else {
+        memcpy(src_b, ip_2_ip6(src)->addr, 16);
+        memcpy(dst_b, ip_2_ip6(dst)->addr, 16);
+    }
+
+    uint32_t now = monotonic_ms();
+    pthread_mutex_lock(&c->wg_nat_lock);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < TUN_WG_NAT_CAP; i++) {
+        tun_wg_nat *e = &c->wg_nat[i];
+        if (e->used && e->is_v6 == is_v6 && e->proto == proto && e->sport == sport &&
+            e->dport == dport && memcmp(e->dst_ip, dst_b, is_v6 ? 16 : 4) == 0) {
+            slot = i;
+            break;
+        }
+        if (!e->used && slot < 0)
+            slot = i;
+        if (e->used && (now - e->last_ms) > (now - c->wg_nat[oldest].last_ms))
+            oldest = i;
+    }
+    if (slot < 0)
+        slot = oldest;
+    tun_wg_nat *e = &c->wg_nat[slot];
+    e->used = 1;
+    e->is_v6 = is_v6;
+    e->proto = proto;
+    e->sport = sport;
+    e->dport = dport;
+    memcpy(e->dst_ip, dst_b, 16);
+    memcpy(e->orig_src, src_b, 16);
+    e->last_ms = now;
+    pthread_mutex_unlock(&c->wg_nat_lock);
+
+    uint8_t copy[TUN_MTU];
+    memcpy(copy, pkt, len);
+    tun_wg_rewrite_ip(copy, len, is_v6, 1, src_b, is_v6 ? c->wg_local_v6 : c->wg_local_v4);
+    (void)nk_wg_send_ip(c->tls.wg, copy, len);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1442,6 +1659,12 @@ static void handle_packet(tun_ctx *c, const uint8_t *pkt, size_t len)
         return;
     }
 
+    /* Direct L3 NAT fast path for WireGuard / AmneziaWG (supports TCP, UDP, and ICMP) */
+    if (c->tls.wg && (proto == IP_PROTO_TCP || proto == IP_PROTO_UDP || proto == 1 || proto == 58)) {
+        if (tun_wg_forward(c, pkt, len, (pkt[0] >> 4) == 6, proto, off, &src, &dst))
+            return;
+    }
+
     const uint8_t *transport = pkt + off;
     size_t avail = len - off;
     if (avail < 8 || !get16(transport + 2))
@@ -1533,14 +1756,16 @@ int nk_tun_run(int tun_fd, int mtu, int vnet, int control, int max_conns, const 
         snprintf(err, errlen, "tun: invalid MTU %d (must be 1280..%d)", mtu, TUN_MTU);
         return -1;
     }
-    static int lwip_ready;
-    if (!lwip_ready) {
-        lwip_init();
-        lwip_ready = 1;
-    }
+    nk_lwip_init_once();
 
     tun_ctx c;
     memset(&c, 0, sizeof(c));
+    pthread_mutex_init(&c.write_lock, NULL);
+    pthread_mutex_init(&c.wg_nat_lock, NULL);
+    if (tls->wg) {
+        c.wg_has_v4 = (nk_wg_local_ipv4(tls->wg, c.wg_local_v4) == 0);
+        c.wg_has_v6 = (nk_wg_local_ipv6(tls->wg, c.wg_local_v6) == 0);
+    }
     for (int i = 0; i < TUN_MAX_UDP; i++)
         c.flows[i].direct_fd = -1;
     c.tun_fd = tun_fd;
@@ -1595,6 +1820,8 @@ int nk_tun_run(int tun_fd, int mtu, int vnet, int control, int max_conns, const 
         snprintf(err, errlen, "tun: supervisor disconnected before startup");
         goto cleanup_netif;
     }
+    if (c.tls.wg)
+        nk_wg_set_raw_rx(c.tls.wg, tun_wg_rx_cb, &c);
     NK_LOGI("tun inbound ready (mtu %d, vnet %d)", mtu, vnet);
 
     rc = 0;
@@ -1695,10 +1922,14 @@ int nk_tun_run(int tun_fd, int mtu, int vnet, int control, int max_conns, const 
     for (int i = 0; i < TUN_MAX_UDP; i++)
         flow_stop(&c.flows[i]);
 cleanup_netif:
+    if (c.tls.wg)
+        nk_wg_set_raw_rx(c.tls.wg, NULL, NULL);
     if (c.listener)
         tcp_close(c.listener);
     netif_remove(&c.netif);
 cleanup:
+    pthread_mutex_destroy(&c.write_lock);
+    pthread_mutex_destroy(&c.wg_nat_lock);
     free(c.aggregate);
     free(pkt);
     close(c.wake_pipe[0]);

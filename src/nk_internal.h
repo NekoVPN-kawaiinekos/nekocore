@@ -154,10 +154,14 @@ typedef struct nk_ws nk_ws;
 typedef struct nk_grpc nk_grpc;
 typedef struct nk_dnstt nk_dnstt;
 typedef struct nk_kcp nk_kcp;
+typedef struct nk_wg nk_wg;
 
 typedef struct {
     int enabled;
     int tlshello;
+    int sni_split_packet;  /* sing-box tls_fragment: TCP-segment split across SNI + ACK wait */
+    int sni_split_record;  /* sing-box tls_record_fragment: TLS record split across SNI */
+    int fallback_delay_ms; /* default 500 ms */
     int packets_from, packets_to;
     int len_from, len_to;
     int delay_from, delay_to;
@@ -166,6 +170,9 @@ typedef struct {
 
 typedef struct {
     uint64_t writes;
+    int first_ch_written;
+    int dummy_ccs_written;
+    int handshake_done;
 } nk_tcp_frag_state;
 
 typedef struct {
@@ -181,6 +188,7 @@ typedef struct {
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
     nk_dnstt *dnstt;
+    nk_wg *wg;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
@@ -297,8 +305,30 @@ enum {
     NK_NET_WS,
     NK_NET_HTTPUPGRADE,
     NK_NET_GRPC,
-    NK_NET_DNSTT
+    NK_NET_DNSTT,
+    NK_NET_WG
 };
+
+typedef struct {
+    uint32_t lo;
+    uint32_t hi;
+} nk_u32_range;
+
+typedef struct {
+    int jc, jmin, jmax;
+    int s1, s2, s3, s4;
+    nk_u32_range h1, h2, h3, h4;
+    char *i_spec[5];
+    char *header_protection_key;
+    nk_u32_range content_pad;
+    nk_u32_range rekey_after_s;
+    nk_u32_range rekey_timeout_s;
+    nk_u32_range reject_after_s;
+    nk_u32_range keepalive_s;
+    nk_u32_range max_hs_attempts;
+    int random_trailers;
+    int disable_cookies;
+} nk_awg_opts;
 
 enum {
     NK_DNSTT_ENC_BASE32 = 0,
@@ -425,6 +455,19 @@ struct nk_outbound {
     int dnstt_mtu;
     int dnstt_raw;
     uint32_t fwmark; /* streamSettings.sockopt.mark */
+
+    /* wireguard / amneziawg */
+    char *wg_privkey;
+    char *wg_pubkey;
+    char *wg_psk;
+    char *wg_local_v4;
+    char *wg_local_v6;
+    char *wg_dns;
+    int wg_mtu;
+    int wg_keepalive;
+    uint8_t wg_reserved[3];
+    int wg_has_reserved;
+    nk_awg_opts awg;
 };
 
 enum {
@@ -497,6 +540,7 @@ typedef struct {
     size_t nroute_rules;
     int default_action; /* NK_ROUTE_PROXY | NK_ROUTE_DIRECT | NK_ROUTE_BLOCK */
     char *config_dir; /* directory containing the loaded config file, if any */
+    nk_tcp_frag_spec direct_frag; /* optional TLS fragmentation on direct/freedom outbound */
 } nk_profile;
 
 struct nk_config {
@@ -587,6 +631,7 @@ ssize_t nk_udpmask_encode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_
                           size_t outcap);
 ssize_t nk_udpmask_decode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_t *out,
                           size_t outcap);
+int nk_tls_find_sni(const uint8_t *buf, size_t len, size_t *sni_off, size_t *sni_len);
 ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec *spec,
                           const void *buf, size_t len);
 
@@ -797,6 +842,27 @@ size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid
 int nk_vless_post_udp(nk_xhttp *xh, uint8_t *scratch, const uint8_t *header, size_t hlen,
                       const uint8_t *data, size_t len);
 int nk_vless_read_response(nk_hconn *c, char *err, size_t errlen);
+
+/* ---------- WireGuard / AmneziaWG (wg.c) ---------- */
+void nk_lwip_init_once(void);
+void nk_blake2s(uint8_t *out, size_t outlen, const void *in, size_t inlen,
+                const void *key, size_t keylen);
+void nk_chacha20_xor(const uint8_t key[32], const uint8_t nonce[12], uint32_t counter,
+                     const uint8_t *in, uint8_t *out, size_t len);
+int nk_wg_parse_key(const char *str, uint8_t out[32]);
+
+typedef void (*nk_wg_raw_rx_fn)(void *user, const uint8_t *pkt, size_t len);
+
+nk_wg *nk_wg_new(const nk_outbound *ob, int max_conns, char *err, size_t errlen);
+int nk_wg_open(nk_wg *wg, const char *host, int port, int udp);
+int nk_wg_set_raw_rx(nk_wg *wg, nk_wg_raw_rx_fn cb, void *user);
+int nk_wg_send_ip(nk_wg *wg, const uint8_t *pkt, size_t len);
+int nk_wg_local_ipv4(const nk_wg *wg, uint8_t out[4]);
+int nk_wg_local_ipv6(const nk_wg *wg, uint8_t out[16]);
+int nk_wg_mtu(const nk_wg *wg);
+void nk_wg_stop(nk_wg *wg);
+void nk_wg_free(nk_wg *wg);
+int nk_wg_test_self_check(void);
 
 #ifdef MSG_NOSIGNAL
 #define NK_MSG_NOSIGNAL MSG_NOSIGNAL

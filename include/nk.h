@@ -47,6 +47,8 @@ typedef struct {
     int tun_control;     /* optional connected supervisor socket, 0 = none */
     uint32_t fwmark;     /* Linux SO_MARK for outbound sockets, 0 = none */
     const char *asset_dir; /* directory for geosite.dat/geoip.dat/.srs/.db; NULL = env/config dir */
+    int tls_fragment;        /* SNI-aware TCP packet fragmentation (sing-box tls_fragment) */
+    int tls_record_fragment; /* SNI-aware TLS record fragmentation (sing-box tls_record_fragment) */
 } nk_run_opts;
 
 /* ---- configuration ---- */

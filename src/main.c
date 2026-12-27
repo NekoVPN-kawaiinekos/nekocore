@@ -35,8 +35,8 @@ static void usage(FILE *out)
             "usage:\n"
             "  nekocore run  -c <config> [-test] [-p <profile>] [-t <tag>] [-l host:port]\n"
             "                [--insecure] [--ca <pem>] [--asset-dir <dir>] [--max-conns N]\n"
-            "                [--http1] [--gid N] [--tun <ifname>] [--mtu N] [--mark N]\n"
-            "                [--tun-fd N] [-v|-q]\n"
+            "                [--http1] [--tls-fragment] [--tls-record-fragment] [--gid N]\n"
+            "                [--tun <ifname>] [--mtu N] [--mark N] [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
             "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
             "  nekocore list -c <config>\n"
@@ -308,6 +308,8 @@ static int cmd_run(int argc, char **argv)
     int insecure = 0;
     int max_conns = 0;
     int http1 = 0;
+    int tls_fragment = 0;
+    int tls_record_fragment = 0;
     int test_only = 0;
     int gid = 0;
     int tun_fd = -1;
@@ -344,6 +346,10 @@ static int cmd_run(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--http1"))
             http1 = 1;
+        else if (!strcmp(argv[i], "--tls-fragment"))
+            tls_fragment = 1;
+        else if (!strcmp(argv[i], "--tls-record-fragment"))
+            tls_record_fragment = 1;
         else if (!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test"))
             test_only = 1;
         else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
@@ -427,6 +433,8 @@ static int cmd_run(int argc, char **argv)
     opts.ca_file = ca;
     opts.max_conns = max_conns;
     opts.http1 = http1;
+    opts.tls_fragment = tls_fragment;
+    opts.tls_record_fragment = tls_record_fragment;
     opts.gid = gid;
     opts.tun_fd = tun_fd;
     opts.tun_mtu = tun_mtu;

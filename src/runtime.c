@@ -37,6 +37,7 @@ struct nk_runtime {
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
     nk_dnstt *dnstt;
+    nk_wg *wg;
     const nk_outbound *ob;
     nk_inbound *inbounds;
     size_t ninbounds;
@@ -45,6 +46,8 @@ struct nk_runtime {
     const char *ca_file;
     int max_conns;
     int http1;
+    nk_tcp_frag_spec frag_override;
+    nk_tcp_frag_spec direct_frag;
     int gid;
     int tun_fd, tun_mtu, tun_control;
     const char *tun_name;
@@ -103,7 +106,10 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     p->tls.hy2 = rt->hy2;
     p->tls.h2mux = rt->h2mux;
     p->tls.dnstt = rt->dnstt;
-    p->tls.tcp_frag = ob->tcp_frag.enabled ? &ob->tcp_frag : NULL;
+    p->tls.wg = rt->wg;
+    p->tls.tcp_frag = rt->frag_override.enabled ? &rt->frag_override
+                      : ob->tcp_frag.enabled    ? &ob->tcp_frag
+                                                : NULL;
     p->tls.sni = ob->sni && *ob->sni ? ob->sni
                  : ob->xp_host && *ob->xp_host ? ob->xp_host
                  : ob->grpc_authority && *ob->grpc_authority ? ob->grpc_authority
@@ -212,13 +218,16 @@ static void tunnel(conn_job *j, int fd, const char *host, int port,
         NK_LOGE("%s", err);
         return;
     }
-    if (j->use_loop && (rt->hy2 || nk_h2mux_has_pump(rt->h2mux))) {
+    if (j->use_loop && (rt->hy2 || rt->wg || nk_h2mux_has_pump(rt->h2mux))) {
         int remote;
 #ifdef NK_HY2
         if (rt->hy2)
             remote = nk_hy2_open(rt->hy2, host, port, 0);
         else
 #endif
+        if (rt->wg)
+            remote = nk_wg_open(rt->wg, host, port, 0);
+        else
             remote = nk_h2mux_socket(rt->h2mux, host, port, err, sizeof(err));
         if (remote < 0)
             return;
@@ -329,14 +338,27 @@ static void tunnel_direct(conn_job *j, int fd, const char *host, int port,
         return;
     }
     nk_set_nodelay(remote);
-    if (initial && initial_len && write_all_tcp(remote, initial, initial_len) < 0) {
-        close(remote);
-        return;
+    if (initial && initial_len) {
+        if (rt->direct_frag.enabled) {
+            nk_tcp_frag_state fst;
+            memset(&fst, 0, sizeof(fst));
+            if (nk_tcp_frag_write(remote, &fst, &rt->direct_frag, initial, initial_len) < 0) {
+                close(remote);
+                return;
+            }
+        } else if (write_all_tcp(remote, initial, initial_len) < 0) {
+            close(remote);
+            return;
+        }
     }
-    if (j->use_loop) {
+    if (j->use_loop && !rt->direct_frag.enabled) {
         j->relay = remote;
         return;
     }
+    nk_tcp_frag_state direct_fst;
+    memset(&direct_fst, 0, sizeof(direct_fst));
+    if (initial && initial_len)
+        direct_fst.handshake_done = 1;
     unsigned char *buf = (unsigned char *)malloc(16384);
     if (!buf) {
         close(remote);
@@ -374,6 +396,9 @@ static void tunnel_direct(conn_job *j, int fd, const char *host, int port,
             if (n <= 0) {
                 c_eof = 1;
                 shutdown(remote, SHUT_WR);
+            } else if (rt->direct_frag.enabled && !direct_fst.handshake_done) {
+                if (nk_tcp_frag_write(remote, &direct_fst, &rt->direct_frag, buf, (size_t)n) < 0)
+                    break;
             } else if (write_all_tcp(remote, buf, (size_t)n) < 0) {
                 break;
             }
@@ -1036,7 +1061,8 @@ static int udp_bind(int tcp_fd, char *err, size_t errlen)
 static int net_supported(int net)
 {
     return net == NK_NET_XHTTP || net == NK_NET_HY2 || net == NK_NET_WS ||
-           net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC || net == NK_NET_DNSTT;
+           net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC || net == NK_NET_DNSTT ||
+           net == NK_NET_WG;
 }
 
 nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *err)
@@ -1111,6 +1137,15 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     rt->ca_file = opts->ca_file;
     rt->max_conns = opts->max_conns > 0 ? opts->max_conns : NK_DEFAULT_MAX_CONNS;
     rt->http1 = opts->http1;
+    rt->direct_frag = p->direct_frag;
+    if (opts->tls_fragment || opts->tls_record_fragment) {
+        rt->frag_override.enabled = 1;
+        rt->frag_override.sni_split_packet = opts->tls_fragment ? 1 : 0;
+        rt->frag_override.sni_split_record = opts->tls_record_fragment ? 1 : 0;
+        rt->frag_override.fallback_delay_ms = 500;
+        if (!rt->direct_frag.enabled)
+            rt->direct_frag = rt->frag_override;
+    }
     rt->gid = opts->gid;
     rt->tun_fd = opts->tun_fd;
     rt->tun_name = p->tun_name;
@@ -1153,6 +1188,14 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         nk_err_set(err, "cannot initialize dnstt/noizdns");
         nk_runtime_free(rt);
         return NULL;
+    }
+    if (pick->network == NK_NET_WG) {
+        char werr[256] = { 0 };
+        if (!(rt->wg = nk_wg_new(pick, rt->max_conns, werr, sizeof(werr)))) {
+            nk_err_set(err, "%s", werr[0] ? werr : "cannot initialize WireGuard");
+            nk_runtime_free(rt);
+            return NULL;
+        }
     }
     if (pick->network == NK_NET_XHTTP && xo.mode == NK_MODE_STREAM_ONE &&
         pick->security != NK_SEC_NONE && !pick->dl_ob) {
@@ -1247,7 +1290,7 @@ int nk_runtime_run(nk_runtime *rt)
     char err[256] = {0};
     tls_plan plan;
     uint8_t uuid[16];
-    int need_uuid = !rt->hy2 && (!rt->dnstt || (rt->ob->uuid && *rt->ob->uuid));
+    int need_uuid = !rt->hy2 && !rt->wg && (!rt->dnstt || (rt->ob->uuid && *rt->ob->uuid));
     if ((need_uuid && nk_uuid_parse(rt->ob->uuid, uuid) != 0) ||
         tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
         NK_LOGE("%s", err[0] ? err : "invalid VLESS UUID");
@@ -1260,7 +1303,7 @@ int nk_runtime_run(nk_runtime *rt)
     int rc = -1;
     int run_tun_fd = rt->tun_fd;
     int owned_tun_fd = -1, vnet = 0;
-    if (rt->hy2 || nk_h2mux_has_pump(rt->h2mux) || nk_router_has_rules(rt->router))
+    if (rt->hy2 || rt->wg || nk_h2mux_has_pump(rt->h2mux) || nk_router_has_rules(rt->router))
         rt->loop = nk_evloop_new(rt->max_conns, relay_done, rt);
     size_t opened = 0;
     for (size_t i = 0; i < rt->ninbounds; i++) {
@@ -1372,6 +1415,8 @@ finish:
         nk_h2mux_stop(rt->h2mux);
     if (rt->dnstt)
         nk_dnstt_stop(rt->dnstt);
+    if (rt->wg)
+        nk_wg_stop(rt->wg);
     pthread_mutex_lock(&rt->lock);
     for (conn_job *j = rt->jobs; j; j = j->next)
         shutdown(j->fd, SHUT_RDWR);
@@ -1416,6 +1461,7 @@ void nk_runtime_free(nk_runtime *rt)
 #endif
     nk_h2mux_free(rt->h2mux);
     nk_dnstt_free(rt->dnstt);
+    nk_wg_free(rt->wg);
     nk_router_free(rt->router);
     free(rt->listen_override);
     free(rt->inbounds);

@@ -13,6 +13,7 @@ struct nk_link {
     const nk_outbound *ob;
     nk_hy2 *hy2;
     nk_dnstt *dnstt;
+    nk_wg *wg;
     int fd, udp, dnstt_vless;
 };
 
@@ -25,6 +26,7 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->ob = ob;
     x->hy2 = tls->hy2;
     x->dnstt = tls->dnstt;
+    x->wg = tls->wg;
     x->dnstt_vless = x->dnstt && ob->uuid && *ob->uuid;
     x->h2mux = tls->h2mux;
     if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
@@ -37,7 +39,7 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
             free(x);
             return NULL;
         }
-    } else if (!x->hy2 && !x->dnstt && !x->h2mux && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
+    } else if (!x->hy2 && !x->dnstt && !x->wg && !x->h2mux && !(x->xh = nk_xhttp_new(ob, tls, h2))) {
         free(x);
         return NULL;
     }
@@ -58,6 +60,15 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         return -1;
     }
 #endif
+    if (x->wg) {
+        *hlen = 0;
+        x->udp = udp;
+        x->fd = nk_wg_open(x->wg, host, port, udp);
+        if (x->fd >= 0)
+            return 0;
+        snprintf(err, errlen, "cannot open WireGuard stream");
+        return -1;
+    }
     if (x->dnstt && !x->dnstt_vless) {
         if (udp) {
             snprintf(err, errlen, "standalone dnstt/noizdns is TCP-only");
@@ -218,7 +229,8 @@ int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t err
         return nk_xhttp_post(x->xh, data, len, err, errlen);
     if (!nk_write_all(x->fd, data, len))
         return 0;
-    snprintf(err, errlen, "%s stream: %s", x->dnstt ? "dnstt" : "Hysteria 2", strerror(errno));
+    snprintf(err, errlen, "%s stream: %s",
+             x->wg ? "WireGuard" : (x->dnstt ? "dnstt" : "Hysteria 2"), strerror(errno));
     return -1;
 }
 

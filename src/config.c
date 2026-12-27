@@ -568,6 +568,78 @@ static int parse_finalmask_udp(nk_outbound *ob, nk_arena *a, const nk_json *fm)
     return 0;
 }
 
+static int parse_duration_ms_str(const nk_json *v, int def_ms)
+{
+    if (!v)
+        return def_ms;
+    if (v->type == NK_JSON_NUMBER)
+        return (int)v->u.number;
+    if (v->type != NK_JSON_STRING)
+        return def_ms;
+    const char *s = nk_json_string(v, NULL);
+    if (!s || !*s)
+        return def_ms;
+    char *end = NULL;
+    long n = strtol(s, &end, 10);
+    if (end == s || n <= 0)
+        return def_ms;
+    if (end[0] == 'm' && end[1] == 's')
+        return (int)n;
+    if (end[0] == 's' || end[0] == '\0')
+        return (int)(n * 1000L);
+    if (end[0] == 'm')
+        return (int)(n * 60000L);
+    return def_ms;
+}
+
+static void parse_xray_fragment_obj(nk_tcp_frag_spec *f, const nk_json *st)
+{
+    if (!st || st->type != NK_JSON_OBJECT)
+        return;
+    memset(f, 0, sizeof(*f));
+    f->enabled = 1;
+    const char *pkts = jstr(st, "packets");
+    if (pkts && !strcasecmp(pkts, "tlshello")) {
+        f->tlshello = 1;
+    } else if (pkts && *pkts) {
+        jrange(nk_json_get(st, "packets"), &f->packets_from, &f->packets_to);
+    }
+    const nk_json *lens = nk_json_get(st, "lengths");
+    if (lens && lens->type == NK_JSON_ARRAY && lens->u.array.count)
+        jrange(nk_json_at(lens, 0), &f->len_from, &f->len_to);
+    else
+        jrange(nk_json_get(st, "length"), &f->len_from, &f->len_to);
+    const nk_json *dels = nk_json_get(st, "delays");
+    if (dels && dels->type == NK_JSON_ARRAY && dels->u.array.count)
+        jrange(nk_json_at(dels, 0), &f->delay_from, &f->delay_to);
+    else {
+        const nk_json *dv = nk_json_get(st, "delay");
+        if (!dv)
+            dv = nk_json_get(st, "interval");
+        jrange(dv, &f->delay_from, &f->delay_to);
+    }
+    jrange(nk_json_get(st, "maxSplit"), &f->max_split_from, &f->max_split_to);
+}
+
+static void parse_tls_frag_fields(nk_tcp_frag_spec *f, const nk_json *obj)
+{
+    if (!obj || obj->type != NK_JSON_OBJECT)
+        return;
+    int sp = nk_json_bool(nk_json_get(obj, "tls_fragment"), 0);
+    int sr = nk_json_bool(nk_json_get(obj, "tls_record_fragment"), 0);
+    if (sp || sr) {
+        memset(f, 0, sizeof(*f));
+        f->enabled = 1;
+        f->sni_split_packet = sp;
+        f->sni_split_record = sr;
+        f->fallback_delay_ms =
+            parse_duration_ms_str(nk_json_get(obj, "tls_fragment_fallback_delay"), 500);
+    }
+    const nk_json *xf = nk_json_get(obj, "fragment");
+    if (xf && xf->type == NK_JSON_OBJECT && !f->enabled)
+        parse_xray_fragment_obj(f, xf);
+}
+
 static int parse_finalmask_tcp(nk_outbound *ob, const nk_json *fm)
 {
     const nk_json *tcp = nk_json_get(fm, "tcp");
@@ -584,31 +656,235 @@ static int parse_finalmask_tcp(nk_outbound *ob, const nk_json *fm)
         if (!type || !*type)
             return -1;
         if (!strcasecmp(type, "fragment")) {
+            parse_xray_fragment_obj(&ob->tcp_frag, st);
+        } else if (!strcasecmp(type, "tls_fragment") || !strcasecmp(type, "tlsfragment")) {
             nk_tcp_frag_spec *f = &ob->tcp_frag;
             memset(f, 0, sizeof(*f));
             f->enabled = 1;
-            const char *pkts = jstr(st, "packets");
-            if (pkts && !strcasecmp(pkts, "tlshello")) {
-                f->tlshello = 1;
-            } else if (pkts && *pkts) {
-                jrange(nk_json_get(st, "packets"), &f->packets_from, &f->packets_to);
-            }
-            const nk_json *lens = nk_json_get(st, "lengths");
-            if (lens && lens->type == NK_JSON_ARRAY && lens->u.array.count)
-                jrange(nk_json_at(lens, 0), &f->len_from, &f->len_to);
-            else
-                jrange(nk_json_get(st, "length"), &f->len_from, &f->len_to);
-            const nk_json *dels = nk_json_get(st, "delays");
-            if (dels && dels->type == NK_JSON_ARRAY && dels->u.array.count)
-                jrange(nk_json_at(dels, 0), &f->delay_from, &f->delay_to);
-            else
-                jrange(nk_json_get(st, "delay"), &f->delay_from, &f->delay_to);
-            jrange(nk_json_get(st, "maxSplit"), &f->max_split_from, &f->max_split_to);
+            f->sni_split_packet = nk_json_bool(nk_json_get(st, "split_packet"), 1);
+            f->sni_split_record = nk_json_bool(nk_json_get(st, "split_record"), 0);
+            f->fallback_delay_ms =
+                parse_duration_ms_str(nk_json_get(st, "fallback_delay"), 500);
         } else {
             return -1;
         }
     }
     return 0;
+}
+
+static int is_wg_name(const char *s)
+{
+    return s && (!strcasecmp(s, "wireguard") || !strcasecmp(s, "wg") ||
+                 !strcasecmp(s, "amneziawg") || !strcasecmp(s, "awg"));
+}
+
+static void parse_u32_range_str(const char *s, nk_u32_range *out)
+{
+    if (!s || !*s)
+        return;
+    char *end = NULL;
+    unsigned long lo = strtoul(s, &end, 10);
+    if (end == s || lo > UINT32_MAX)
+        return;
+    unsigned long hi = lo;
+    if (*end == '-') {
+        char *e2 = NULL;
+        unsigned long b = strtoul(end + 1, &e2, 10);
+        if (e2 != end + 1 && b >= lo && b <= UINT32_MAX)
+            hi = b;
+    }
+    out->lo = (uint32_t)lo;
+    out->hi = (uint32_t)hi;
+}
+
+static void parse_u32_range_json(const nk_json *v, nk_u32_range *out)
+{
+    if (!v)
+        return;
+    if (v->type == NK_JSON_NUMBER && v->u.number >= 0) {
+        uint32_t n = (uint32_t)v->u.number;
+        out->lo = out->hi = n;
+    } else if (v->type == NK_JSON_STRING) {
+        parse_u32_range_str(nk_json_string(v, NULL), out);
+    } else if (v->type == NK_JSON_OBJECT) {
+        uint32_t lo = (uint32_t)nk_json_int(nk_json_get(v, "min"), 0);
+        uint32_t hi = (uint32_t)nk_json_int(nk_json_get(v, "max"), (int)lo);
+        if (hi < lo)
+            hi = lo;
+        out->lo = lo;
+        out->hi = hi;
+    }
+}
+
+static void parse_wg_reserved_json(const nk_json *v, uint8_t out[3], int *has)
+{
+    if (!v)
+        return;
+    if (v->type == NK_JSON_ARRAY && v->u.array.count == 3) {
+        for (int i = 0; i < 3; i++)
+            out[i] = (uint8_t)nk_json_int(nk_json_at(v, (size_t)i), 0);
+        *has = 1;
+    } else if (v->type == NK_JSON_STRING) {
+        const char *s = nk_json_string(v, NULL);
+        if (!s || !*s)
+            return;
+        int a = 0, b = 0, c = 0;
+        if (sscanf(s, "%d,%d,%d", &a, &b, &c) == 3) {
+            out[0] = (uint8_t)a;
+            out[1] = (uint8_t)b;
+            out[2] = (uint8_t)c;
+            *has = 1;
+        }
+    }
+}
+
+static void parse_awg_json(nk_awg_opts *awg, nk_arena *a, const nk_json *am)
+{
+    if (!am || am->type != NK_JSON_OBJECT)
+        return;
+    int v;
+    if ((v = nk_json_int(nk_json_get(am, "jc"), 0)) > 0) awg->jc = v;
+    if ((v = nk_json_int(nk_json_get(am, "jmin"), 0)) > 0) awg->jmin = v;
+    if ((v = nk_json_int(nk_json_get(am, "jmax"), 0)) > 0) awg->jmax = v;
+    if ((v = nk_json_int(nk_json_get(am, "s1"), 0)) > 0) awg->s1 = v;
+    if ((v = nk_json_int(nk_json_get(am, "s2"), 0)) > 0) awg->s2 = v;
+    if ((v = nk_json_int(nk_json_get(am, "s3"), 0)) > 0) awg->s3 = v;
+    if ((v = nk_json_int(nk_json_get(am, "s4"), 0)) > 0) awg->s4 = v;
+    parse_u32_range_json(nk_json_get(am, "h1"), &awg->h1);
+    parse_u32_range_json(nk_json_get(am, "h2"), &awg->h2);
+    parse_u32_range_json(nk_json_get(am, "h3"), &awg->h3);
+    parse_u32_range_json(nk_json_get(am, "h4"), &awg->h4);
+    static const char *const ikeys[5] = { "i1", "i2", "i3", "i4", "i5" };
+    for (int i = 0; i < 5; i++) {
+        char *is = jstr_dup(a, am, ikeys[i]);
+        if (is)
+            awg->i_spec[i] = is;
+    }
+    char *hpk = jstr_dup(a, am, "header_protection_key");
+    if (!hpk)
+        hpk = jstr_dup(a, am, "headerProtectionKey");
+    if (hpk)
+        awg->header_protection_key = hpk;
+    parse_u32_range_json(nk_json_get(am, "content_padding_addition"), &awg->content_pad);
+    parse_u32_range_json(nk_json_get(am, "rekey_after_time"), &awg->rekey_after_s);
+    parse_u32_range_json(nk_json_get(am, "rekey_timeout"), &awg->rekey_timeout_s);
+    parse_u32_range_json(nk_json_get(am, "reject_after_time"), &awg->reject_after_s);
+    parse_u32_range_json(nk_json_get(am, "keepalive_timeout"), &awg->keepalive_s);
+    parse_u32_range_json(nk_json_get(am, "max_handshake_attempts"), &awg->max_hs_attempts);
+    if (nk_json_bool(nk_json_get(am, "random_trailers"), 0))
+        awg->random_trailers = 1;
+    if (nk_json_bool(nk_json_get(am, "disable_cookies"), 0))
+        awg->disable_cookies = 1;
+}
+
+static void assign_wg_addr(nk_arena *a, nk_outbound *ob, const char *s)
+{
+    if (!s || !*s)
+        return;
+    if (strchr(s, ':')) {
+        if (!ob->wg_local_v6)
+            ob->wg_local_v6 = nk_arena_strdup(a, s);
+    } else if (!ob->wg_local_v4) {
+        ob->wg_local_v4 = nk_arena_strdup(a, s);
+    }
+}
+
+static int parse_wg_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
+{
+    memset(ob, 0, sizeof(*ob));
+    ob->tag = jstr_dup(a, o, "tag");
+    if (!ob->tag)
+        ob->tag = nk_arena_strdup(a, "wireguard");
+    ob->network = NK_NET_WG;
+    ob->security = NK_SEC_NONE;
+
+    const nk_json *st = nk_json_get(o, "settings");
+    const nk_json *src = (st && st->type == NK_JSON_OBJECT) ? st : o;
+
+    ob->wg_privkey = jstr_dup(a, src, "private_key");
+    if (!ob->wg_privkey)
+        ob->wg_privkey = jstr_dup(a, src, "secretKey");
+    if (!ob->wg_privkey)
+        ob->wg_privkey = jstr_dup(a, o, "private_key");
+
+    const nk_json *addrs = nk_json_get(src, "address");
+    if (!addrs)
+        addrs = nk_json_get(src, "local_address");
+    if (addrs && addrs->type == NK_JSON_STRING) {
+        assign_wg_addr(a, ob, nk_json_string(addrs, NULL));
+    } else if (addrs && addrs->type == NK_JSON_ARRAY) {
+        for (size_t i = 0; i < addrs->u.array.count; i++)
+            assign_wg_addr(a, ob, nk_json_string(nk_json_at(addrs, i), NULL));
+    }
+
+    const nk_json *rdns = nk_json_get(src, "remoteDNS");
+    if (!rdns)
+        rdns = nk_json_get(src, "dns");
+    if (rdns && rdns->type == NK_JSON_STRING)
+        ob->wg_dns = nk_arena_strdup(a, nk_json_string(rdns, NULL));
+    else if (rdns && rdns->type == NK_JSON_ARRAY && rdns->u.array.count > 0)
+        ob->wg_dns = nk_arena_strdup(a, nk_json_string(nk_json_at(rdns, 0), NULL));
+
+    ob->wg_mtu = nk_json_int(nk_json_get(src, "mtu"), 0);
+    parse_wg_reserved_json(nk_json_get(src, "reserved"), ob->wg_reserved, &ob->wg_has_reserved);
+
+    /* Peer: either peers[0] (sing-box endpoint / Xray) or flat fields (legacy sing-box outbound) */
+    const nk_json *peers = nk_json_get(src, "peers");
+    const nk_json *p0 = (peers && peers->type == NK_JSON_ARRAY) ? nk_json_at(peers, 0) : NULL;
+    if (p0 && p0->type == NK_JSON_OBJECT) {
+        ob->wg_pubkey = jstr_dup(a, p0, "public_key");
+        if (!ob->wg_pubkey)
+            ob->wg_pubkey = jstr_dup(a, p0, "publicKey");
+        ob->wg_psk = jstr_dup(a, p0, "pre_shared_key");
+        if (!ob->wg_psk)
+            ob->wg_psk = jstr_dup(a, p0, "preSharedKey");
+        ob->wg_keepalive = nk_json_int(nk_json_get(p0, "persistent_keepalive_interval"), 0);
+        if (!ob->wg_keepalive)
+            ob->wg_keepalive = nk_json_int(nk_json_get(p0, "keepAlive"), 0);
+        parse_wg_reserved_json(nk_json_get(p0, "reserved"), ob->wg_reserved, &ob->wg_has_reserved);
+
+        const char *ep = jstr(p0, "endpoint");
+        if (ep && *ep) {
+            char h[256];
+            int port = 51820;
+            if (nk_parse_hostport(ep, h, &port, 51820) == 0) {
+                ob->addr = nk_arena_strdup(a, h);
+                ob->port = port;
+            }
+        } else {
+            ob->addr = jstr_dup(a, p0, "address");
+            if (!ob->addr)
+                ob->addr = jstr_dup(a, p0, "server");
+            ob->port = nk_json_int(nk_json_get(p0, "port"), 0);
+            if (!ob->port)
+                ob->port = nk_json_int(nk_json_get(p0, "server_port"), 51820);
+        }
+    } else {
+        ob->addr = jstr_dup(a, src, "server");
+        if (!ob->addr)
+            ob->addr = jstr_dup(a, src, "address");
+        ob->port = nk_json_int(nk_json_get(src, "server_port"), 51820);
+        ob->wg_pubkey = jstr_dup(a, src, "peer_public_key");
+        ob->wg_psk = jstr_dup(a, src, "pre_shared_key");
+        ob->wg_keepalive = nk_json_int(nk_json_get(src, "persistent_keepalive_interval"), 0);
+    }
+
+    /* AmneziaWG options (nested "amnezia" or flat on settings/root) */
+    parse_awg_json(&ob->awg, a, nk_json_get(o, "amnezia"));
+    parse_awg_json(&ob->awg, a, nk_json_get(src, "amnezia"));
+    parse_awg_json(&ob->awg, a, src);
+
+    const nk_json *so = nk_json_get(nk_json_get(o, "streamSettings"), "sockopt");
+    int mark = nk_json_int(nk_json_get(so, "mark"), 0);
+    if (!mark)
+        mark = nk_json_int(nk_json_get(o, "routing_mark"), 0);
+    if (mark > 0)
+        ob->fwmark = (uint32_t)mark;
+
+    return (ob->addr && *ob->addr && ob->port >= 1 && ob->port <= 65535 &&
+            ob->wg_privkey && *ob->wg_privkey && ob->wg_pubkey && *ob->wg_pubkey)
+               ? 0
+               : -1;
 }
 
 static int is_dnstt_name(const char *s)
@@ -1003,7 +1279,7 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
     char *scheme = u.scheme;
     if (!scheme)
         return -1;
-    if (strcmp(scheme, "vless") && !is_hy2(scheme) && !is_dnstt_name(scheme)) {
+    if (strcmp(scheme, "vless") && !is_hy2(scheme) && !is_dnstt_name(scheme) && !is_wg_name(scheme)) {
         NK_LOGW("skipping unsupported link scheme %s", scheme);
         return -1;
     }
@@ -1014,6 +1290,72 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
     ob->tag = nk_arena_printf(a, "link-%lu", (unsigned long)idx);
     ob->addr = u.host;
     ob->port = u.port;
+    if (is_wg_name(scheme)) {
+        ob->network = NK_NET_WG;
+        ob->security = NK_SEC_NONE;
+        ob->wg_privkey = nk_uri_userinfo(a, u.userinfo);
+        if (!ob->wg_privkey || !*ob->wg_privkey)
+            ob->wg_privkey = query_get(a, u.query, "privatekey");
+        ob->wg_pubkey = query_get(a, u.query, "publickey");
+        if (!ob->wg_pubkey)
+            ob->wg_pubkey = query_get(a, u.query, "peer_public_key");
+        ob->wg_psk = query_get(a, u.query, "presharedkey");
+        if (!ob->wg_psk)
+            ob->wg_psk = query_get(a, u.query, "psk");
+        char *addr_q = query_get(a, u.query, "address");
+        if (addr_q) {
+            char *comma = strchr(addr_q, ',');
+            if (comma) {
+                *comma = '\0';
+                assign_wg_addr(a, ob, addr_q);
+                assign_wg_addr(a, ob, comma + 1);
+            } else {
+                assign_wg_addr(a, ob, addr_q);
+            }
+        }
+        ob->wg_dns = query_get(a, u.query, "dns");
+        char *mtu_s = query_get(a, u.query, "mtu");
+        if (mtu_s)
+            ob->wg_mtu = atoi(mtu_s);
+        char *ka_s = query_get(a, u.query, "keepalive");
+        if (ka_s)
+            ob->wg_keepalive = atoi(ka_s);
+        char *res_s = query_get(a, u.query, "reserved");
+        if (res_s) {
+            int r0 = 0, r1 = 0, r2 = 0;
+            if (sscanf(res_s, "%d,%d,%d", &r0, &r1, &r2) == 3) {
+                ob->wg_reserved[0] = (uint8_t)r0;
+                ob->wg_reserved[1] = (uint8_t)r1;
+                ob->wg_reserved[2] = (uint8_t)r2;
+                ob->wg_has_reserved = 1;
+            }
+        }
+        char *v;
+        if ((v = query_get(a, u.query, "jc"))) ob->awg.jc = atoi(v);
+        if ((v = query_get(a, u.query, "jmin"))) ob->awg.jmin = atoi(v);
+        if ((v = query_get(a, u.query, "jmax"))) ob->awg.jmax = atoi(v);
+        if ((v = query_get(a, u.query, "s1"))) ob->awg.s1 = atoi(v);
+        if ((v = query_get(a, u.query, "s2"))) ob->awg.s2 = atoi(v);
+        if ((v = query_get(a, u.query, "s3"))) ob->awg.s3 = atoi(v);
+        if ((v = query_get(a, u.query, "s4"))) ob->awg.s4 = atoi(v);
+        if ((v = query_get(a, u.query, "h1"))) parse_u32_range_str(v, &ob->awg.h1);
+        if ((v = query_get(a, u.query, "h2"))) parse_u32_range_str(v, &ob->awg.h2);
+        if ((v = query_get(a, u.query, "h3"))) parse_u32_range_str(v, &ob->awg.h3);
+        if ((v = query_get(a, u.query, "h4"))) parse_u32_range_str(v, &ob->awg.h4);
+        if ((v = query_get(a, u.query, "i1"))) ob->awg.i_spec[0] = v;
+        if ((v = query_get(a, u.query, "i2"))) ob->awg.i_spec[1] = v;
+        if ((v = query_get(a, u.query, "i3"))) ob->awg.i_spec[2] = v;
+        if ((v = query_get(a, u.query, "i4"))) ob->awg.i_spec[3] = v;
+        if ((v = query_get(a, u.query, "i5"))) ob->awg.i_spec[4] = v;
+        if ((v = query_get(a, u.query, "hpk"))) ob->awg.header_protection_key = v;
+        if (!ob->addr || !*ob->addr || !ob->wg_privkey || !*ob->wg_privkey ||
+            !ob->wg_pubkey || !*ob->wg_pubkey)
+            return -1;
+        if (u.fragment && *u.fragment && !prof->remark)
+            prof->remark = u.fragment;
+        *out_ob = *ob;
+        return 0;
+    }
     if (is_dnstt_name(scheme)) {
         int noiz = !strcasecmp(scheme, "noizdns");
         char *pub = nk_uri_userinfo(a, u.userinfo);
@@ -1272,10 +1614,22 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
     const nk_json *outs = nk_json_get(o, "outbounds");
     if (outs && outs->type != NK_JSON_ARRAY)
         outs = NULL;
+    const nk_json *eps = nk_json_get(o, "endpoints");
+    if (eps && eps->type != NK_JSON_ARRAY)
+        eps = NULL;
     size_t count = 0;
     for (size_t i = 0; outs && i < outs->u.array.count; i++) {
-        const char *proto = jstr(nk_json_at(outs, i), "protocol");
-        if (proto && (!strcmp(proto, "vless") || is_hy2(proto) || is_dnstt_name(proto)))
+        const nk_json *ob = nk_json_at(outs, i);
+        const char *proto = jstr(ob, "protocol");
+        if (!proto)
+            proto = jstr(ob, "type");
+        if (proto && (!strcmp(proto, "vless") || is_hy2(proto) || is_dnstt_name(proto) ||
+                      is_wg_name(proto)))
+            count++;
+    }
+    for (size_t i = 0; eps && i < eps->u.array.count; i++) {
+        const char *etype = jstr(nk_json_at(eps, i), "type");
+        if (is_wg_name(etype))
             count++;
     }
     if (!count)
@@ -1285,9 +1639,11 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
         return;
     nk_error err;
     memset(&err, 0, sizeof(err));
-    for (size_t i = 0; i < outs->u.array.count; i++) {
+    for (size_t i = 0; outs && i < outs->u.array.count; i++) {
         const nk_json *ob = nk_json_at(outs, i);
         const char *proto = jstr(ob, "protocol");
+        if (!proto)
+            proto = jstr(ob, "type");
         if (is_hy2(proto)) {
             if (!parse_hy2_json(&p->outbounds[p->nout], a, ob))
                 p->nout++;
@@ -1298,12 +1654,27 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
                 p->nout++;
             continue;
         }
+        if (is_wg_name(proto)) {
+            if (!parse_wg_json(&p->outbounds[p->nout], a, ob))
+                p->nout++;
+            continue;
+        }
         if (!proto || strcmp(proto, "vless"))
             continue;
-        if (parse_vless_json(&p->outbounds[p->nout], a, ob, &err) == 0)
+        if (parse_vless_json(&p->outbounds[p->nout], a, ob, &err) == 0) {
+            parse_tls_frag_fields(&p->outbounds[p->nout].tcp_frag, ob);
+            parse_tls_frag_fields(&p->outbounds[p->nout].tcp_frag,
+                                  nk_json_get(nk_json_get(ob, "streamSettings"), "sockopt"));
             p->nout++;
-        else
+        } else
             NK_LOGW("%s", err.message);
+    }
+    for (size_t i = 0; eps && i < eps->u.array.count; i++) {
+        const nk_json *ep = nk_json_at(eps, i);
+        if (is_wg_name(jstr(ep, "type"))) {
+            if (!parse_wg_json(&p->outbounds[p->nout], a, ep))
+                p->nout++;
+        }
     }
     if (!p->remark && p->nout)
         p->remark = nk_arena_strdup(a, p->outbounds[0].tag);
@@ -1319,9 +1690,15 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
         const char *tag = jstr(ob, "tag");
         if (!proto || !tag || !*tag)
             continue;
-        if ((!strcasecmp(proto, "freedom") || !strcasecmp(proto, "direct")) && ndirect < 16)
+        if ((!strcasecmp(proto, "freedom") || !strcasecmp(proto, "direct")) && ndirect < 16) {
             direct_tags[ndirect++] = tag;
-        else if ((!strcasecmp(proto, "blackhole") || !strcasecmp(proto, "block")) && nblock < 16)
+            if (!p->direct_frag.enabled) {
+                parse_tls_frag_fields(&p->direct_frag, ob);
+                parse_tls_frag_fields(&p->direct_frag, nk_json_get(ob, "settings"));
+                parse_tls_frag_fields(&p->direct_frag,
+                                      nk_json_get(nk_json_get(ob, "streamSettings"), "sockopt"));
+            }
+        } else if ((!strcasecmp(proto, "blackhole") || !strcasecmp(proto, "block")) && nblock < 16)
             block_tags[nblock++] = tag;
     }
 
@@ -1614,6 +1991,147 @@ static nk_config *load_links(nk_arena *a, const char *data, size_t len, nk_error
     return cfg;
 }
 
+static int looks_wg_ini(const char *s, size_t len)
+{
+    /* Match standard WireGuard / AmneziaWG .conf files containing [Interface] */
+    const char *p = s;
+    const char *end = s + len;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            p++;
+        if (p + 11 <= end && !strncasecmp(p, "[Interface]", 11))
+            return 1;
+        while (p < end && *p != '\n')
+            p++;
+    }
+    return 0;
+}
+
+static nk_config *load_wg_ini(nk_arena *a, const char *data, size_t len, nk_error *err)
+{
+    nk_config *cfg = (nk_config *)nk_arena_calloc(a, sizeof(*cfg));
+    if (!cfg)
+        return NULL;
+    cfg->arena = a;
+    cfg->nprofiles = 1;
+    cfg->profiles = (nk_profile *)nk_arena_calloc(a, sizeof(nk_profile));
+    if (!cfg->profiles)
+        return NULL;
+    nk_profile *p = &cfg->profiles[0];
+    p->outbounds = (nk_outbound *)nk_arena_calloc(a, sizeof(nk_outbound));
+    if (!p->outbounds)
+        return NULL;
+    nk_outbound *ob = &p->outbounds[0];
+    ob->tag = nk_arena_strdup(a, "wireguard");
+    ob->network = NK_NET_WG;
+    ob->security = NK_SEC_NONE;
+
+    char *copy = nk_arena_strndup(a, data, len);
+    if (!copy)
+        return NULL;
+    int sec = 0; /* 1=Interface, 2=Peer */
+    char *line = copy;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl)
+            *nl = '\0';
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ' || line[l - 1] == '\t'))
+            line[--l] = '\0';
+        char *s = line;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        if (*s == '#' || *s == ';' || *s == '\0') {
+            line = nl ? nl + 1 : NULL;
+            continue;
+        }
+        if (*s == '[') {
+            if (!strncasecmp(s, "[Interface]", 11))
+                sec = 1;
+            else if (!strncasecmp(s, "[Peer]", 6))
+                sec = 2;
+            else
+                sec = 0;
+            line = nl ? nl + 1 : NULL;
+            continue;
+        }
+        char *eq = strchr(s, '=');
+        if (eq) {
+            char *kend = eq;
+            while (kend > s && (kend[-1] == ' ' || kend[-1] == '\t'))
+                kend--;
+            *kend = '\0';
+            char *val = eq + 1;
+            while (*val == ' ' || *val == '\t')
+                val++;
+            if (sec == 1) {
+                if (!strcasecmp(s, "PrivateKey")) ob->wg_privkey = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "MTU")) ob->wg_mtu = atoi(val);
+                else if (!strcasecmp(s, "Address")) {
+                    char *c = val;
+                    while (c && *c) {
+                        char *cm = strchr(c, ',');
+                        if (cm) *cm = '\0';
+                        while (*c == ' ' || *c == '\t') c++;
+                        assign_wg_addr(a, ob, c);
+                        c = cm ? cm + 1 : NULL;
+                    }
+                } else if (!strcasecmp(s, "DNS")) {
+                    char *cm = strchr(val, ',');
+                    if (cm) *cm = '\0';
+                    ob->wg_dns = nk_arena_strdup(a, val);
+                } else if (!strcasecmp(s, "Jc")) ob->awg.jc = atoi(val);
+                else if (!strcasecmp(s, "Jmin")) ob->awg.jmin = atoi(val);
+                else if (!strcasecmp(s, "Jmax")) ob->awg.jmax = atoi(val);
+                else if (!strcasecmp(s, "S1")) ob->awg.s1 = atoi(val);
+                else if (!strcasecmp(s, "S2")) ob->awg.s2 = atoi(val);
+                else if (!strcasecmp(s, "S3")) ob->awg.s3 = atoi(val);
+                else if (!strcasecmp(s, "S4")) ob->awg.s4 = atoi(val);
+                else if (!strcasecmp(s, "H1")) parse_u32_range_str(val, &ob->awg.h1);
+                else if (!strcasecmp(s, "H2")) parse_u32_range_str(val, &ob->awg.h2);
+                else if (!strcasecmp(s, "H3")) parse_u32_range_str(val, &ob->awg.h3);
+                else if (!strcasecmp(s, "H4")) parse_u32_range_str(val, &ob->awg.h4);
+                else if (!strcasecmp(s, "I1")) ob->awg.i_spec[0] = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "I2")) ob->awg.i_spec[1] = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "I3")) ob->awg.i_spec[2] = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "I4")) ob->awg.i_spec[3] = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "I5")) ob->awg.i_spec[4] = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "HeaderProtectionKey"))
+                    ob->awg.header_protection_key = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "Reserved")) {
+                    int r0 = 0, r1 = 0, r2 = 0;
+                    if (sscanf(val, "%d,%d,%d", &r0, &r1, &r2) == 3) {
+                        ob->wg_reserved[0] = (uint8_t)r0;
+                        ob->wg_reserved[1] = (uint8_t)r1;
+                        ob->wg_reserved[2] = (uint8_t)r2;
+                        ob->wg_has_reserved = 1;
+                    }
+                }
+            } else if (sec == 2) {
+                if (!strcasecmp(s, "PublicKey")) ob->wg_pubkey = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "PresharedKey")) ob->wg_psk = nk_arena_strdup(a, val);
+                else if (!strcasecmp(s, "PersistentKeepalive")) ob->wg_keepalive = atoi(val);
+                else if (!strcasecmp(s, "Endpoint")) {
+                    char h[256];
+                    int port = 51820;
+                    if (nk_parse_hostport(val, h, &port, 51820) == 0) {
+                        ob->addr = nk_arena_strdup(a, h);
+                        ob->port = port;
+                    }
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    if (!ob->addr || !*ob->addr || !ob->wg_privkey || !ob->wg_pubkey) {
+        nk_err_set(err, "wireguard .conf missing PrivateKey, PublicKey, or Endpoint");
+        return NULL;
+    }
+    p->nout = 1;
+    p->remark = nk_arena_strdup(a, "wireguard");
+    return cfg;
+}
+
 nk_config *nk_config_load_string(const char *data, size_t len, nk_error *err)
 {
     if (!data) {
@@ -1627,7 +2145,9 @@ nk_config *nk_config_load_string(const char *data, size_t len, nk_error *err)
     }
     nk_config *cfg = NULL;
 
-    if (looks_json(data, len)) {
+    if (looks_wg_ini(data, len)) {
+        cfg = load_wg_ini(a, data, len, err);
+    } else if (looks_json(data, len)) {
         cfg = load_json(a, data, len, err);
     } else if (looks_links(data, len)) {
         cfg = load_links(a, data, len, err);
@@ -1635,7 +2155,9 @@ nk_config *nk_config_load_string(const char *data, size_t len, nk_error *err)
         char *dec = NULL;
         size_t dlen = 0;
         if (nk_base64_decode(a, data, len, &dec, &dlen) == 0) {
-            if (looks_json(dec, dlen))
+            if (looks_wg_ini(dec, dlen))
+                cfg = load_wg_ini(a, dec, dlen, err);
+            else if (looks_json(dec, dlen))
                 cfg = load_json(a, dec, dlen, err);
             else if (looks_links(dec, dlen))
                 cfg = load_links(a, dec, dlen, err);

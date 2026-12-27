@@ -2,6 +2,8 @@
 #include "nk_internal.h"
 
 #include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -624,8 +626,15 @@ ssize_t nk_udpmask_decode(nk_udpmask *m, const uint8_t *in, size_t inlen, uint8_
 }
 
 /* ================================================================== */
-/* TCP fragment finalmask (matches Xray-core finalmask/fragment)       */
+/* SNI-aware TLS fragmentation (sing-box tlsfragment) + Xray fragment */
 /* ================================================================== */
+
+static uint64_t frag_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 static ssize_t send_raw_all(int fd, const uint8_t *p, size_t len)
 {
@@ -644,12 +653,278 @@ static ssize_t send_raw_all(int fd, const uint8_t *p, size_t len)
     return (ssize_t)off;
 }
 
+/* Locate the SNI hostname byte range inside a single TLS ClientHello record.
+ * Matches sing-box common/tlsfragment/index.go. Returns 1 if found, 0 otherwise. */
+int nk_tls_find_sni(const uint8_t *buf, size_t len, size_t *sni_off, size_t *sni_len)
+{
+    if (!buf || len < 5 || buf[0] != 22)
+        return 0;
+    size_t rec_len = ((size_t)buf[3] << 8) | buf[4];
+    if (len < 5 + rec_len)
+        return 0;
+    const uint8_t *hs = buf + 5;
+    size_t hlen = rec_len;
+    if (hlen < 6 + 32 + 1 || hs[0] != 1)
+        return 0;
+    uint32_t msg_len = ((uint32_t)hs[1] << 16) | ((uint32_t)hs[2] << 8) | hs[3];
+    if (hlen - 4 != (size_t)msg_len)
+        return 0;
+    uint16_t ver = (uint16_t)(((uint16_t)hs[4] << 8) | hs[5]);
+    if ((ver & 0xFFFCu) != 0x0300u && ver != 0x0304u)
+        return 0;
+    size_t o = 38;
+    size_t sid_len = hs[o++];
+    if (o + sid_len + 2 > hlen)
+        return 0;
+    o += sid_len;
+    size_t cs_len = ((size_t)hs[o] << 8) | hs[o + 1];
+    o += 2;
+    if (o + cs_len + 1 > hlen)
+        return 0;
+    o += cs_len;
+    size_t cm_len = hs[o++];
+    if (o + cm_len + 2 > hlen)
+        return 0;
+    o += cm_len;
+    size_t exts_len = ((size_t)hs[o] << 8) | hs[o + 1];
+    o += 2;
+    if (o + exts_len > hlen)
+        return 0;
+    size_t end = o + exts_len;
+    while (o + 4 <= end) {
+        uint16_t etype = (uint16_t)(((uint16_t)hs[o] << 8) | hs[o + 1]);
+        size_t elen = ((size_t)hs[o + 2] << 8) | hs[o + 3];
+        o += 4;
+        if (o + elen > end)
+            return 0;
+        if (etype == 0) {
+            if (elen < 5)
+                return 0;
+            if (hs[o + 2] != 0)
+                return 0;
+            size_t nlen = ((size_t)hs[o + 3] << 8) | hs[o + 4];
+            if (nlen == 0 || 5 + nlen > elen)
+                return 0;
+            if (sni_off)
+                *sni_off = 5 + o + 5;
+            if (sni_len)
+                *sni_len = nlen;
+            return 1;
+        }
+        o += elen;
+    }
+    return 0;
+}
+
+static int is_dummy_ccs(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 6 || buf[0] != 20)
+        return 0;
+    uint16_t ver = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+    if ((ver & 0xFFFCu) != 0x0300u && ver != 0x0304u)
+        return 0;
+    return buf[3] == 0x00 && buf[4] == 0x01 && buf[5] == 0x01;
+}
+
+static int write_and_wait_ack(int fd, const uint8_t *data, size_t len, int fallback_ms)
+{
+    if (send_raw_all(fd, data, len) < 0)
+        return -1;
+    if (fallback_ms <= 0)
+        fallback_ms = 500;
+#if defined(__linux__) && defined(TCP_INFO)
+    uint64_t start = frag_mono_ms();
+    uint64_t deadline = start + (uint64_t)fallback_ms + 2000ULL;
+    for (;;) {
+        struct tcp_info ti;
+        socklen_t tilen = sizeof(ti);
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) != 0) {
+            sleep_ms_capped(fallback_ms);
+            return 0;
+        }
+        if (ti.tcpi_unacked == 0) {
+            if (frag_mono_ms() - start <= 20ULL)
+                sleep_ms_capped(fallback_ms);
+            return 0;
+        }
+        if (frag_mono_ms() >= deadline)
+            return 0;
+        sleep_ms_capped(10);
+    }
+#else
+    sleep_ms_capped(fallback_ms);
+    return 0;
+#endif
+}
+
+static ssize_t sni_frag_write_hello(int fd, const nk_tcp_frag_spec *spec, const uint8_t *buf,
+                                    size_t len, size_t prefix_len, size_t sni_off, size_t sni_len)
+{
+    const uint8_t *hello = buf + prefix_len;
+    size_t hlen = len - prefix_len;
+    size_t rec_len = 5u + (((size_t)hello[3] << 8) | hello[4]);
+    if (rec_len > hlen || sni_off < 5 || sni_off + sni_len > rec_len)
+        return send_raw_all(fd, buf, len);
+
+    int orig_nodelay = 0;
+    socklen_t optlen = sizeof(orig_nodelay);
+    int had_nodelay = (getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &orig_nodelay, &optlen) == 0);
+    if (spec->sni_split_packet) {
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+
+    /* Split SNI into dot-separated labels; pick a split point inside each
+     * non-TLD label (and always at least one split inside the SNI). */
+    size_t label_off[32], label_len[32];
+    size_t nlabels = 0;
+    size_t cur = 0;
+    while (cur < sni_len && nlabels < 32) {
+        size_t next = cur;
+        while (next < sni_len && hello[sni_off + next] != '.')
+            next++;
+        label_off[nlabels] = sni_off + cur;
+        label_len[nlabels] = next - cur;
+        nlabels++;
+        cur = next < sni_len ? next + 1 : sni_len;
+    }
+    size_t split_labels = nlabels > 1 ? nlabels - 1 : nlabels;
+    /* Skip common 2-level ccTLD second label (e.g. co.uk, com.au, org.ru) if 3+ labels */
+    if (nlabels >= 3 && label_len[nlabels - 1] == 2 && label_len[nlabels - 2] <= 3)
+        split_labels = nlabels - 2;
+
+    size_t splits[32];
+    size_t nsplits = 0;
+    for (size_t i = 0; i < split_labels && nsplits < 32; i++) {
+        if (label_len[i] == 0)
+            continue;
+        size_t pos = label_off[i];
+        if (label_len[i] > 1)
+            pos += (size_t)nk_range_rand(1, (int)label_len[i] - 1);
+        else if (pos == 5)
+            pos = 6;
+        if (pos > 5 && pos < rec_len && (nsplits == 0 || pos > splits[nsplits - 1]))
+            splits[nsplits++] = pos;
+    }
+    if (nsplits == 0 && sni_len > 1)
+        splits[nsplits++] = sni_off + (sni_len / 2);
+    if (nsplits == 0)
+        return send_raw_all(fd, buf, len);
+
+    int fallback_ms = spec->fallback_delay_ms > 0 ? spec->fallback_delay_ms : 500;
+    const uint8_t *trailing = hello + rec_len;
+    size_t trailing_len = hlen - rec_len;
+    ssize_t rc = (ssize_t)len;
+
+    if (spec->sni_split_record) {
+        size_t out_cap = len + (nsplits + 1) * 5 + 16;
+        uint8_t *out = (uint8_t *)malloc(out_cap);
+        if (!out)
+            return send_raw_all(fd, buf, len);
+        size_t o = 0;
+        if (!spec->sni_split_packet && prefix_len > 0) {
+            memcpy(out + o, buf, prefix_len);
+            o += prefix_len;
+        }
+        for (size_t i = 0; i <= nsplits; i++) {
+            size_t seg_start = (i == 0) ? 5 : splits[i - 1];
+            size_t seg_end = (i == nsplits) ? rec_len : splits[i];
+            size_t seg_len = seg_end - seg_start;
+            if (spec->sni_split_packet) {
+                o = 0;
+                if (i == 0 && prefix_len > 0) {
+                    memcpy(out + o, buf, prefix_len);
+                    o += prefix_len;
+                }
+            }
+            out[o++] = hello[0];
+            out[o++] = hello[1];
+            out[o++] = hello[2];
+            out[o++] = (uint8_t)(seg_len >> 8);
+            out[o++] = (uint8_t)(seg_len & 0xff);
+            memcpy(out + o, hello + seg_start, seg_len);
+            o += seg_len;
+            if (i == nsplits && trailing_len > 0) {
+                memcpy(out + o, trailing, trailing_len);
+                o += trailing_len;
+            }
+            if (spec->sni_split_packet) {
+                int wr = (i < nsplits) ? write_and_wait_ack(fd, out, o, fallback_ms)
+                                       : (send_raw_all(fd, out, o) < 0 ? -1 : 0);
+                if (wr < 0) {
+                    rc = -1;
+                    break;
+                }
+            }
+        }
+        if (rc >= 0 && !spec->sni_split_packet) {
+            if (send_raw_all(fd, out, o) < 0)
+                rc = -1;
+        }
+        free(out);
+    } else {
+        /* TCP packet fragmentation only */
+        for (size_t i = 0; i <= nsplits; i++) {
+            const uint8_t *seg_p;
+            size_t seg_len;
+            if (i == 0) {
+                seg_p = buf;
+                seg_len = prefix_len + splits[0];
+            } else if (i == nsplits) {
+                seg_p = buf + prefix_len + splits[i - 1];
+                seg_len = len - (prefix_len + splits[i - 1]);
+            } else {
+                seg_p = hello + splits[i - 1];
+                seg_len = splits[i] - splits[i - 1];
+            }
+            int wr = (i < nsplits) ? write_and_wait_ack(fd, seg_p, seg_len, fallback_ms)
+                                   : (send_raw_all(fd, seg_p, seg_len) < 0 ? -1 : 0);
+            if (wr < 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+
+    if (spec->sni_split_packet && had_nodelay && !orig_nodelay) {
+        int zero = 0;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &zero, sizeof(zero));
+    }
+    return rc;
+}
+
 ssize_t nk_tcp_frag_write(int fd, nk_tcp_frag_state *st, const nk_tcp_frag_spec *spec,
                           const void *buf, size_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
-    if (!spec || !spec->enabled || !st)
+    if (!spec || !spec->enabled || !st || len == 0)
         return send_raw_all(fd, p, len);
+
+    if (spec->sni_split_packet || spec->sni_split_record) {
+        if (st->handshake_done)
+            return send_raw_all(fd, p, len);
+        size_t prefix_len = 0;
+        if (!st->first_ch_written) {
+            size_t soff = 0, slen = 0;
+            if (!nk_tls_find_sni(p, len, &soff, &slen)) {
+                st->handshake_done = 1;
+                return send_raw_all(fd, p, len);
+            }
+            st->first_ch_written = 1;
+            return sni_frag_write_hello(fd, spec, p, len, 0, soff, slen);
+        }
+        if (!st->dummy_ccs_written && is_dummy_ccs(p, len)) {
+            st->dummy_ccs_written = 1;
+            if (len == 6)
+                return send_raw_all(fd, p, len);
+            prefix_len = 6;
+        }
+        st->handshake_done = 1;
+        size_t soff = 0, slen = 0;
+        if (!nk_tls_find_sni(p + prefix_len, len - prefix_len, &soff, &slen))
+            return send_raw_all(fd, p, len);
+        return sni_frag_write_hello(fd, spec, p, len, prefix_len, soff, slen);
+    }
 
     st->writes++;
     int len_min = spec->len_from > 0 ? spec->len_from : 10;
