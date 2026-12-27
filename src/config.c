@@ -337,8 +337,6 @@ static void outbound_defaults(nk_outbound *ob)
 {
     if (!ob->xp_path)
         ob->xp_path = (char *)"/";
-    if (!ob->sc_max_post)
-        ob->sc_max_post = 1000000;
     if (!ob->sc_min_ms)
         ob->sc_min_ms = 30;
     if (!ob->pad_from && !ob->pad_to) {

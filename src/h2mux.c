@@ -58,6 +58,7 @@ struct nk_h2mux_stream {
     int32_t peer_stream_window;
     uint32_t recv_stream_unacked;
     int headers_done;
+    int status;
     int remote_eof;
     int reset;
     int aborted;
@@ -537,11 +538,18 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
         {
             nk_h2mux_stream *s = find_stream_locked(c, sid);
             if (s) {
+                if (type == H2_FRAME_HEADERS && !s->headers_done) {
+                    s->status = nk_h2_indexed_status(frame, len, flags);
+                    if (s->status >= 300) {
+                        s->aborted = 1;
+                        pthread_cond_broadcast(&c->tx_cond);
+                    }
+                }
                 if (type == H2_FRAME_HEADERS && (flags & H2_FLAG_END_STREAM))
                     s->remote_eof = 1;
                 if (flags & H2_FLAG_END_HEADERS)
                     s->headers_done = 1;
-                if (s->headers_done || s->remote_eof)
+                if (s->headers_done || s->remote_eof || s->aborted)
                     pthread_cond_signal(&s->rx_cond);
             }
         }
@@ -1238,7 +1246,12 @@ int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
         pthread_cond_wait(&s->rx_cond, &c->state_lock);
     int ok = s->headers_done && !s->aborted;
     int eof_ok = s->remote_eof && !s->aborted && !s->reset;
+    int status = s->status;
     pthread_mutex_unlock(&c->state_lock);
+    if (status >= 300) {
+        snprintf(err, errlen, "h2mux: HTTP %d", status);
+        return -1;
+    }
     if (!ok && !eof_ok) {
         snprintf(err, errlen, "h2mux: stream reset before response");
         return -1;
@@ -1523,7 +1536,7 @@ static short pump_interest(nk_h2mux_stream *s)
 {
     h2mux_conn *c = s->conn;
     pthread_mutex_lock(&c->state_lock);
-    int end = c->dead || s->reset || s->remote_eof;
+    int end = c->dead || s->reset || s->remote_eof || s->aborted;
     int read_ready = (s->headers_done || s->remote_eof) && s->rx_len;
     int credit = c->peer_conn_window > 0 && s->peer_stream_window > 0;
     pthread_mutex_unlock(&c->state_lock);

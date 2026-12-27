@@ -9,8 +9,54 @@ static int failures;
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
+/* Measure the value as Xray does, independently of the generator's table. */
+static size_t tokenish_bytes(const char *token)
+{
+    size_t bits = 0;
+    for (; *token && *token != ' ' && *token != '\r'; token++) {
+        char ch = *token;
+        CHECK((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'));
+        bits += strchr("012aceiost", ch) ? 5 : strchr("3456789bdfghlmnpruA", ch) ? 6
+                                             : strchr("XZ", ch) ? 8 : 7;
+    }
+    return (bits + 7) / 8;
+}
+
+static void check_packet_up(void)
+{
+    nk_outbound ob = {0};
+    ob.addr = "example.com";
+    ob.xp_mode = "packet-up";
+    ob.up_method = "GET";
+    ob.up_placement = "header";
+    ob.pad_method = "tokenish";
+    ob.pad_obfs = 1;
+    nk_xhttp_opts o;
+    nk_xhttp_resolve(&ob, &o);
+    CHECK(o.post_size == 4096);
+    ob.sc_max_post = 24576;
+    ob.up_chunk = 4096;
+    nk_xhttp_resolve(&ob, &o);
+    CHECK(o.post_size == 24576);
+    ob.sc_max_post = 1024;
+    nk_xhttp_resolve(&ob, &o);
+    CHECK(o.post_size == 1024);
+
+    const int targets[] = {1, 100, 1000, 2047};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        o.pad_from = o.pad_to = targets[i];
+        char head[4096] = {0}, err[128];
+        size_t len = 0;
+        CHECK(nk_xhttp_build_stream_one_head(&ob, &o, o.host, head, sizeof(head), &len,
+                                            err, sizeof(err)) == 0);
+        const char *value = strstr(head, "?x_padding=");
+        CHECK(value && tokenish_bytes(value + strlen("?x_padding=")) == (size_t)targets[i]);
+    }
+}
+
 int main(void)
 {
+    check_packet_up();
     const char *json =
         "[{\"remarks\":\"test profile\","
         "\"inbounds\":[{\"port\":10808,\"listen\":\"127.0.0.1\",\"protocol\":\"socks\"},"
@@ -193,6 +239,7 @@ int main(void)
                                              herr, sizeof(herr)) == 0);
         headbuf[hlen < sizeof(headbuf) ? hlen : sizeof(headbuf) - 1] = '\0';
         CHECK(strncmp(headbuf, "PUT /api/v1/?_dc=", 17) == 0);
+        CHECK(tokenish_bytes(headbuf + 17) == 16);
         CHECK(strstr(headbuf, "XXXXXXXXXXXXXXXX") == NULL);
         CHECK(strstr(headbuf, "X-Outer: one\r\n") != NULL);
         CHECK(strstr(headbuf, "X-Inner: two\r\n") != NULL);

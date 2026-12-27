@@ -305,6 +305,9 @@ static void test_window_credit_and_goaway(void)
     expect_preface(peer2);
     read_frame(peer2, &type, &flags, &sid, buf, sizeof(buf));
     REQUIRE(type == 1 && sid == 1);
+    write_frame(peer2, 1, 0x5, 1, "\x8c", 1);
+    REQUIRE(nk_h2mux_wait_headers(s_new, err, sizeof(err)) < 0);
+    REQUIRE(strstr(err, "HTTP 400") != NULL);
 
     nk_h2mux_close(s5);
     nk_h2mux_close(s_new);

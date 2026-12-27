@@ -110,7 +110,14 @@ void nk_xhttp_resolve(const nk_outbound *ob, nk_xhttp_opts *o)
     int max_post = ob->sc_max_post > 0 ? ob->sc_max_post : 1000000;
     if (o->data_in_header || o->data_in_cookie || o->data_in_query) {
         int chunk = ob->up_chunk > 0 ? ob->up_chunk : (o->data_in_query ? 2048 : 4096);
-        o->post_size = max_post < chunk ? max_post : chunk;
+        /* uplinkChunkSize limits each encoded field, scMaxEachPostBytes
+         * limits the raw packet. Batch up to eight base64 fields (32 KiB)
+         * when the profile supplies a packet limit. Otherwise retain the
+         * small default for intermediaries with tight header budgets. */
+        int batch = chunk;
+        if (o->data_in_header && o->mode == NK_MODE_PACKET_UP && ob->sc_max_post > 0)
+            batch = (chunk < 4096 ? chunk : 4096) * 6;
+        o->post_size = max_post < batch ? max_post : batch;
         if (o->post_size > 65536)
             o->post_size = 65536;
     } else if (o->mode == NK_MODE_STREAM_ONE || o->mode == NK_MODE_STREAM_UP) {
@@ -249,15 +256,45 @@ static void cookie_add(cookie_jar *j, const char *fmt, ...)
     j->len += (size_t)n;
 }
 
-static void make_padding_opts(const nk_xhttp_opts *o, char *out, size_t cap)
+/* Xray measures tokenish padding in HPACK Huffman bytes, even when the
+ * HTTP client sends literal strings. Base62 codes occupy 5..8 bits each
+ * (RFC 7541 Appendix B). Keep the existing 2047-byte target limit. */
+#define XHTTP_PAD_MAX 2047
+#define XHTTP_PAD_CAP (XHTTP_PAD_MAX * 8 / 5 + 1)
+
+static void make_padding_opts(const nk_xhttp_opts *o, char out[XHTTP_PAD_CAP])
 {
     int n = nk_range_rand(o->pad_from, o->pad_to);
     if (n < 0)
         n = 0;
-    if ((size_t)n + 1 > cap)
-        n = (int)cap - 1;
-    if (o->pad_method && (!strcasecmp(o->pad_method, "tokenish") ||
-                          !strcasecmp(o->pad_method, "random"))) {
+    if (n > XHTTP_PAD_MAX)
+        n = XHTTP_PAD_MAX;
+    if (o->pad_method && !strcasecmp(o->pad_method, "tokenish")) {
+        static const char alpha[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        static const char widths[] = "5556666666" "67777777777777777777777878"
+                                     "56565666577666567655677777";
+        unsigned char rnd[256];
+        int pos = 0, bits = 0;
+        /* Stop as soon as ceil(bits / 8) == n. No symbol can skip a byte. */
+        while (bits + 7 < n * 8) {
+            size_t chunk = (size_t)(n * 8 - bits + 4) / 5;
+            if (chunk > sizeof(rnd))
+                chunk = sizeof(rnd);
+            if (nk_rand_bytes(rnd, chunk) != 0) {
+                memset(out, 'X', (size_t)n);
+                out[n] = '\0';
+                return;
+            }
+            for (size_t i = 0; i < chunk && bits + 7 < n * 8; i++) {
+                unsigned idx = rnd[i] % (sizeof(alpha) - 1);
+                out[pos++] = alpha[idx];
+                bits += widths[idx] - '0';
+            }
+        }
+        out[pos] = '\0';
+        return;
+    }
+    if (o->pad_method && !strcasecmp(o->pad_method, "random")) {
         static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyz";
         unsigned char rnd[256];
         size_t pos = 0;
@@ -265,7 +302,10 @@ static void make_padding_opts(const nk_xhttp_opts *o, char *out, size_t cap)
             size_t chunk = (size_t)n - pos;
             if (chunk > sizeof(rnd))
                 chunk = sizeof(rnd);
-            nk_rand_bytes(rnd, chunk);
+            if (nk_rand_bytes(rnd, chunk) != 0) {
+                memset(out + pos, 'X', (size_t)n - pos);
+                break;
+            }
             for (size_t i = 0; i < chunk; i++)
                 out[pos++] = alpha[rnd[i] % 36u];
         }
@@ -309,8 +349,8 @@ static int add_query_padding_opts(const nk_xhttp_opts *o, char *path, size_t pat
 {
     if (!o->pad_obfs || strcmp(o->pad_placement, "query"))
         return 0;
-    char pad[2048];
-    make_padding_opts(o, pad, sizeof(pad));
+    char pad[XHTTP_PAD_CAP];
+    make_padding_opts(o, pad);
     size_t n = strlen(path);
     return path_append(path, pathcap, &n, "%s%s=%s", strchr(path, '?') ? "&" : "?", o->pad_key, pad);
 }
@@ -320,8 +360,8 @@ static void add_header_padding_opts(const nk_xhttp_opts *o, const char *host, nk
 {
     if (o->pad_obfs && !strcmp(o->pad_placement, "query"))
         return;
-    char pad[2048];
-    make_padding_opts(o, pad, sizeof(pad));
+    char pad[XHTTP_PAD_CAP];
+    make_padding_opts(o, pad);
     if (!o->pad_obfs) {
         const char *base = o->path && *o->path ? o->path : "/";
         head_add(c, "Referer: %s://%s%s%sx_padding=%s\r\n", scheme, host, base,
@@ -609,6 +649,19 @@ int nk_xhttp_build_stream_one_head(const nk_outbound *ob, const nk_xhttp_opts *o
     return 0;
 }
 
+/* Each download connection sends exactly one set of request headers. */
+static int send_download_head(nk_hconn *c, int has_body, char *err, size_t errlen)
+{
+    int rc = nk_hconn_send_head(c, c->head, c->head_len, has_body, err, errlen);
+    free(c->head);
+    c->head = NULL;
+    c->head_cap = c->head_len = 0;
+    free(c->h2_hpack);
+    c->h2_hpack = NULL;
+    c->h2_hpack_cap = 0;
+    return rc;
+}
+
 /* Xray's stream-one carries both directions in the same HTTP/2 request.
  * The stream has neither a session ID nor a per-packet sequence number. */
 static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
@@ -621,14 +674,7 @@ static int open_stream_one(nk_xhttp *x, char *err, size_t errlen)
     if (nk_xhttp_build_stream_one_head(x->ob, &x->o, x->host, c->head, c->head_cap, &c->head_len,
                                        err, errlen) != 0)
         return -1;
-    int rc = nk_hconn_send_head(c, c->head, c->head_len, 1, err, errlen);
-    /* There will be no further request headers for this connection. */
-    free(c->head);
-    c->head = NULL;
-    free(c->h2_hpack);
-    c->h2_hpack = NULL;
-    c->h2_hpack_cap = 0;
-    return rc;
+    return send_download_head(c, 1, err, errlen);
 }
 
 int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
@@ -692,7 +738,7 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
     }
     /* A CDN can buffer the response headers until the first uplink packet.
      * The TUN and UDP loops need to be free to send that packet. */
-    return nk_hconn_send_head(&x->down, x->down.head, x->down.head_len, 0, err, errlen);
+    return send_download_head(&x->down, 0, err, errlen);
 }
 
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
@@ -828,13 +874,22 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         x->up_open = 1;
         x->up.label = "up";
     }
-    if (!x->up.head) {
-        x->up.head = (char *)malloc(x->head_cap);
-        if (!x->up.head) {
+    /* Only bulk uploads need the full header buffer. */
+    size_t cap = x->head_cap;
+    if (x->o.data_in_header && len < (size_t)x->o.post_size) {
+        size_t payload = len < 4096 ? 4096 : len;
+        size_t need = (payload / 3 + 1) * 4 + 8192;
+        if (need < cap)
+            cap = need;
+    }
+    if (x->up.head_cap < cap) {
+        char *head = realloc(x->up.head, cap);
+        if (!head) {
             snprintf(err, errlen, "out of memory");
             return -1;
         }
-        x->up.head_cap = x->head_cap;
+        x->up.head = head;
+        x->up.head_cap = cap;
     }
 
     int non_body = x->o.data_in_header || x->o.data_in_cookie || x->o.data_in_query;
@@ -959,11 +1014,11 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
     int status = nk_hconn_read_response(&x->up, err, errlen);
     if (status < 0)
         goto fail;
-    int drain_rc = nk_hconn_drain(&x->up);
     if (status < 200 || status >= 300) {
         snprintf(err, errlen, "upload request: HTTP %d", status);
         goto fail;
     }
+    int drain_rc = nk_hconn_drain(&x->up);
     if (drain_rc != 0 || x->up.conn_close) {
         pthread_mutex_lock(&x->abort_lock);
         nk_hconn_close(&x->up);

@@ -8,9 +8,7 @@
 #include <sys/socket.h>
 #include <time.h>
 
-/* HTTP/2 framing, flow control and a write-only HPACK encoder.
- * We never decode HPACK: response header blocks are skipped, status is not
- * exposed. Only DATA/END_STREAM/RST_STREAM/WINDOW_UPDATE matter to us. */
+/* HTTP/2 framing, flow control, HPACK request encoding and indexed status. */
 
 #define H2_FRAME_DATA 0x0
 #define H2_FRAME_HEADERS 0x1
@@ -275,6 +273,33 @@ static int maybe_send_window_updates_locked(nk_hconn *c)
     return 0;
 }
 
+/* A response starts with :status. Recognize HPACK static table entries
+ * 8..14 without allocating a dynamic table. Return 0 for other encodings
+ * or a prefix split across frames, preserving the old pass-through path. */
+int nk_h2_indexed_status(const uint8_t *frame, size_t len, uint8_t flags)
+{
+    static const int statuses[] = { 200, 204, 206, 304, 400, 404, 500 };
+    size_t off = 0;
+    if (flags & H2_FLAG_PADDED) {
+        if (!len || frame[0] >= len)
+            return 0;
+        len -= frame[0];
+        off++;
+    }
+    if (flags & H2_FLAG_PRIORITY)
+        off += 5;
+    /* A table size update has a 5-bit prefix integer (RFC 7541 §6.3). */
+    while (off < len && (frame[off] & 0xe0) == 0x20) {
+        if ((frame[off++] & 0x1f) == 0x1f) {
+            while (off < len && (frame[off++] & 0x80))
+                ;
+        }
+    }
+    if (off >= len || frame[off] < 0x88 || frame[off] > 0x8e)
+        return 0;
+    return statuses[frame[off] - 0x88];
+}
+
 /* Handles one frame. Returns -1 on a fatal connection/stream error. */
 static int process_frame(nk_hconn *c, int *have_data)
 {
@@ -347,6 +372,8 @@ static int process_frame(nk_hconn *c, int *have_data)
         break;
     case H2_FRAME_HEADERS:
         if (c->h2_frame_sid == c->h2_stream) {
+            if (!c->h2_headers_done)
+                c->status = nk_h2_indexed_status(c->h2_frame, c->h2_frame_len, c->h2_frame_flags);
             if (c->h2_frame_flags & H2_FLAG_END_HEADERS)
                 c->h2_headers_done = 1;
             if (c->h2_frame_flags & H2_FLAG_END_STREAM)
@@ -653,6 +680,7 @@ int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, cha
     c->h2_stream = c->h2_next_stream;
     c->h2_next_stream += 2;
     c->h2_peer_stream_window = c->h2_init_window;
+    c->status = 0;
     c->h2_headers_done = 0;
     c->h2_stream_done = 0;
     c->h2_frame_len = 0;
@@ -780,8 +808,7 @@ int nk_h2_read_response(nk_hconn *c, char *err, size_t errlen)
             return -1;
         }
     }
-    c->status = 200;
-    return 200;
+    return c->status ? c->status : 200;
 }
 
 ssize_t nk_h2_read_body(nk_hconn *c, void *buf, size_t len)

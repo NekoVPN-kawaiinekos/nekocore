@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Loopback-only TUN supervisor and packet-up regression test (Linux)."""
 import array
+import base64
 import json
 import queue
 import socket
@@ -30,6 +31,17 @@ class PacketUp(BaseHTTPRequestHandler):
             self.wfile.write(b"test-subscription")
             return
         assert self.headers["Host"] == self.server.host
+        if "X-Data-0" in self.headers:
+            parts = []
+            while (part := self.headers.get(f"X-Data-{len(parts)}")) is not None:
+                assert 0 < len(part) <= 256
+                parts.append(part)
+            body = base64.urlsafe_b64decode("".join(parts) + "===")
+            assert 0 < len(body) <= 1024
+            if len(body) == 1024:
+                self.server.full_packet = True
+            self.accept_upload(body)
+            return
         session = self.path.split("/")[-1]
         uploads = self.server.uploads.setdefault(session, queue.Queue())
         first = uploads.get(timeout=5)
@@ -56,9 +68,12 @@ class PacketUp(BaseHTTPRequestHandler):
             self.connection.recv(1)
 
     def do_POST(self):
-        session, seq = self.path.split("/")[-2:]
         body = self.rfile.read(int(self.headers["Content-Length"]))
         assert 0 < len(body) <= 512
+        self.accept_upload(body)
+
+    def accept_upload(self, body):
+        session, seq = self.path.split("/")[-2:]
         assert int(seq) == self.server.sequence.get(session, 0)
         self.server.sequence[session] = int(seq) + 1
         self.server.uploads.setdefault(session, queue.Queue()).put(body)
@@ -330,6 +345,15 @@ def main(core):
             check(core, profile, busy=True)
         check(core, profile, protect=True)
         check(core, profile)
+        # A 1290-byte DNS datagram must span packets, each split into
+        # numbered base64 headers. The per-field limit is not a POST limit.
+        server.full_packet = False
+        profile["outbounds"][0]["streamSettings"]["xhttpSettings"].update(
+            uplinkHTTPMethod="GET", uplinkDataPlacement="header",
+            scMaxEachPostBytes=1024, uplinkChunkSize=256,
+            xPaddingObfsMode=True, xPaddingBytes="100-100", xPaddingMethod="tokenish")
+        check(core, profile)
+        assert server.full_packet
         server.shutdown()
     print("tun_integration ok")
 

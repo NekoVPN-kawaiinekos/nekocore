@@ -36,6 +36,32 @@ static void check_frame(int fd, int type, int flags, int stream, const char *dat
     REQUIRE(!nk_read_full(fd, payload, size) && !memcmp(payload, data, size));
 }
 
+static void response_status(void)
+{
+    int pair[2];
+    REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    nk_hconn c = {0};
+    c.fd = pair[0];
+    char err[128];
+    REQUIRE(!nk_h2_init(&c, err, sizeof(err)));
+    const char request[] = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    const unsigned char replies[] = {
+        /* PADDED + PRIORITY, table size update, indexed :status 400. */
+        0,0,11, 1,0x2d, 0,0,0,1, 1, 0,0,0,0,0, 0x3f,0xe1,0x1f, 0x8c, 0,
+        /* A new stream on the same connection must not inherit the error. */
+        0,0,1, 1,5, 0,0,0,3, 0x88
+    };
+    REQUIRE(!nk_write_all(pair[1], replies, sizeof(replies)));
+    REQUIRE(!nk_h2_send_head(&c, request, strlen(request), 0, err, sizeof(err)));
+    REQUIRE(nk_h2_read_response(&c, err, sizeof(err)) == 400);
+    REQUIRE(!nk_h2_send_head(&c, request, strlen(request), 0, err, sizeof(err)));
+    REQUIRE(nk_h2_read_response(&c, err, sizeof(err)) == 200);
+    REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x01\x8c", 2, 8));
+    REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x3f\x8c", 2, 0));
+    nk_hconn_close(&c);
+    close(pair[1]);
+}
+
 static void duplex(int reset)
 {
     session s = {0};
@@ -91,6 +117,7 @@ static void duplex(int reset)
 int main(void)
 {
     alarm(12);
+    response_status();
     duplex(0);
     duplex(1);
     puts("test_h2 ok");

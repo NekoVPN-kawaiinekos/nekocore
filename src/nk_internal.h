@@ -285,6 +285,7 @@ int nk_hconn_drain(nk_hconn *c);
 
 /* HTTP/2 internals (h2.c) */
 int nk_h2_init(nk_hconn *c, char *err, size_t errlen);
+int nk_h2_indexed_status(const uint8_t *frame, size_t len, uint8_t flags);
 int nk_h2_enable_duplex(nk_hconn *c);
 void nk_h2_free_duplex(nk_hconn *c);
 int nk_h2_encode_head(const char *head, size_t len, int is_tls, unsigned char **out, size_t *cap,
@@ -405,7 +406,7 @@ struct nk_outbound {
     char *up_placement;
     char *up_key;
     int up_chunk;
-    int sc_max_post;
+    int sc_max_post; /* 0 selects the placement-specific default */
     int sc_min_ms;
     int sc_min_ms_to;
     int no_grpc_header;
