@@ -269,6 +269,7 @@ typedef struct {
 int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
                   char *err, size_t errlen);
 void nk_hconn_close(nk_hconn *c);
+int nk_hconn_reusable(const nk_hconn *c);
 int nk_hconn_write(nk_hconn *c, const void *buf, size_t len, char *err, size_t errlen);
 int nk_hconn_printf(nk_hconn *c, char *err, size_t errlen, const char *fmt, ...);
 /* Sends a prepared HTTP/1.1 request head. In HTTP/2 mode it is translated

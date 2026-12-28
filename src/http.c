@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -95,6 +96,27 @@ void nk_hconn_close(nk_hconn *c)
     c->h2_wbuf = NULL;
     c->h2_wbuf_cap = 0;
     c->rpos = c->rlen = c->rcap = 0;
+}
+
+/* Only check between requests, after draining the previous response. */
+int nk_hconn_reusable(const nk_hconn *c)
+{
+    if (c->fd < 0 || c->eof || c->conn_close)
+        return 0;
+    struct pollfd pfd = { .fd = c->fd };
+#ifdef POLLRDHUP
+    /* A FIN can sit behind unread GOAWAY or TLS close records. Ordinary
+     * HTTP/2 control frames alone are no reason to reconnect. */
+    pfd.events = POLLRDHUP;
+#else
+    /* Without a half-close event, conservatively retire readable sockets. */
+    pfd.events = POLLIN;
+#endif
+    int rc;
+    do {
+        rc = poll(&pfd, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0;
 }
 
 static ssize_t sock_read_once(nk_hconn *c, void *buf, size_t len)

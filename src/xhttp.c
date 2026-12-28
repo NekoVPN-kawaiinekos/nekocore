@@ -765,6 +765,15 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len)
     return nk_hconn_read_body(&x->down, buf, len);
 }
 
+static void close_upload(nk_xhttp *x)
+{
+    pthread_mutex_lock(&x->abort_lock);
+    nk_hconn_close(&x->up);
+    x->up_open = 0;
+    x->up_streaming = 0;
+    pthread_mutex_unlock(&x->abort_lock);
+}
+
 static int post_stream_up(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen)
 {
     if (nk_is_stopped(&x->aborted)) {
@@ -843,11 +852,7 @@ static int post_stream_up(nk_xhttp *x, const void *data, size_t len, char *err, 
     return 0;
 
 fail:
-    pthread_mutex_lock(&x->abort_lock);
-    nk_hconn_close(&x->up);
-    x->up_open = 0;
-    x->up_streaming = 0;
-    pthread_mutex_unlock(&x->abort_lock);
+    close_upload(x);
     return -1;
 }
 
@@ -867,6 +872,34 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
     }
     const uint8_t *p = (const uint8_t *)data;
 
+    if (x->seq > 0 && x->o.min_interval_ms > 0) {
+        int wait_ms = nk_range_rand(x->o.min_interval_ms, x->o.min_interval_to);
+        if (wait_ms > 5000)
+            wait_ms = 5000;
+        uint64_t now = monotonic_ms();
+        uint64_t elapsed = now >= x->last_post_ms ? now - x->last_post_ms : 0;
+        while (wait_ms > 0 && elapsed < (uint64_t)wait_ms) {
+            if (nk_is_stopped(&x->aborted)) {
+                snprintf(err, errlen, "xhttp: aborted");
+                goto fail;
+            }
+            uint64_t rem = (uint64_t)wait_ms - elapsed;
+            uint64_t step = rem > 50 ? 50 : rem;
+            struct timespec ts = { 0, (long)(step * 1000000u) };
+            nanosleep(&ts, NULL);
+            now = monotonic_ms();
+            elapsed = now >= x->last_post_ms ? now - x->last_post_ms : 0;
+        }
+    }
+
+    /* Packet-up requests share a session and sequence across connections.
+     * Check after pacing and before sending to avoid replaying any bytes. */
+    if (x->up_open && !nk_hconn_reusable(&x->up))
+        close_upload(x);
+    if (nk_is_stopped(&x->aborted)) {
+        snprintf(err, errlen, "xhttp: aborted");
+        return -1;
+    }
     if (!x->up_open) {
         if (nk_hconn_open(&x->up, x->ob->addr, x->ob->port,
                           x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err, errlen) < 0)
@@ -980,25 +1013,6 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         snprintf(err, errlen, "upload request headers too large");
         return -1;
     }
-    if (x->seq > 0 && x->o.min_interval_ms > 0) {
-        int wait_ms = nk_range_rand(x->o.min_interval_ms, x->o.min_interval_to);
-        if (wait_ms > 5000)
-            wait_ms = 5000;
-        uint64_t now = monotonic_ms();
-        uint64_t elapsed = now >= x->last_post_ms ? now - x->last_post_ms : 0;
-        while (wait_ms > 0 && elapsed < (uint64_t)wait_ms) {
-            if (nk_is_stopped(&x->aborted)) {
-                snprintf(err, errlen, "xhttp: aborted");
-                goto fail;
-            }
-            uint64_t rem = (uint64_t)wait_ms - elapsed;
-            uint64_t step = rem > 50 ? 50 : rem;
-            struct timespec ts = { 0, (long)(step * 1000000u) };
-            nanosleep(&ts, NULL);
-            now = monotonic_ms();
-            elapsed = now >= x->last_post_ms ? now - x->last_post_ms : 0;
-        }
-    }
     x->last_post_ms = monotonic_ms();
 
     if (nk_hconn_send_head(&x->up, (char *)x->up.head, x->up.head_len, body_len > 0, err,
@@ -1019,19 +1033,12 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         goto fail;
     }
     int drain_rc = nk_hconn_drain(&x->up);
-    if (drain_rc != 0 || x->up.conn_close) {
-        pthread_mutex_lock(&x->abort_lock);
-        nk_hconn_close(&x->up);
-        x->up_open = 0;
-        pthread_mutex_unlock(&x->abort_lock);
-    }
+    if (drain_rc != 0 || x->up.conn_close)
+        close_upload(x);
     x->seq++;
     return 0;
 
 fail:
-    pthread_mutex_lock(&x->abort_lock);
-    nk_hconn_close(&x->up);
-    x->up_open = 0;
-    pthread_mutex_unlock(&x->abort_lock);
+    close_upload(x);
     return -1;
 }

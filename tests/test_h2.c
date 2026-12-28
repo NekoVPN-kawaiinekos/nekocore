@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Deterministic duplex flow control with an ordinary socket pair. */
+/* HTTP/2 responses, connection reuse and duplex flow control on socket pairs. */
 #include "nk_internal.h"
 
+#include <poll.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -62,6 +63,30 @@ static void response_status(void)
     close(pair[1]);
 }
 
+static void idle_upload(void)
+{
+    int pair[2];
+    REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    nk_hconn c = { .fd = pair[0] };
+    REQUIRE(nk_hconn_reusable(&c));
+    const unsigned char ping[] = {0,0,8, 6,0, 0,0,0,0, 1,2,3,4,5,6,7,8};
+    REQUIRE(!nk_write_all(pair[1], ping, sizeof(ping)));
+#ifdef POLLRDHUP
+    REQUIRE(nk_hconn_reusable(&c));
+#endif
+    check_frame(c.fd, 6, 0, 0, (const char *)ping + 9, 8);
+
+    /* A clean GOAWAY may still be queued when the FIN arrives. */
+    const unsigned char goaway[] = {0,0,8, 7,0, 0,0,0,0, 0,0,0,1, 0,0,0,0};
+    REQUIRE(!nk_write_all(pair[1], goaway, sizeof(goaway)));
+    REQUIRE(!shutdown(pair[1], SHUT_WR));
+    REQUIRE(!nk_hconn_reusable(&c));
+    check_frame(c.fd, 7, 0, 0, (const char *)goaway + 9, 8);
+    REQUIRE(!nk_hconn_reusable(&c));
+    nk_hconn_close(&c);
+    close(pair[1]);
+}
+
 static void duplex(int reset)
 {
     session s = {0};
@@ -118,6 +143,7 @@ int main(void)
 {
     alarm(12);
     response_status();
+    idle_upload();
     duplex(0);
     duplex(1);
     puts("test_h2 ok");

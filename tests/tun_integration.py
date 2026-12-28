@@ -63,6 +63,11 @@ class PacketUp(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"\x00\x00" + data)
+        if data == b"socks":
+            # Keep the download alive across both upload socket lifetimes.
+            for expected in (b"idle", b"again"):
+                assert uploads.get(timeout=5) == expected
+                self.wfile.write(expected)
         if cmd == 2 or data == b"tcp-echo":
             self.connection.settimeout(15)
             self.connection.recv(1)
@@ -76,10 +81,20 @@ class PacketUp(BaseHTTPRequestHandler):
         session, seq = self.path.split("/")[-2:]
         assert int(seq) == self.server.sequence.get(session, 0)
         self.server.sequence[session] = int(seq) + 1
-        self.server.uploads.setdefault(session, queue.Queue()).put(body)
+        if body.endswith(b"socks"):
+            self.keepalive_session = session
         self.send_response(200)
         self.send_header("Content-Length", "0")
+        if getattr(self, "keepalive_session", None) == session:
+            self.send_header("Connection", "keep-alive")
         self.end_headers()
+        if body == b"idle":
+            # Reuse a healthy socket, then simulate an idle timeout. Queue
+            # the echo only after FIN so the next send needs no sleep.
+            assert self.keepalive_session == session
+            self.connection.shutdown(socket.SHUT_WR)
+            self.close_connection = True
+        self.server.uploads.setdefault(session, queue.Queue()).put(body)
 
     def log_message(self, *args):
         pass
@@ -218,8 +233,10 @@ def check_proxies(http, socks):
             assert response.read(2) == bytes([5, 0])
             sock.sendall(bytes([5, 1, 0, 4]) + V6[1] + struct.pack("!H", 443))
             assert response.read(10) == bytes([5, 0, 0, 1]) + bytes(6)
-            sock.sendall(b"socks")
-            assert response.read() == b"socks"
+            for payload in (b"socks", b"idle", b"again"):
+                sock.sendall(payload)
+                assert response.read(len(payload)) == payload
+            assert response.read() == b""
 
 
 def deny_socket(channel, inbound):
