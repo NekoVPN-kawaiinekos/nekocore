@@ -12,6 +12,7 @@
 ssize_t nk_srv_reality_stream_read(nk_srv_stream *s, void *buf, size_t len);
 int nk_srv_reality_stream_write(nk_srv_stream *s, const void *buf, size_t len);
 int nk_srv_reality_stream_pending(const nk_srv_stream *s);
+size_t nk_srv_reality_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len);
 void nk_srv_reality_stream_free(nk_srv_stream *s);
 
 #if defined(NK_TLS_MBEDTLS)
@@ -248,7 +249,97 @@ struct nk_srv_tls_ctx {
     SSL_CTX *ssl_ctx;
     int want_h2;
     int want_h1;
+    int exact_records;
 };
+
+typedef struct {
+    int fd;
+    uint8_t rec_hdr[5];
+    size_t rec_hdr_pos;
+    size_t rec_rem;
+} srv_ossl_bio_state;
+
+static int srv_ossl_bio_read(BIO *b, char *buf, int len)
+{
+    srv_ossl_bio_state *st = (srv_ossl_bio_state *)BIO_get_data(b);
+    if (!st || len <= 0)
+        return 0;
+    BIO_clear_retry_flags(b);
+    size_t want = (size_t)len;
+    int reading_hdr = 0;
+    if (st->rec_rem == 0) {
+        reading_hdr = 1;
+        size_t need = 5u - st->rec_hdr_pos;
+        if (want > need)
+            want = need;
+    } else if (want > st->rec_rem) {
+        want = st->rec_rem;
+    }
+    ssize_t n = recv(st->fd, buf, want, 0);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            BIO_set_retry_read(b);
+        return -1;
+    }
+    if (n > 0) {
+        if (reading_hdr) {
+            memcpy(st->rec_hdr + st->rec_hdr_pos, buf, (size_t)n);
+            st->rec_hdr_pos += (size_t)n;
+            if (st->rec_hdr_pos == 5u) {
+                st->rec_rem = ((size_t)st->rec_hdr[3] << 8) | st->rec_hdr[4];
+                st->rec_hdr_pos = 0;
+            }
+        } else {
+            st->rec_rem -= (size_t)n;
+        }
+    }
+    return (int)n;
+}
+
+static int srv_ossl_bio_write(BIO *b, const char *buf, int len)
+{
+    srv_ossl_bio_state *st = (srv_ossl_bio_state *)BIO_get_data(b);
+    if (!st || len <= 0)
+        return 0;
+    BIO_clear_retry_flags(b);
+    ssize_t n = send(st->fd, buf, (size_t)len, NK_MSG_NOSIGNAL);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            BIO_set_retry_write(b);
+        return -1;
+    }
+    return (int)n;
+}
+
+static long srv_ossl_bio_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    (void)b;
+    (void)num;
+    (void)ptr;
+    return cmd == BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+static int srv_ossl_bio_free(BIO *b)
+{
+    free(BIO_get_data(b));
+    BIO_set_data(b, NULL);
+    return 1;
+}
+
+static pthread_once_t g_srv_bio_once = PTHREAD_ONCE_INIT;
+static BIO_METHOD *g_srv_bio_meth;
+
+static void init_srv_bio_meth(void)
+{
+    BIO_METHOD *m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "nk_srv_exact");
+    if (m) {
+        BIO_meth_set_read(m, srv_ossl_bio_read);
+        BIO_meth_set_write(m, srv_ossl_bio_write);
+        BIO_meth_set_ctrl(m, srv_ossl_bio_ctrl);
+        BIO_meth_set_destroy(m, srv_ossl_bio_free);
+        g_srv_bio_meth = m;
+    }
+}
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                           const unsigned char *in, unsigned int inlen, void *arg)
@@ -346,6 +437,8 @@ nk_srv_tls_ctx *nk_srv_tls_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
     } else {
         ctx->want_h2 = 1;
         ctx->want_h1 = 1;
+        if (inb->network == NK_NET_TCP)
+            ctx->exact_records = 1;
     }
     SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx, alpn_select_cb, ctx);
     return ctx;
@@ -378,7 +471,25 @@ nk_srv_stream *nk_srv_tls_accept(nk_srv_tls_ctx *ctx, int fd, int timeout_ms,
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
-    SSL_set_fd(ssl, fd);
+    if (ctx->exact_records) {
+        pthread_once(&g_srv_bio_once, init_srv_bio_meth);
+        BIO *bio = g_srv_bio_meth ? BIO_new(g_srv_bio_meth) : NULL;
+        srv_ossl_bio_state *bst = (srv_ossl_bio_state *)calloc(1, sizeof(*bst));
+        if (!bio || !bst) {
+            BIO_free(bio);
+            free(bst);
+            SSL_free(ssl);
+            close(fd);
+            snprintf(err, errlen, "tls: BIO alloc failed");
+            return NULL;
+        }
+        bst->fd = fd;
+        BIO_set_data(bio, bst);
+        BIO_set_init(bio, 1);
+        SSL_set_bio(ssl, bio, bio);
+    } else {
+        SSL_set_fd(ssl, fd);
+    }
     if (SSL_accept(ssl) != 1) {
         unsigned long e = ERR_get_error();
         const char *rs = e ? ERR_reason_error_string(e) : NULL;
@@ -553,6 +664,15 @@ int nk_srv_stream_pending(const nk_srv_stream *s)
         return nk_srv_reality_stream_pending(s);
     if (s->kind == NK_SRV_STREAM_TLS)
         return tls_stream_pending(s);
+    return 0;
+}
+
+size_t nk_srv_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len)
+{
+    if (!s || !buf || !len)
+        return 0;
+    if (s->kind == NK_SRV_STREAM_REALITY)
+        return nk_srv_reality_stream_drain_raw(s, buf, len);
     return 0;
 }
 

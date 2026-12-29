@@ -75,6 +75,11 @@ struct nk_tls_impl {
     pthread_cond_t write_cond;
     int io_lock_init;
     int write_pending;
+    int exact_records;
+    int suppress_close_notify;
+    uint8_t rec_hdr[5];
+    size_t rec_hdr_pos;
+    size_t rec_rem;
     const nk_tcp_frag_spec *frag;
     nk_tcp_frag_state frag_st;
     const char *alpn[8];
@@ -344,14 +349,38 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
     nk_tls_impl *t = (nk_tls_impl *)ctx;
+    size_t want = len;
+    int reading_hdr = 0;
+    if (t->exact_records) {
+        if (t->rec_rem == 0) {
+            reading_hdr = 1;
+            size_t need = 5u - t->rec_hdr_pos;
+            if (want > need)
+                want = need;
+        } else if (want > t->rec_rem) {
+            want = t->rec_rem;
+        }
+    }
     for (;;) {
-        ssize_t n = recv(t->fd, buf, len, 0);
+        ssize_t n = recv(t->fd, buf, want, 0);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return MBEDTLS_ERR_SSL_WANT_READ;
             return MBEDTLS_ERR_NET_RECV_FAILED;
+        }
+        if (n > 0 && t->exact_records) {
+            if (reading_hdr) {
+                memcpy(t->rec_hdr + t->rec_hdr_pos, buf, (size_t)n);
+                t->rec_hdr_pos += (size_t)n;
+                if (t->rec_hdr_pos == 5u) {
+                    t->rec_rem = ((size_t)t->rec_hdr[3] << 8) | t->rec_hdr[4];
+                    t->rec_hdr_pos = 0;
+                }
+            } else {
+                t->rec_rem -= (size_t)n;
+            }
         }
         /* Return 0 on raw TCP EOF so mbedTLS reports CONN_EOF instead of
          * forging an authenticated TLS close_notify alert. */
@@ -418,6 +447,7 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
     }
     t->io_lock_init = 1;
     t->fd = fd;
+    t->exact_records = cfg->exact_records ? 1 : 0;
     t->frag = cfg->tcp_frag;
     mbedtls_ssl_init(&t->ssl);
     mbedtls_ssl_config_init(&t->conf);
@@ -672,12 +702,33 @@ int nk_tls_lib_pending(const nk_tls_impl *t)
     return has;
 }
 
+int nk_tls_lib_is_tls13(const nk_tls_impl *t)
+{
+    if (!t)
+        return 0;
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3) && defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+    return mbedtls_ssl_get_version_number(&t->ssl) == MBEDTLS_SSL_VERSION_TLS1_3;
+#else
+    return 0;
+#endif
+}
+
+void nk_tls_lib_suppress_close_notify(nk_tls_impl *t)
+{
+    if (!t)
+        return;
+    pthread_mutex_lock(&t->io_lock);
+    t->suppress_close_notify = 1;
+    pthread_mutex_unlock(&t->io_lock);
+}
+
 void nk_tls_lib_close(nk_tls_impl *t)
 {
     if (!t)
         return;
     pthread_mutex_lock(&t->io_lock);
-    mbedtls_ssl_close_notify(&t->ssl);
+    if (!t->suppress_close_notify)
+        mbedtls_ssl_close_notify(&t->ssl);
     mbedtls_ssl_free(&t->ssl);
     pthread_mutex_unlock(&t->io_lock);
     mbedtls_ssl_config_free(&t->conf);

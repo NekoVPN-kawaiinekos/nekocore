@@ -132,6 +132,8 @@ int nk_tcp_connect_http(const char *host, int port, int timeout_ms, char *err, s
 int nk_udp_connect(const char *host, int port);
 int nk_set_nonblock(int fd, int on);
 int nk_set_nodelay(int fd);
+void nk_set_tcp_keepalive(int fd);
+void nk_set_tcp_window_clamp(int fd, int clamp);
 int nk_write_all(int fd, const void *buf, size_t len);
 int nk_fd_write_all(int fd, const void *buf, size_t len);
 int nk_read_full(int fd, void *buf, size_t len);
@@ -156,6 +158,7 @@ typedef struct nk_grpc nk_grpc;
 typedef struct nk_dnstt nk_dnstt;
 typedef struct nk_kcp nk_kcp;
 typedef struct nk_wg nk_wg;
+typedef struct nk_vision_link nk_vision_link;
 
 typedef struct {
     int enabled;
@@ -181,6 +184,9 @@ typedef struct {
     const char *alpn; /* comma separated, may be NULL */
     int verify;
     int max_tls12;
+    int no_pq;
+    int exact_records;       /* read exact TLS record boundaries (for XTLS-Vision direct splice) */
+    int tcp_window_clamp;
     const char *ca_file;
     const uint8_t *reality_pubkey; /* 32 bytes, enables REALITY when set */
     const uint8_t *reality_shortid;
@@ -196,6 +202,9 @@ nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
 ssize_t nk_tls_read(nk_tls *t, void *buf, size_t len);
 ssize_t nk_tls_write(nk_tls *t, const void *buf, size_t len);
 int nk_tls_pending(const nk_tls *t);
+int nk_tls_is_tls13(const nk_tls *t);
+void nk_tls_suppress_close_notify(nk_tls *t);
+size_t nk_tls_drain_raw(nk_tls *t, void *buf, size_t len);
 void nk_tls_close(nk_tls *t);
 const char *nk_tls_backend(void);
 
@@ -204,6 +213,8 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
 ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len);
 ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len);
 int nk_tls_lib_pending(const nk_tls_impl *t);
+int nk_tls_lib_is_tls13(const nk_tls_impl *t);
+void nk_tls_lib_suppress_close_notify(nk_tls_impl *t);
 void nk_tls_lib_close(nk_tls_impl *t);
 const char *nk_tls_lib_backend(void);
 
@@ -212,6 +223,7 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
 ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len);
 ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len);
 int nk_reality_pending(const nk_reality *t);
+size_t nk_reality_drain_raw(nk_reality *t, void *buf, size_t len);
 void nk_reality_close(nk_reality *t);
 
 /* ---------- HTTP/1.1 client connection ---------- */
@@ -421,6 +433,7 @@ struct nk_outbound {
 
     /* xmux */
     int xmux_keepalive_sec;
+    int xmux_max_conns;
     int xmux_max_req_from, xmux_max_req_to;
     int xmux_max_sec_from, xmux_max_sec_to;
 
@@ -439,6 +452,7 @@ struct nk_outbound {
     char *r_pubkey;
     char *r_shortid;
     char *r_spiderx;
+    int no_pq;
 
     /* ws / httpupgrade / grpc */
     int ws_ed;
@@ -461,6 +475,7 @@ struct nk_outbound {
     int dnstt_mtu;
     int dnstt_raw;
     uint32_t fwmark; /* streamSettings.sockopt.mark */
+    int tcp_window_clamp; /* streamSettings.sockopt.tcpWindowClamp */
 
     /* wireguard / amneziawg */
     char *wg_privkey;
@@ -619,6 +634,7 @@ nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen);
 nk_h2mux_stream *nk_h2mux_open_head(nk_h2mux *m, const char *head, size_t head_len, int has_body,
                                     int discard_body, char *err, size_t errlen);
 int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen);
+int nk_h2mux_stream_retryable(const nk_h2mux_stream *s);
 int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen);
 int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen);
 ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len);
@@ -719,6 +735,78 @@ nk_dnstt *nk_dnstt_new(const nk_outbound *ob, const char *ca_file, int insecure)
 void nk_dnstt_stop(nk_dnstt *d);
 void nk_dnstt_free(nk_dnstt *d);
 int nk_dnstt_open(nk_dnstt *d, const char *host, int port);
+
+/* XTLS-Vision (xtls-rprx-vision / xtls-rprx-vision-udp443) + XUDP (vision.c) */
+typedef struct {
+    int raw_fd;
+    ssize_t (*tls_read)(void *ctx, void *buf, size_t len);
+    ssize_t (*tls_write)(void *ctx, const void *buf, size_t len);
+    void (*suppress_close_notify)(void *ctx);
+    size_t (*drain_raw)(void *ctx, void *buf, size_t len);
+    void *ctx;
+} nk_vision_io;
+
+typedef struct {
+    pthread_mutex_t lock;
+    int lock_init;
+    uint8_t uuid[16];
+    int is_server;
+
+    int filter_left;
+    int is_tls;
+    int is_tls12_or_above;
+    int enable_xtls;
+    uint16_t cipher;
+    int32_t rem_server_hello;
+    uint8_t sh_tail[5];
+    size_t sh_tail_len;
+
+    int write_uuid_sent;
+    int writer_direct;
+    int writer_plain;
+    int write_filter_tls;
+    size_t wr_app_rem;
+
+    int read_uuid_seen;
+    int reader_direct;
+    int reader_plain;
+    int read_filter_tls;
+    int unpad_mode;
+    uint8_t unpad_cmd;
+    size_t unpad_content_rem;
+    size_t unpad_pad_rem;
+    uint8_t dec_buf[16384];
+    size_t dec_pos, dec_len;
+    uint8_t raw_buf[16384 + 256];
+    size_t raw_pos, raw_len;
+} nk_vision_state;
+
+int nk_vision_is_flow(const char *flow);
+void nk_vision_init(nk_vision_state *st, const uint8_t uuid[16], int is_server);
+void nk_vision_destroy(nk_vision_state *st);
+void nk_vision_filter_tls(nk_vision_state *st, const uint8_t *buf, size_t len);
+int nk_vision_write(nk_vision_state *st, const nk_vision_io *io,
+                    const uint8_t *prefix, size_t prefix_len,
+                    const uint8_t *data, size_t len, char *err, size_t errlen);
+ssize_t nk_vision_read(nk_vision_state *st, const nk_vision_io *io, uint8_t *buf, size_t len);
+size_t nk_xudp_encode_packet(uint8_t *out, size_t cap, int is_first,
+                             const uint8_t global_id[8], const char *host, int port,
+                             const uint8_t *payload, size_t plen);
+
+nk_vision_link *nk_vision_link_new(const nk_outbound *ob, const nk_tls_cfg *tls);
+int nk_vision_link_open(nk_vision_link *v, const nk_outbound *ob, const uint8_t uuid[16],
+                        const char *host, int port, int udp, char *err, size_t errlen);
+int nk_vision_link_fd(const nk_vision_link *v);
+void nk_vision_link_abort(nk_vision_link *v);
+void nk_vision_link_free(nk_vision_link *v);
+int nk_vision_link_begin_down(nk_vision_link *v, char *err, size_t errlen);
+ssize_t nk_vision_link_read(nk_vision_link *v, void *buf, size_t len);
+int nk_vision_link_write(nk_vision_link *v, const void *data, size_t len, char *err, size_t errlen);
+int nk_vision_link_post_udp(nk_vision_link *v, const uint8_t *data, size_t len, char *err,
+                            size_t errlen);
+
+size_t nk_vless_build_request_flow(unsigned char *buf, size_t cap, const uint8_t uuid[16],
+                                   int command, const char *host, int port, const char *flow);
 
 /* Destination stream shared by local listeners and the TUN adapter. */
 typedef struct nk_link nk_link;

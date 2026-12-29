@@ -205,6 +205,7 @@ struct nk_srv_stream {
 ssize_t nk_srv_stream_read(nk_srv_stream *s, void *buf, size_t len);
 int nk_srv_stream_write_all(nk_srv_stream *s, const void *buf, size_t len);
 int nk_srv_stream_pending(const nk_srv_stream *s);
+size_t nk_srv_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len);
 void nk_srv_stream_shutdown(nk_srv_stream *s);
 void nk_srv_stream_close(nk_srv_stream *s);
 
@@ -220,6 +221,7 @@ struct nk_srv_vstream {
     int (*write)(void *ctx, const void *buf, size_t len);
     void (*close)(void *ctx);
     int (*fd_hint)(void *ctx); /* optional raw fd for fast poll/shutdown, or -1 */
+    nk_srv_stream *raw_stream; /* non-NULL only for raw TCP/TLS/REALITY vstreams (Vision) */
     char client_ip[48];
 };
 
@@ -308,10 +310,12 @@ void nk_srv_handle_stream(nk_srv_cfg *cfg, nk_srv_inbound *inb,
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    int cmd; /* 1=TCP, 2=UDP */
+    int cmd; /* 1=TCP, 2=UDP, 3=MUX(XUDP) */
     char host[256];
     int port;
     char email[128];
+    uint8_t uuid[16];
+    int is_vision;
 } nk_srv_vless_req;
 
 int nk_srv_vless_auth_uuid(nk_srv_inbound *inb, const uint8_t uuid[16],

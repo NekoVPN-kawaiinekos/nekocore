@@ -743,7 +743,9 @@ static int write_and_wait_ack(int fd, const uint8_t *data, size_t len, int fallb
             return 0;
         }
         if (ti.tcpi_unacked == 0) {
-            if (frag_mono_ms() - start <= 20ULL)
+            /* Only fall back to sleep when TCP_INFO returned 0 unacked immediately
+             * (e.g. broken stack or loopback), not after a real remote RTT ACK. */
+            if (frag_mono_ms() - start <= 2ULL)
                 sleep_ms_capped(fallback_ms);
             return 0;
         }

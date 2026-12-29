@@ -32,8 +32,10 @@ enum {
 
 struct nk_reality {
     int fd;
-    const nk_tcp_frag_spec *frag;
+    int has_frag;
+    nk_tcp_frag_spec frag;
     nk_tcp_frag_state frag_st;
+    int no_pq;
     pthread_mutex_t writer;
     uint8_t client_priv[32];
     uint8_t client_pub[32];
@@ -391,8 +393,8 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
                 snprintf(err, errlen, "reality: unexpected ciphertext length");
                 return -1;
             }
-            ssize_t wr = (t->frag && t->frag->enabled)
-                             ? nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, wire, 5 + clen)
+            ssize_t wr = t->has_frag
+                             ? nk_tcp_frag_write(t->fd, &t->frag_st, &t->frag, wire, 5 + clen)
                              : (nk_write_all(t->fd, wire, 5 + clen) == 0 ? (ssize_t)(5 + clen) : -1);
             if (wr != (ssize_t)(5 + clen)) {
                 snprintf(err, errlen, "reality: write failed");
@@ -403,8 +405,8 @@ static int write_record(nk_reality *t, int epoch, uint8_t type, const uint8_t *d
             patch_u16(wire + 3, n);
             if (n)
                 memcpy(wire + 5, data, n);
-            ssize_t wr = (t->frag && t->frag->enabled)
-                             ? nk_tcp_frag_write(t->fd, &t->frag_st, t->frag, wire, 5 + n)
+            ssize_t wr = t->has_frag
+                             ? nk_tcp_frag_write(t->fd, &t->frag_st, &t->frag, wire, 5 + n)
                              : (nk_write_all(t->fd, wire, 5 + n) == 0 ? (ssize_t)(5 + n) : -1);
             if (wr != (ssize_t)(5 + n)) {
                 snprintf(err, errlen, "reality: write failed");
@@ -500,13 +502,19 @@ static void ext_server_name(wbuf *w, const char *name)
     w_bytes(w, name, n);
 }
 
-static void ext_supported_groups(wbuf *w)
+static void ext_supported_groups(wbuf *w, int no_pq)
 {
     w_u16(w, 0x000a);
-    w_u16(w, 6);
-    w_u16(w, 4);
-    w_u16(w, 4588); /* X25519MLKEM768 */
-    w_u16(w, 29);   /* x25519 */
+    if (no_pq) {
+        w_u16(w, 4);
+        w_u16(w, 2);
+        w_u16(w, 29); /* x25519 */
+    } else {
+        w_u16(w, 6);
+        w_u16(w, 4);
+        w_u16(w, 4588); /* X25519MLKEM768 */
+        w_u16(w, 29);   /* x25519 */
+    }
 }
 
 static void ext_signature_algorithms(wbuf *w)
@@ -527,8 +535,17 @@ static void ext_supported_versions(wbuf *w)
     w_u16(w, 0x0304);
 }
 
-static void ext_key_share(wbuf *w, const uint8_t *mlkem_ek, const uint8_t pub[32])
+static void ext_key_share(wbuf *w, int no_pq, const uint8_t *mlkem_ek, const uint8_t pub[32])
 {
+    if (no_pq) {
+        w_u16(w, 0x0033);
+        w_u16(w, (uint16_t)(2 + 4 + 32));
+        w_u16(w, (uint16_t)(4 + 32));
+        w_u16(w, 29);
+        w_u16(w, 32);
+        w_bytes(w, pub, 32);
+        return;
+    }
     /* X25519MLKEM768 share (ML-KEM ek || X25519 pub) followed by a plain
      * X25519 share reusing the same ephemeral key. */
     size_t hybrid = NK_MLKEM768_EK + 32;
@@ -604,15 +621,24 @@ static int build_client_hello(nk_reality *t, const nk_tls_cfg *cfg, uint8_t *out
     if (strlen(sni) > 255)
         return -1;
     ext_server_name(&w, sni);
-    ext_supported_groups(&w);
+    ext_supported_groups(&w, t->no_pq);
     ext_signature_algorithms(&w);
     ext_supported_versions(&w);
-    ext_key_share(&w, t->mlkem_ek, t->client_pub);
+    ext_key_share(&w, t->no_pq, t->mlkem_ek, t->client_pub);
     ext_alpn(&w, (cfg->alpn && *cfg->alpn) ? cfg->alpn : "h2");
     ext_psk_modes(&w);
     /* empty session_ticket */
     w_u16(&w, 0x0023);
     w_u16(&w, 0);
+    /* Randomized TLS padding extension (RFC 7685) breaks fixed ClientHello length fingerprints. */
+    {
+        size_t pad_len = (size_t)nk_range_rand(16, 95);
+        uint8_t zeros[96];
+        memset(zeros, 0, pad_len);
+        w_u16(&w, 0x0015);
+        w_u16(&w, (uint16_t)pad_len);
+        w_bytes(&w, zeros, pad_len);
+    }
 
     if (w.ovf)
         return -1;
@@ -945,10 +971,27 @@ nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t 
         return NULL;
     }
     t->fd = fd;
-    t->frag = cfg->tcp_frag;
+    t->no_pq = cfg->no_pq ? 1 : 0;
+    if (cfg->tcp_frag && cfg->tcp_frag->enabled) {
+        t->frag = *cfg->tcp_frag;
+        /* REALITY servers authenticate the single ClientHello TLS record;
+         * splitting it into multiple TLS records causes fallback to the real site. */
+        if (t->frag.sni_split_record) {
+            t->frag.sni_split_record = 0;
+            t->frag.sni_split_packet = 1;
+        }
+        if (t->frag.tlshello) {
+            t->frag.tlshello = 0;
+            if (!t->frag.packets_from) {
+                t->frag.packets_from = 1;
+                t->frag.packets_to = 1;
+            }
+        }
+        t->has_frag = 1;
+    }
 
     if (nk_x25519_keypair(t->client_pub, t->client_priv) != 0 ||
-        nk_mlkem768_keypair(t->mlkem_ek, t->mlkem_dk) != 0 ||
+        (!t->no_pq && nk_mlkem768_keypair(t->mlkem_ek, t->mlkem_dk) != 0) ||
         nk_rand_bytes(t->random, 32) != 0) {
         snprintf(err, errlen, "reality: key generation failed");
         goto fail;
@@ -1364,6 +1407,17 @@ ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len)
 int nk_reality_pending(const nk_reality *t)
 {
     return t && (t->app_pos < t->app_len || t->rd_pos < t->rd_len);
+}
+
+size_t nk_reality_drain_raw(nk_reality *t, void *buf, size_t len)
+{
+    if (!t || !buf || !len || t->rd_pos >= t->rd_len)
+        return 0;
+    size_t avail = t->rd_len - t->rd_pos;
+    size_t take = avail < len ? avail : len;
+    memcpy(buf, t->rd_buf + t->rd_pos, take);
+    t->rd_pos += take;
+    return take;
 }
 
 void nk_reality_close(nk_reality *t)

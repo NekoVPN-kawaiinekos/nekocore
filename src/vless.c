@@ -5,19 +5,48 @@
 
 #define VLESS_CMD_TCP 1
 #define VLESS_CMD_UDP 2
+#define VLESS_CMD_MUX 3
 
-size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid[16],
-                              int command, const char *host, int port)
+size_t nk_vless_build_request_flow(unsigned char *buf, size_t cap, const uint8_t uuid[16],
+                                   int command, const char *host, int port, const char *flow)
 {
-    if (!buf || !uuid || !host || !*host || port < 1 || port > 65535 ||
-        cap < 1 + 16 + 1 + 1 + 2 + 1 + 1 + 255)
+    const char *wire_flow = NULL;
+    size_t wire_flen = 0;
+    if (flow && *flow) {
+        if (nk_vision_is_flow(flow)) {
+            wire_flow = "xtls-rprx-vision";
+            wire_flen = 16;
+        } else {
+            wire_flow = flow;
+            wire_flen = strlen(flow);
+            if (wire_flen > 120)
+                return 0;
+        }
+    }
+    size_t addon_len = wire_flen ? (2u + wire_flen) : 0u;
+    if (!buf || !uuid)
         return 0;
+    if (command != VLESS_CMD_MUX) {
+        if (!host || !*host || port < 1 || port > 65535 ||
+            cap < 1 + 16 + 1 + addon_len + 1 + 2 + 1 + 1 + 255)
+            return 0;
+    } else if (cap < 1 + 16 + 1 + addon_len + 1) {
+        return 0;
+    }
     size_t o = 0;
     buf[o++] = 0; /* version */
     memcpy(buf + o, uuid, 16);
     o += 16;
-    buf[o++] = 0; /* addons length */
+    buf[o++] = (unsigned char)addon_len;
+    if (wire_flen) {
+        buf[o++] = 0x0a; /* protobuf field 1 (string Flow), wire type 2 */
+        buf[o++] = (unsigned char)wire_flen;
+        memcpy(buf + o, wire_flow, wire_flen);
+        o += wire_flen;
+    }
     buf[o++] = (unsigned char)command;
+    if (command == VLESS_CMD_MUX)
+        return o;
     buf[o++] = (unsigned char)((port >> 8) & 0xFF);
     buf[o++] = (unsigned char)(port & 0xFF);
 
@@ -41,6 +70,12 @@ size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid
         o += n;
     }
     return o;
+}
+
+size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid[16],
+                              int command, const char *host, int port)
+{
+    return nk_vless_build_request_flow(buf, cap, uuid, command, host, port, NULL);
 }
 
 /* One VLESS datagram can span several XHTTP uploads. The caller provides

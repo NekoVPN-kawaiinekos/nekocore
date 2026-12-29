@@ -36,8 +36,10 @@
 #define H2_ERR_CANCEL 0x8
 
 #define H2MUX_BUCKETS 64
+#define H2MUX_MAX_POOL 8
 #define H2MUX_IDLE_MS 45000u
 #define H2MUX_POLL_MS 5000
+#define H2MUX_DEFAULT_KEEPALIVE_MS 25000u
 #define H2MUX_PING_TIMEOUT_MS 10000u
 #define H2MUX_TX_TIMEOUT_SEC 15
 #define H2MUX_STACK_SIZE (96 * 1024)
@@ -64,6 +66,7 @@ struct nk_h2mux_stream {
     int local_eof;
     int remote_eof;
     int discard_body;
+    int from_reused;
     int reset;
     int aborted;
     int unlinked;
@@ -97,6 +100,7 @@ struct h2mux_conn {
     uint32_t max_requests;
     uint64_t created_ms;
     uint64_t last_active_ms;
+    uint64_t last_rx_ms;
     uint64_t last_ping_ms;
     uint64_t ping_sent_ms;
     uint64_t max_reusable_ms;
@@ -133,7 +137,9 @@ struct nk_h2mux {
     pthread_mutex_t lock;
     pthread_cond_t dial_cond;
     pthread_cond_t done_cond;
-    h2mux_conn *current;
+    h2mux_conn *pool[H2MUX_MAX_POOL];
+    int pool_size;
+    unsigned pool_rr;
     h2mux_conn *conns;
     int dialing;
     int dial_fd;
@@ -367,9 +373,12 @@ static void detach_current(nk_h2mux *m, h2mux_conn *c)
 {
     h2mux_conn *drop = NULL;
     pthread_mutex_lock(&m->lock);
-    if (m->current == c) {
-        drop = m->current;
-        m->current = NULL;
+    for (int i = 0; i < m->pool_size; i++) {
+        if (m->pool[i] == c) {
+            drop = m->pool[i];
+            m->pool[i] = NULL;
+            break;
+        }
     }
     pthread_mutex_unlock(&m->lock);
     conn_unref(drop);
@@ -689,9 +698,11 @@ static void *reader_main(void *arg)
     if (!frame)
         goto out;
 
-    uint64_t keepalive_ms = m->ob && m->ob->xmux_keepalive_sec > 0
-                                ? (uint64_t)m->ob->xmux_keepalive_sec * 1000u
-                                : 0u;
+    uint64_t keepalive_ms = 0u;
+    if (m->ob && m->ob->xmux_keepalive_sec > 0)
+        keepalive_ms = (uint64_t)m->ob->xmux_keepalive_sec * 1000u;
+    else if (!m->dial_fn && (!m->ob || m->ob->xmux_keepalive_sec >= 0))
+        keepalive_ms = H2MUX_DEFAULT_KEEPALIVE_MS;
     for (;;) {
         if (!(c->tls && nk_tls_pending(c->tls))) {
             int poll_ms = H2MUX_POLL_MS;
@@ -710,7 +721,7 @@ static void *reader_main(void *arg)
                 break;
             }
             if (r == 0) {
-                /* Check idle reap, PING timeout, completed GOAWAY drain, or xmux keepalive. */
+                /* Check idle reap, PING timeout, completed GOAWAY drain, or keepalive PING. */
                 h2mux_conn *drop_cur = NULL;
                 int should_exit = 0;
                 int send_ping = 0;
@@ -728,14 +739,20 @@ static void *reader_main(void *arg)
                     c->dead = 1;
                     should_exit = 1;
                 } else if (keepalive_ms && !c->goaway_recv && !c->ping_sent_ms &&
+                           now - c->last_rx_ms >= keepalive_ms &&
                            now - c->last_ping_ms >= keepalive_ms) {
                     c->last_ping_ms = now;
                     c->ping_sent_ms = now;
                     send_ping = 1;
                 }
-                if (should_exit && m->current == c) {
-                    drop_cur = m->current;
-                    m->current = NULL;
+                if (should_exit) {
+                    for (int pi = 0; pi < m->pool_size; pi++) {
+                        if (m->pool[pi] == c) {
+                            drop_cur = m->pool[pi];
+                            m->pool[pi] = NULL;
+                            break;
+                        }
+                    }
                 }
                 pthread_mutex_unlock(&c->state_lock);
                 pthread_mutex_unlock(&m->lock);
@@ -767,11 +784,14 @@ static void *reader_main(void *arg)
             break;
         if (len && raw_read(c, frame, len) < 0)
             break;
-        if (c->ping_sent_ms || keepalive_ms) {
+        {
             uint64_t now = monotonic_ms();
             pthread_mutex_lock(&c->state_lock);
-            c->ping_sent_ms = 0;
-            c->last_ping_ms = now;
+            c->last_rx_ms = now;
+            if (c->ping_sent_ms) {
+                c->ping_sent_ms = 0;
+                c->last_ping_ms = now;
+            }
             pthread_mutex_unlock(&c->state_lock);
         }
         if (process_frame(c, type, flags, sid, frame, len) < 0)
@@ -785,9 +805,12 @@ out:
 
     h2mux_conn *drop_cur = NULL;
     pthread_mutex_lock(&m->lock);
-    if (m->current == c) {
-        drop_cur = m->current;
-        m->current = NULL;
+    for (int pi = 0; pi < m->pool_size; pi++) {
+        if (m->pool[pi] == c) {
+            drop_cur = m->pool[pi];
+            m->pool[pi] = NULL;
+            break;
+        }
     }
     h2mux_conn **slot = &m->conns;
     while (*slot && *slot != c)
@@ -848,6 +871,8 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         fd = nk_tcp_connect_http(m->ob->addr, m->ob->port, 10000, err, errlen);
         if (fd < 0)
             return NULL;
+        if (m->tls.tcp_window_clamp > 0)
+            nk_set_tcp_window_clamp(fd, m->tls.tcp_window_clamp);
         struct timeval hs_tv = { 10, 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
@@ -888,6 +913,7 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
     c->peer_max_streams = 100;
     c->created_ms = monotonic_ms();
     c->last_active_ms = c->created_ms;
+    c->last_rx_ms = c->created_ms;
     c->last_ping_ms = c->created_ms;
     if (m->ob && m->ob->xmux_max_req_to > 0) {
         int lim = nk_range_rand(m->ob->xmux_max_req_from, m->ob->xmux_max_req_to);
@@ -964,7 +990,7 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
     return c;
 }
 
-/* Obtains a usable connection, coalescing concurrent cold-start dials.
+/* Obtains a usable connection from the pool, coalescing concurrent dials.
  * Returns a conn with +1 ref owned by caller. */
 static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errlen)
 {
@@ -975,8 +1001,9 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
             snprintf(err, errlen, "h2mux: stopped");
             return NULL;
         }
-        if (m->current) {
-            h2mux_conn *c = m->current;
+        int slot_idx = (int)(m->pool_rr++ % (unsigned)m->pool_size);
+        h2mux_conn *c = m->pool[slot_idx];
+        if (c) {
             uint64_t now = monotonic_ms();
             pthread_mutex_lock(&c->state_lock);
             int rotated = (c->max_requests && c->streams_opened >= c->max_requests) ||
@@ -1003,13 +1030,30 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
                 *reused = 1;
                 return c;
             }
-            /* Detach unusable current conn and fall through to dial. */
-            m->current = NULL;
+            /* Detach unusable pooled conn and fall through to dial. */
+            m->pool[slot_idx] = NULL;
             pthread_mutex_unlock(&m->lock);
             conn_unref(c);
             continue;
         }
         if (m->dialing) {
+            for (int i = 0; i < m->pool_size; i++) {
+                h2mux_conn *alt = m->pool[i];
+                if (!alt)
+                    continue;
+                pthread_mutex_lock(&alt->state_lock);
+                int ok = !alt->dead && !alt->goaway_recv &&
+                         alt->active_streams < alt->peer_max_streams &&
+                         alt->next_stream_id < 0x7FFFFFF0u;
+                if (ok)
+                    alt->refcnt++;
+                pthread_mutex_unlock(&alt->state_lock);
+                if (ok) {
+                    pthread_mutex_unlock(&m->lock);
+                    *reused = 1;
+                    return alt;
+                }
+            }
             pthread_cond_wait(&m->dial_cond, &m->lock);
             pthread_mutex_unlock(&m->lock);
             continue;
@@ -1021,18 +1065,29 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
         pthread_mutex_lock(&m->lock);
         m->dialing = 0;
         m->dial_fd = -1;
+        h2mux_conn *evict = NULL;
         if (fresh && !m->stopped) {
-            /* Give m->current its own ref; caller keeps fresh's initial ref. */
+            int put = slot_idx;
+            if (m->pool[put]) {
+                for (int i = 0; i < m->pool_size; i++) {
+                    if (!m->pool[i]) {
+                        put = i;
+                        break;
+                    }
+                }
+            }
+            evict = m->pool[put];
             pthread_mutex_lock(&fresh->state_lock);
             fresh->refcnt++;
             pthread_mutex_unlock(&fresh->state_lock);
-            m->current = fresh;
+            m->pool[put] = fresh;
         }
         pthread_cond_broadcast(&m->dial_cond);
         if (m->live_conns == 0 && m->live_readers == 0)
             pthread_cond_broadcast(&m->done_cond);
         int stopped = m->stopped;
         pthread_mutex_unlock(&m->lock);
+        conn_unref(evict);
 
         if (!fresh)
             return NULL;
@@ -1203,6 +1258,9 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
     if (m->post_size < 512)
         m->post_size = 512;
 
+    m->pool_size = (ob && ob->xmux_max_conns > 1) ? ob->xmux_max_conns : 1;
+    if (m->pool_size > H2MUX_MAX_POOL)
+        m->pool_size = H2MUX_MAX_POOL;
     m->dial_fd = -1;
     pthread_mutex_init(&m->lock, NULL);
     pthread_cond_init(&m->dial_cond, NULL);
@@ -1246,11 +1304,13 @@ void nk_h2mux_stop(nk_h2mux *m)
 {
     if (!m)
         return;
-    h2mux_conn *drop_cur = NULL;
+    h2mux_conn *drops[H2MUX_MAX_POOL] = { 0 };
     pthread_mutex_lock(&m->lock);
     m->stopped = 1;
-    drop_cur = m->current;
-    m->current = NULL;
+    for (int i = 0; i < m->pool_size; i++) {
+        drops[i] = m->pool[i];
+        m->pool[i] = NULL;
+    }
     if (m->dial_fd >= 0)
         shutdown(m->dial_fd, SHUT_RDWR);
     pthread_cond_broadcast(&m->dial_cond);
@@ -1258,7 +1318,8 @@ void nk_h2mux_stop(nk_h2mux *m)
         conn_fail(c);
     pthread_mutex_unlock(&m->lock);
     signal_pump(m);
-    conn_unref(drop_cur);
+    for (int i = 0; i < H2MUX_MAX_POOL; i++)
+        conn_unref(drops[i]);
 }
 
 void nk_h2mux_free(nk_h2mux *m)
@@ -1308,6 +1369,7 @@ nk_h2mux_stream *nk_h2mux_open_head(nk_h2mux *m, const char *head, size_t head_l
         int rc = open_stream_on_conn(c, hpack, (size_t)blen, has_body, discard_body, &stream, err,
                                      errlen);
         if (rc == 0) {
+            stream->from_reused = reused;
             conn_unref(c);
             break;
         }
@@ -1374,6 +1436,17 @@ int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen)
     return 0;
 }
 
+int nk_h2mux_stream_retryable(const nk_h2mux_stream *s)
+{
+    if (!s || !s->from_reused)
+        return 0;
+    h2mux_conn *c = s->conn;
+    pthread_mutex_lock(&c->state_lock);
+    int retry = !s->headers_done && !s->aborted && (s->reset || c->dead);
+    pthread_mutex_unlock(&c->state_lock);
+    return retry;
+}
+
 int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
 {
     if (!s)
@@ -1385,12 +1458,15 @@ int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
     int ok = s->headers_done && !s->aborted;
     int eof_ok = s->remote_eof && !s->aborted && !s->reset;
     int status = s->status;
+    int retryable = s->from_reused && !s->headers_done && !s->aborted && (s->reset || c->dead);
     pthread_mutex_unlock(&c->state_lock);
     if (status >= 300) {
         snprintf(err, errlen, "h2mux: HTTP %d", status);
         return -1;
     }
     if (!ok && !eof_ok) {
+        if (retryable)
+            detach_current(c->mux, c);
         snprintf(err, errlen, "h2mux: stream reset before response");
         return -1;
     }

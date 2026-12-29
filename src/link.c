@@ -11,6 +11,7 @@ typedef struct {
 
 struct nk_link {
     raw_link *raw;
+    nk_vision_link *vision;
     nk_xhttp *xh;
     nk_ws *ws;
     nk_grpc *grpc;
@@ -35,7 +36,12 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->wg = tls->wg;
     x->dnstt_vless = x->dnstt && ob->uuid && *ob->uuid;
     x->h2mux = (tls->h2mux && nk_h2mux_is_stream_one(tls->h2mux)) ? tls->h2mux : NULL;
-    if (ob->network == NK_NET_TCP) {
+    if (ob->network == NK_NET_TCP && nk_vision_is_flow(ob->flow)) {
+        if (!(x->vision = nk_vision_link_new(ob, tls))) {
+            free(x);
+            return NULL;
+        }
+    } else if (ob->network == NK_NET_TCP) {
         x->raw = calloc(1, sizeof(*x->raw));
         if (!x->raw) {
             free(x);
@@ -96,8 +102,16 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         return -1;
     }
     uint8_t uuid[16];
-    if (!x->ob->uuid || nk_uuid_parse(x->ob->uuid, uuid) ||
-        !(*hlen = nk_vless_build_request(header, 320, uuid, udp ? 2 : 1, host, port))) {
+    if (!x->ob->uuid || nk_uuid_parse(x->ob->uuid, uuid)) {
+        snprintf(err, errlen, "invalid VLESS request");
+        return -1;
+    }
+    if (x->vision) {
+        *hlen = 0;
+        x->udp = udp;
+        return nk_vision_link_open(x->vision, x->ob, uuid, host, port, udp, err, errlen);
+    }
+    if (!(*hlen = nk_vless_build_request(header, 320, uuid, udp ? 2 : 1, host, port))) {
         snprintf(err, errlen, "invalid VLESS request");
         return -1;
     }
@@ -108,6 +122,8 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         snprintf(err, errlen, "cannot open dnstt VLESS stream");
         return -1;
     }
+    if (x->vision)
+        nk_vision_link_free(x->vision);
     if (x->raw) {
         const nk_tls_cfg *tls = x->ob->security == NK_SEC_NONE ? NULL : &x->raw->tls;
         nk_hconn *c = &x->raw->stream;
@@ -137,6 +153,10 @@ void nk_link_abort(nk_link *x)
 {
     if (!x)
         return;
+    if (x->vision) {
+        nk_vision_link_abort(x->vision);
+        return;
+    }
     if (x->ms) {
         nk_h2mux_abort(x->ms);
         return;
@@ -156,6 +176,8 @@ void nk_link_free(nk_link *x)
         return;
     if (x->fd >= 0)
         close(x->fd);
+    if (x->vision)
+        nk_vision_link_free(x->vision);
     if (x->raw) {
         nk_hconn_close(&x->raw->stream);
         free(x->raw);
@@ -173,6 +195,8 @@ void nk_link_free(nk_link *x)
 
 int nk_link_down_fd(const nk_link *x)
 {
+    if (x->vision)
+        return nk_vision_link_fd(x->vision);
     if (x->raw)
         return x->raw->stream.fd;
     if (x->ms)
@@ -193,6 +217,8 @@ int nk_link_packet_size(const nk_link *x)
 
 int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
 {
+    if (x->vision)
+        return nk_vision_link_begin_down(x->vision, err, errlen);
     if (x->raw)
         return nk_vless_read_response(&x->raw->stream, err, errlen);
     if (x->ms)
@@ -219,6 +245,8 @@ int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
 
 ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
 {
+    if (x->vision)
+        return nk_vision_link_read(x->vision, buf, len);
     if (x->raw)
         return nk_hconn_read_body(&x->raw->stream, buf, len);
     if (x->ms)
@@ -257,6 +285,8 @@ ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
 
 int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t errlen)
 {
+    if (x->vision)
+        return nk_vision_link_write(x->vision, data, len, err, errlen);
     if (x->raw)
         return nk_hconn_write(&x->raw->stream, data, len, err, errlen);
     if (x->ms)
@@ -277,6 +307,14 @@ int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t err
 int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t hlen,
                      const uint8_t *data, size_t len)
 {
+    if (x->vision) {
+        char err[256];
+        if (nk_vision_link_post_udp(x->vision, data, len, err, sizeof(err)) != 0) {
+            NK_LOGW("udp up: %s", err);
+            return -1;
+        }
+        return 0;
+    }
     if (x->xh)
         return nk_vless_post_udp(x->xh, scratch, header, hlen, data, len);
     if (x->raw || x->ms || x->ws || x->grpc || x->dnstt_vless) {

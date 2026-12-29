@@ -33,6 +33,43 @@ int nk_set_nodelay(int fd)
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
+void nk_set_tcp_keepalive(int fd)
+{
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int idle = 30;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    int idle = 30;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 10;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+#if defined(__linux__) && defined(TCP_USER_TIMEOUT)
+    /* Fail dead NAT / cellular sockets in 20s instead of Linux's ~15m retry tail. */
+    unsigned int uto = 20000;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof(uto));
+#endif
+}
+
+void nk_set_tcp_window_clamp(int fd, int clamp)
+{
+#if defined(__linux__) && defined(TCP_WINDOW_CLAMP)
+    if (clamp > 0)
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_WINDOW_CLAMP, &clamp, sizeof(clamp));
+#else
+    (void)fd;
+    (void)clamp;
+#endif
+}
+
 #define DNS_CACHE_TTL 60
 typedef struct {
     struct addrinfo *list;
@@ -626,6 +663,183 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
     return -1;
 }
 
+/* RFC 8305 Happy Eyeballs: interleave address families and stagger non-blocking
+ * dials every 250 ms so a blackholed IPv6 route falls back to IPv4 quickly. */
+#define HE_MAX_CANDS 8
+#define HE_STAGGER_MS 250ULL
+
+static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_errno, int fastopen,
+                            struct sockaddr_storage *won_addr, socklen_t *won_len)
+{
+    struct addrinfo *v4[HE_MAX_CANDS], *v6[HE_MAX_CANDS], *cands[HE_MAX_CANDS];
+    size_t n4 = 0, n6 = 0, nc = 0;
+    int first_fam = list ? list->ai_family : AF_UNSPEC;
+    for (struct addrinfo *ai = list; ai; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET6 && n6 < HE_MAX_CANDS)
+            v6[n6++] = ai;
+        else if (ai->ai_family == AF_INET && n4 < HE_MAX_CANDS)
+            v4[n4++] = ai;
+    }
+    size_t i4 = 0, i6 = 0;
+    int pick6 = (first_fam == AF_INET6);
+    while (nc < HE_MAX_CANDS && (i4 < n4 || i6 < n6)) {
+        if (pick6 && i6 < n6)
+            cands[nc++] = v6[i6++];
+        else if (!pick6 && i4 < n4)
+            cands[nc++] = v4[i4++];
+        else if (i6 < n6)
+            cands[nc++] = v6[i6++];
+        else if (i4 < n4)
+            cands[nc++] = v4[i4++];
+        pick6 = !pick6;
+    }
+    if (nc == 0)
+        return -1;
+    if (nc == 1) {
+        int fd = tcp_connect_addr(cands[0]->ai_addr, cands[0]->ai_addrlen, timeout_ms, last_errno,
+                                  fastopen);
+        if (fd >= 0 && won_addr && won_len) {
+            memcpy(won_addr, cands[0]->ai_addr, cands[0]->ai_addrlen);
+            *won_len = cands[0]->ai_addrlen;
+        }
+        return fd;
+    }
+
+    int fds[HE_MAX_CANDS];
+    for (size_t i = 0; i < HE_MAX_CANDS; i++)
+        fds[i] = -1;
+
+    uint64_t now = net_mono_ms();
+    uint64_t deadline = timeout_ms > 0 ? now + (uint64_t)timeout_ms : 0;
+    uint64_t next_launch = now;
+    size_t launched = 0, active = 0;
+    int winner = -1;
+    size_t winner_idx = 0;
+
+    for (;;) {
+        now = net_mono_ms();
+        while (launched < nc && (active == 0 || now >= next_launch)) {
+            struct addrinfo *ai = cands[launched];
+            int fd = socket(ai->ai_family, SOCK_STREAM, 0);
+            if (fd < 0) {
+                *last_errno = errno;
+                launched++;
+                continue;
+            }
+            if (protect_outbound(fd) != 0) {
+                *last_errno = EACCES;
+                close(fd);
+                for (size_t k = 0; k < launched; k++)
+                    if (fds[k] >= 0)
+                        close(fds[k]);
+                return -2;
+            }
+            if (nk_set_nonblock(fd, 1) != 0) {
+                *last_errno = errno;
+                close(fd);
+                launched++;
+                continue;
+            }
+#if defined(__linux__) && defined(TCP_FASTOPEN_CONNECT)
+            if (fastopen)
+                setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &fastopen, sizeof(fastopen));
+#endif
+            int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+            if (rc == 0) {
+                winner = fd;
+                winner_idx = launched;
+                break;
+            }
+            if (errno == EINPROGRESS || errno == EINTR) {
+                fds[launched] = fd;
+                active++;
+                launched++;
+                next_launch = now + HE_STAGGER_MS;
+                break;
+            }
+            *last_errno = errno;
+            close(fd);
+            launched++;
+        }
+        if (winner >= 0)
+            break;
+        if (active == 0)
+            break;
+        if (timeout_ms >= 0 && now >= deadline) {
+            *last_errno = ETIMEDOUT;
+            break;
+        }
+
+        struct pollfd pfds[HE_MAX_CANDS];
+        size_t map[HE_MAX_CANDS];
+        nfds_t nfds = 0;
+        for (size_t i = 0; i < launched; i++) {
+            if (fds[i] >= 0) {
+                pfds[nfds].fd = fds[i];
+                pfds[nfds].events = POLLOUT;
+                pfds[nfds].revents = 0;
+                map[nfds] = i;
+                nfds++;
+            }
+        }
+        int wait_ms = -1;
+        if (timeout_ms >= 0) {
+            uint64_t diff = deadline > now ? deadline - now : 0;
+            wait_ms = diff > (uint64_t)INT_MAX ? INT_MAX : (int)diff;
+        }
+        if (launched < nc) {
+            uint64_t sdiff = next_launch > now ? next_launch - now : 0;
+            if (wait_ms < 0 || sdiff < (uint64_t)wait_ms)
+                wait_ms = (int)sdiff;
+        }
+        int pr = poll(pfds, nfds, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            *last_errno = errno;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        for (nfds_t j = 0; j < nfds; j++) {
+            if (!pfds[j].revents)
+                continue;
+            size_t idx = map[j];
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (getsockopt(fds[idx], SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) {
+                winner = fds[idx];
+                winner_idx = idx;
+                fds[idx] = -1;
+                break;
+            }
+            *last_errno = soerr ? soerr : ECONNREFUSED;
+            close(fds[idx]);
+            fds[idx] = -1;
+            active--;
+        }
+        if (winner >= 0)
+            break;
+    }
+
+    for (size_t i = 0; i < HE_MAX_CANDS; i++) {
+        if (fds[i] >= 0)
+            close(fds[i]);
+    }
+    if (winner >= 0) {
+        if (nk_set_nonblock(winner, 0) != 0) {
+            *last_errno = errno;
+            close(winner);
+            return -1;
+        }
+        if (won_addr && won_len) {
+            memcpy(won_addr, cands[winner_idx]->ai_addr, cands[winner_idx]->ai_addrlen);
+            *won_len = cands[winner_idx]->ai_addrlen;
+        }
+    }
+    return winner;
+}
+
 static int tcp_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen,
                        int fastopen)
 {
@@ -637,6 +851,7 @@ static int tcp_connect(const char *host, int port, int timeout_ms, char *err, si
         int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno, fastopen);
         if (fd >= 0) {
             nk_set_nodelay(fd);
+            nk_set_tcp_keepalive(fd);
             return fd;
         }
         snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(last_errno));
@@ -647,6 +862,7 @@ static int tcp_connect(const char *host, int port, int timeout_ms, char *err, si
         int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno, fastopen);
         if (fd >= 0) {
             nk_set_nodelay(fd);
+            nk_set_tcp_keepalive(fd);
             return fd;
         }
         if (fd == -2) {
@@ -661,23 +877,21 @@ static int tcp_connect(const char *host, int port, int timeout_ms, char *err, si
         return -1;
 
     uint64_t expires = net_mono_ms() + res.ttl * 1000u;
-    int fd = -1;
-    for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
-        fd = tcp_connect_addr(ai->ai_addr, ai->ai_addrlen, timeout_ms, &last_errno, fastopen);
-        if (fd >= 0) {
-            dns_cache_store(host, port, SOCK_STREAM, ai->ai_addr, ai->ai_addrlen, expires);
-            break;
-        }
-        if (fd == -2) {
-            fd = -1;
-            break;
-        }
+    struct sockaddr_storage won;
+    socklen_t wonlen = 0;
+    int fd = tcp_connect_race(res.list, timeout_ms, &last_errno, fastopen, &won, &wonlen);
+    if (fd >= 0) {
+        dns_cache_store(host, port, SOCK_STREAM, (const struct sockaddr *)&won, wonlen, expires);
+    } else if (fd == -2) {
+        fd = -1;
     }
     free_resolved(&res);
     if (fd < 0)
         snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(last_errno));
-    else
+    else {
         nk_set_nodelay(fd);
+        nk_set_tcp_keepalive(fd);
+    }
     return fd;
 }
 

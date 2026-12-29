@@ -22,6 +22,11 @@ struct nk_tls_impl {
     pthread_cond_t write_cond;
     int io_lock_init;
     int write_pending;
+    int exact_records;
+    int suppress_close_notify;
+    uint8_t rec_hdr[5];
+    size_t rec_hdr_pos;
+    size_t rec_rem;
     const nk_tcp_frag_spec *frag;
     nk_tcp_frag_state frag_st;
     char cache_key[65]; /* SHA-256 hex digest of (verify, sni, alpn, ca_file) */
@@ -54,11 +59,35 @@ static int ossl_frag_read(BIO *b, char *buf, int len)
     if (!t || len <= 0)
         return 0;
     BIO_clear_retry_flags(b);
-    ssize_t n = recv(t->fd, buf, (size_t)len, 0);
+    size_t want = (size_t)len;
+    int reading_hdr = 0;
+    if (t->exact_records) {
+        if (t->rec_rem == 0) {
+            reading_hdr = 1;
+            size_t need = 5u - t->rec_hdr_pos;
+            if (want > need)
+                want = need;
+        } else if (want > t->rec_rem) {
+            want = t->rec_rem;
+        }
+    }
+    ssize_t n = recv(t->fd, buf, want, 0);
     if (n < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             BIO_set_retry_read(b);
         return -1;
+    }
+    if (n > 0 && t->exact_records) {
+        if (reading_hdr) {
+            memcpy(t->rec_hdr + t->rec_hdr_pos, buf, (size_t)n);
+            t->rec_hdr_pos += (size_t)n;
+            if (t->rec_hdr_pos == 5u) {
+                t->rec_rem = ((size_t)t->rec_hdr[3] << 8) | t->rec_hdr[4];
+                t->rec_hdr_pos = 0;
+            }
+        } else {
+            t->rec_rem -= (size_t)n;
+        }
     }
     return (int)n;
 }
@@ -366,8 +395,9 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
             SSL_set_alpn_protos(t->ssl, wire, (unsigned)o);
     }
     t->fd = fd;
+    t->exact_records = cfg->exact_records ? 1 : 0;
     t->frag = cfg->tcp_frag;
-    if (t->frag && t->frag->enabled) {
+    if ((t->frag && t->frag->enabled) || t->exact_records) {
         BIO_METHOD *bm = frag_bio_method();
         BIO *bio = bm ? BIO_new(bm) : NULL;
         if (!bio) {
@@ -552,6 +582,26 @@ int nk_tls_lib_pending(const nk_tls_impl *t)
     return has;
 }
 
+int nk_tls_lib_is_tls13(const nk_tls_impl *t)
+{
+    if (!t || !t->ssl)
+        return 0;
+#ifdef TLS1_3_VERSION
+    return SSL_version(t->ssl) == TLS1_3_VERSION;
+#else
+    return 0;
+#endif
+}
+
+void nk_tls_lib_suppress_close_notify(nk_tls_impl *t)
+{
+    if (!t)
+        return;
+    pthread_mutex_lock(&t->io_lock);
+    t->suppress_close_notify = 1;
+    pthread_mutex_unlock(&t->io_lock);
+}
+
 void nk_tls_lib_close(nk_tls_impl *t)
 {
     if (!t)
@@ -560,7 +610,8 @@ void nk_tls_lib_close(nk_tls_impl *t)
     if (t->ssl) {
         if (g_ssl_ex_idx >= 0)
             SSL_set_ex_data(t->ssl, g_ssl_ex_idx, NULL);
-        SSL_shutdown(t->ssl);
+        if (!t->suppress_close_notify)
+            SSL_shutdown(t->ssl);
         SSL_free(t->ssl);
         t->ssl = NULL;
     }

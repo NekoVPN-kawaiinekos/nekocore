@@ -39,6 +39,8 @@ struct nk_xhttp {
     char dl_host[256];
     nk_h2mux *mux;
     nk_h2mux_stream *down_mux;
+    char *down_mux_head;
+    size_t down_mux_head_len;
     nk_h2mux_stream *up_mux[XHTTP_UP_PIPELINE];
     size_t up_mux_count;
     nk_hconn up;
@@ -588,6 +590,9 @@ void nk_xhttp_free(nk_xhttp *x)
         nk_h2mux_close(x->down_mux);
         x->down_mux = NULL;
     }
+    free(x->down_mux_head);
+    x->down_mux_head = NULL;
+    x->down_mux_head_len = 0;
     for (size_t i = 0; i < x->up_mux_count; i++)
         nk_h2mux_close(x->up_mux[i]);
     x->up_mux_count = 0;
@@ -780,17 +785,22 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
     if (use_mux) {
         nk_h2mux_stream *ds =
             nk_h2mux_open_head(x->mux, tmp.head, tmp.head_len, 0, 0, err, errlen);
-        free(tmp.head);
-        if (!ds)
+        if (!ds) {
+            free(tmp.head);
             return -1;
+        }
         pthread_mutex_lock(&x->abort_lock);
         if (nk_is_stopped(&x->aborted)) {
             pthread_mutex_unlock(&x->abort_lock);
+            free(tmp.head);
             nk_h2mux_close(ds);
             snprintf(err, errlen, "xhttp: aborted");
             return -1;
         }
         x->down_mux = ds;
+        free(x->down_mux_head);
+        x->down_mux_head = tmp.head;
+        x->down_mux_head_len = tmp.head_len;
         x->down_open = 1;
         pthread_mutex_unlock(&x->abort_lock);
         return 0;
@@ -802,8 +812,38 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
 
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
 {
-    if (x->down_mux)
-        return nk_h2mux_begin_down(x->down_mux, err, errlen);
+    if (x->down_mux) {
+        int rc = nk_h2mux_begin_down(x->down_mux, err, errlen);
+        if (rc < 0 && x->down_mux_head && !nk_is_stopped(&x->aborted) &&
+            nk_h2mux_stream_retryable(x->down_mux)) {
+            /* Reused H2 connection died before responding; transparently retry once. */
+            char *saved = x->down_mux_head;
+            size_t saved_len = x->down_mux_head_len;
+            x->down_mux_head = NULL;
+            x->down_mux_head_len = 0;
+            nk_h2mux_stream *old = x->down_mux;
+            nk_h2mux_stream *fresh =
+                nk_h2mux_open_head(x->mux, saved, saved_len, 0, 0, err, errlen);
+            free(saved);
+            if (fresh) {
+                pthread_mutex_lock(&x->abort_lock);
+                if (nk_is_stopped(&x->aborted)) {
+                    pthread_mutex_unlock(&x->abort_lock);
+                    nk_h2mux_close(fresh);
+                    return -1;
+                }
+                x->down_mux = fresh;
+                pthread_mutex_unlock(&x->abort_lock);
+                nk_h2mux_close(old);
+                return nk_h2mux_begin_down(fresh, err, errlen);
+            }
+            return -1;
+        }
+        free(x->down_mux_head);
+        x->down_mux_head = NULL;
+        x->down_mux_head_len = 0;
+        return rc;
+    }
     int status = nk_hconn_read_response(&x->down, err, errlen);
     if (status < 0)
         return -1;
@@ -988,6 +1028,7 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         }
     }
 
+    int up_reused = 0;
     if (!x->mux) {
         /* Packet-up requests share a session and sequence across connections.
          * Check after pacing and before sending to avoid replaying any bytes. */
@@ -997,6 +1038,7 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
             snprintf(err, errlen, "xhttp: aborted");
             return -1;
         }
+        up_reused = x->up_open;
         if (!x->up_open) {
             if (nk_hconn_open(&x->up, x->ob->addr, x->ob->port,
                               x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err, errlen) < 0)
@@ -1148,22 +1190,57 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         return 0;
     }
 
-    if (nk_hconn_send_head(&x->up, (char *)x->up.head, x->up.head_len, body_len > 0, err,
-                           errlen) < 0)
-        goto fail;
-    if (body_len > 0) {
-        if (nk_hconn_write(&x->up, p, len, err, errlen) < 0)
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt == 1) {
+            /* Preserve the built request head across reconnect. */
+            char *saved_head = x->up.head;
+            size_t saved_cap = x->up.head_cap;
+            size_t saved_len = x->up.head_len;
+            x->up.head = NULL;
+            x->up.head_cap = x->up.head_len = 0;
+            close_upload(x);
+            if (nk_is_stopped(&x->aborted)) {
+                free(saved_head);
+                snprintf(err, errlen, "xhttp: aborted");
+                return -1;
+            }
+            if (nk_hconn_open(&x->up, x->ob->addr, x->ob->port,
+                              x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err,
+                              errlen) < 0) {
+                free(saved_head);
+                return -1;
+            }
+            x->up.head = saved_head;
+            x->up.head_cap = saved_cap;
+            x->up.head_len = saved_len;
+            x->up_open = 1;
+            x->up.label = "up";
+        }
+        if (nk_hconn_send_head(&x->up, (char *)x->up.head, x->up.head_len, body_len > 0, err,
+                               errlen) < 0) {
+            if (attempt == 0 && up_reused)
+                continue;
             goto fail;
-        if (nk_hconn_end_request(&x->up, err, errlen) < 0)
+        }
+        if (body_len > 0) {
+            if (nk_hconn_write(&x->up, p, len, err, errlen) < 0 ||
+                nk_hconn_end_request(&x->up, err, errlen) < 0) {
+                if (attempt == 0 && up_reused)
+                    continue;
+                goto fail;
+            }
+        }
+        int status = nk_hconn_read_response(&x->up, err, errlen);
+        if (status < 0) {
+            if (attempt == 0 && up_reused)
+                continue;
             goto fail;
-    }
-
-    int status = nk_hconn_read_response(&x->up, err, errlen);
-    if (status < 0)
-        goto fail;
-    if (status < 200 || status >= 300) {
-        snprintf(err, errlen, "upload request: HTTP %d", status);
-        goto fail;
+        }
+        if (status < 200 || status >= 300) {
+            snprintf(err, errlen, "upload request: HTTP %d", status);
+            goto fail;
+        }
+        break;
     }
     int drain_rc = nk_hconn_drain(&x->up);
     if (drain_rc != 0 || x->up.conn_close)

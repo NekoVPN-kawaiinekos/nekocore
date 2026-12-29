@@ -471,6 +471,109 @@ def main():
                     "streamSettings": stream,
                 }, extra_args=["--ca", cert_path] if security == "tls" else [], server_first=True)
 
+            # 3b. XTLS-Vision (TLS 1.3 & REALITY): TCP + server-first banner + XUDP + inner TLS 1.3 direct splice
+            import ssl as _ssl
+            class Tls13EchoServer(threading.Thread):
+                def __init__(self, cert, key):
+                    super().__init__(daemon=True)
+                    self.ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+                    self.ctx.minimum_version = _ssl.TLSVersion.TLSv1_3
+                    self.ctx.load_cert_chain(cert, key)
+                    self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    self.sock.bind(("127.0.0.1", 0))
+                    self.sock.listen(16)
+                    self.port = self.sock.getsockname()[1]
+                    self.running = True
+
+                def run(self):
+                    self.sock.settimeout(0.2)
+                    while self.running:
+                        try:
+                            c, _ = self.sock.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+                def _serve(self, c):
+                    try:
+                        with self.ctx.wrap_socket(c, server_side=True) as sc:
+                            while True:
+                                d = sc.recv(16384)
+                                if not d:
+                                    break
+                                sc.sendall(d)
+                    except OSError:
+                        c.close()
+
+                def stop(self):
+                    self.running = False
+                    self.sock.close()
+
+            inner_tls_echo = Tls13EchoServer(cert_path, key_path)
+            inner_tls_echo.start()
+            try:
+                for security in ("tls", "reality"):
+                    port = raw_ports[security]
+                    stream = {"network": "tcp", "security": security}
+                    if security == "tls":
+                        stream["tlsSettings"] = {"serverName": "localhost"}
+                    else:
+                        stream["realitySettings"] = {
+                            "serverName": "example.com", "publicKey": pub, "shortId": short_id,
+                            "noPq": True,
+                        }
+                    vision_ob = {
+                        "protocol": "vless",
+                        "settings": {"vnext": [{
+                            "address": "127.0.0.1", "port": port,
+                            "users": [{"id": uuid, "flow": "xtls-rprx-vision"}],
+                        }]},
+                        "streamSettings": stream,
+                    }
+                    extra = ["--ca", cert_path] if security == "tls" else ["--tls-record-fragment"]
+                    run_client_case("vision-" + security, vision_ob, check_udp=True,
+                                    extra_args=extra, server_first=True)
+
+                    # Inner TLS 1.3 through Vision (triggers CommandPaddingDirect raw TCP splice!)
+                    vsp = free_port()
+                    vcpath = os.path.join(td, f"client_vision_tls13_{security}.json")
+                    with open(vcpath, "w") as f:
+                        json.dump({
+                            "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": vsp,
+                                          "protocol": "socks"}],
+                            "outbounds": [vision_ob],
+                        }, f)
+                    vcli = subprocess.Popen([client_bin, "run", "-c", vcpath, "-q"] + extra)
+                    try:
+                        wait_port(vsp)
+                        with socket.create_connection(("127.0.0.1", vsp), timeout=5) as s:
+                            s.sendall(b"\x05\x01\x00")
+                            assert s.recv(2) == b"\x05\x00"
+                            s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") +
+                                      struct.pack("!H", inner_tls_echo.port))
+                            rep = s.recv(10)
+                            assert len(rep) == 10 and rep[1] == 0
+                            cctx = _ssl.create_default_context(cafile=cert_path)
+                            cctx.minimum_version = _ssl.TLSVersion.TLSv1_3
+                            with cctx.wrap_socket(s, server_hostname="localhost") as ts:
+                                payload = (f"vision-tls13-direct-{security}-" * 2048).encode()
+                                ts.sendall(payload)
+                                got = bytearray()
+                                while len(got) < len(payload):
+                                    chunk = ts.recv(16384)
+                                    assert chunk, f"short inner TLS read ({len(got)}/{len(payload)})"
+                                    got.extend(chunk)
+                                assert bytes(got) == payload
+                        print(f"  vision-{security} (inner TLS 1.3 direct splice {len(payload)}B): OK")
+                    finally:
+                        vcli.terminate()
+                        vcli.wait(timeout=5)
+            finally:
+                inner_tls_echo.stop()
+
             # 4. REALITY + XHTTP stream-one (20 concurrent muxed streams + UDP + server block rule)
             run_client_case(
                 "reality-xhttp-stream-one",

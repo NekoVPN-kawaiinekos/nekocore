@@ -290,8 +290,15 @@ static int xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x, nk_error 
     const nk_json *xm = nk_json_get(x, "xmux");
     if (xm && xm->type == NK_JSON_OBJECT) {
         int ka = nk_json_int(nk_json_get(xm, "hKeepAlivePeriod"), 0);
-        if (ka > 0)
+        if (ka != 0)
             ob->xmux_keepalive_sec = ka;
+        if ((v = nk_json_get(xm, "maxConnections"))) {
+            from = to = 0;
+            jrange(v, &from, &to);
+            int mc = to > 0 ? to : from;
+            if (mc > 0)
+                ob->xmux_max_conns = mc > 8 ? 8 : mc;
+        }
         if ((v = nk_json_get(xm, "hMaxRequestTimes"))) {
             from = to = 0;
             jrange(v, &from, &to);
@@ -1053,9 +1060,15 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
     if (parse_finalmask_udp(ob, a, nk_json_get(ss, "finalmask")) != 0)
         return -1;
     {
-        int mk = nk_json_int(nk_json_get(nk_json_get(ss, "sockopt"), "mark"), 0);
+        const nk_json *so = nk_json_get(ss, "sockopt");
+        int mk = nk_json_int(nk_json_get(so, "mark"), 0);
         if (mk > 0)
             ob->fwmark = (uint32_t)mk;
+        int wc = nk_json_int(nk_json_get(so, "tcpWindowClamp"), 0);
+        if (wc > 0)
+            ob->tcp_window_clamp = wc;
+        if (nk_json_bool(nk_json_get(so, "noPq"), 0))
+            ob->no_pq = 1;
     }
     return hy2_valid(ob) ? 0 : -1;
 }
@@ -1100,6 +1113,15 @@ static int raw_settings_supported(const nk_json *settings)
     return header->type == NK_JSON_OBJECT && (!nk_json_get(header, "type") || (type && none_or_empty(type)));
 }
 
+static int vless_flow_supported(const char *flow, int network, int security)
+{
+    if (!flow || !*flow)
+        return 1;
+    if (nk_vision_is_flow(flow))
+        return network == NK_NET_TCP && (security == NK_SEC_TLS || security == NK_SEC_REALITY);
+    return 0;
+}
+
 static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_error *err)
 {
     memset(ob, 0, sizeof(*ob));
@@ -1134,7 +1156,8 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     ob->security = vless_security(sec);
     if ((ss && ss->type != NK_JSON_OBJECT) || (nk_json_get(ss, "network") && !net) ||
         (nk_json_get(ss, "security") && !sec) || ob->network < 0 || ob->security < 0 ||
-        (nk_json_get(user, "flow") && (!ob->flow || *ob->flow)) ||
+        (nk_json_get(user, "flow") && !ob->flow) ||
+        !vless_flow_supported(ob->flow, ob->network, ob->security) ||
         (nk_json_get(user, "encryption") && (!encryption || !none_or_empty(encryption))) ||
         (ob->network == NK_NET_TCP &&
          (!raw_settings_supported(nk_json_get(ss, "tcpSettings")) ||
@@ -1167,6 +1190,7 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         ob->r_spiderx = jstr_dup(a, rs, "spiderX");
         ob->fingerprint = jstr_dup(a, rs, "fingerprint");
         ob->alpn = json_join_alpn(a, nk_json_get(rs, "alpn"));
+        ob->no_pq = nk_json_bool(nk_json_get(rs, "noPq"), 0);
     }
 
     if (ob->network == NK_NET_XHTTP) {
@@ -1219,9 +1243,15 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     if (parse_finalmask_tcp(ob, nk_json_get(ss, "finalmask")) != 0)
         return -1;
     {
-        int mk = nk_json_int(nk_json_get(nk_json_get(ss, "sockopt"), "mark"), 0);
+        const nk_json *so = nk_json_get(ss, "sockopt");
+        int mk = nk_json_int(nk_json_get(so, "mark"), 0);
         if (mk > 0)
             ob->fwmark = (uint32_t)mk;
+        int wc = nk_json_int(nk_json_get(so, "tcpWindowClamp"), 0);
+        if (wc > 0)
+            ob->tcp_window_clamp = wc;
+        if (nk_json_bool(nk_json_get(so, "noPq"), 0))
+            ob->no_pq = 1;
     }
     outbound_defaults(ob);
     return 0;
@@ -1497,7 +1527,8 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
     /* Preserve the legacy XHTTP default for links without a type. */
     ob->network = vless_network(type ? type : "xhttp");
     ob->security = vless_security(query_get(a, u.query, "security"));
-    if (ob->network < 0 || ob->security < 0 || (ob->flow && *ob->flow) ||
+    if (ob->network < 0 || ob->security < 0 ||
+        !vless_flow_supported(ob->flow, ob->network, ob->security) ||
         !none_or_empty(query_get(a, u.query, "encryption")) ||
         (ob->network == NK_NET_TCP && !none_or_empty(query_get(a, u.query, "headerType"))))
         return -1;

@@ -499,23 +499,31 @@ int main(void)
         const char *links =
             LINK_TCP "bogus&security=none\n"
             LINK_TCP "tcp&security=xtls\n"
-            LINK_TCP "tcp&security=tls&flow=xtls-rprx-vision\n"
+            LINK_TCP "tcp&security=tls&flow=xtls-rprx-direct\n"
+            LINK_TCP "tcp&security=none&flow=xtls-rprx-vision\n"
+            LINK_TCP "xhttp&security=tls&flow=xtls-rprx-vision\n"
             LINK_TCP "tcp&security=tls&encryption=unknown\n"
             LINK_TCP "raw&headerType=http\n"
             LINK_TCP "raw&security=tls&sni=localhost&alpn=h2%2Chttp%2F1.1\n"
             LINK_TCP "tcp&headerType=none&security=none\n"
             LINK_TCP "splithttp&path=%2Fedge\n"
-            LINK_TCP "websocket&security=tls\n";
+            LINK_TCP "websocket&security=tls\n"
+            LINK_TCP "tcp&security=tls&flow=xtls-rprx-vision&sni=localhost\n"
+            LINK_TCP "tcp&security=reality&flow=xtls-rprx-vision-udp443&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
 #undef LINK_TCP
         nk_config *c = nk_config_load_string(links, strlen(links), &err);
-        CHECK(c && nk_config_outbound_count(c, 0) == 4);
-        if (c && nk_config_outbound_count(c, 0) == 4) {
+        CHECK(c && nk_config_outbound_count(c, 0) == 6);
+        if (c && nk_config_outbound_count(c, 0) == 6) {
             nk_outbound *out = c->profiles[0].outbounds;
             CHECK(out[0].network == NK_NET_TCP && out[0].security == NK_SEC_TLS &&
                   out[0].alpn && !strcmp(out[0].alpn, "h2,http/1.1"));
             CHECK(out[1].network == NK_NET_TCP && out[1].security == NK_SEC_NONE);
             CHECK(out[2].network == NK_NET_XHTTP && !strcmp(out[2].xp_path, "/edge"));
             CHECK(out[3].network == NK_NET_WS);
+            CHECK(out[4].network == NK_NET_TCP && out[4].security == NK_SEC_TLS &&
+                  out[4].flow && !strcmp(out[4].flow, "xtls-rprx-vision"));
+            CHECK(out[5].network == NK_NET_TCP && out[5].security == NK_SEC_REALITY &&
+                  out[5].flow && !strcmp(out[5].flow, "xtls-rprx-vision-udp443"));
         }
         nk_config_free(c);
     }

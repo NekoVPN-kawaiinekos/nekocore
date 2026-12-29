@@ -16,6 +16,34 @@
 
 #define VLESS_CMD_TCP 1
 #define VLESS_CMD_UDP 2
+#define VLESS_CMD_MUX 3
+
+static int parse_vless_addons_vision(const uint8_t *addons, size_t len)
+{
+    /* Protobuf Addons { string Flow = 1; } -> 0x0a <len> <utf8> */
+    size_t o = 0;
+    while (o < len) {
+        uint8_t tag = addons[o++];
+        uint8_t wt = tag & 0x07u;
+        uint8_t field = tag >> 3;
+        if (wt == 2) {
+            if (o >= len)
+                return 0;
+            size_t flen = addons[o++];
+            if (o + flen > len)
+                return 0;
+            if (field == 1 && flen == 16 && memcmp(addons + o, "xtls-rprx-vision", 16) == 0)
+                return 1;
+            o += flen;
+        } else if (wt == 0) {
+            while (o < len && (addons[o++] & 0x80u))
+                ;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
 
 static int ct_eq16(const uint8_t a[16], const uint8_t b[16])
 {
@@ -138,24 +166,37 @@ static int read_vless_header_stream(nk_srv_inbound *inb, nk_srv_vstream *vs,
         snprintf(err, errlen, "vless: unauthorized uuid");
         return -1;
     }
+    memcpy(req->uuid, fixed + 1, 16);
     size_t addon = fixed[17];
     uint8_t skip[256];
-    if (addon > 0 && vs_read_exact(vs, skip, addon) != 0) {
-        snprintf(err, errlen, "vless: truncated addons");
+    if (addon > 0) {
+        if (vs_read_exact(vs, skip, addon) != 0) {
+            snprintf(err, errlen, "vless: truncated addons");
+            return -1;
+        }
+        req->is_vision = parse_vless_addons_vision(skip, addon);
+    }
+    uint8_t cmd = 0;
+    if (vs_read_exact(vs, &cmd, 1) != 0) {
+        snprintf(err, errlen, "vless: truncated command");
         return -1;
     }
-    uint8_t meta[4];
-    if (vs_read_exact(vs, meta, 4) != 0) {
-        snprintf(err, errlen, "vless: truncated command/port/atype");
-        return -1;
+    req->cmd = cmd;
+    if (req->cmd == VLESS_CMD_MUX && req->is_vision) {
+        /* XUDP over Vision carries target address in the first XUDP frame. */
+        return 0;
     }
-    req->cmd = meta[0];
     if (req->cmd != VLESS_CMD_TCP && req->cmd != VLESS_CMD_UDP) {
         snprintf(err, errlen, "vless: unsupported command %d", req->cmd);
         return -1;
     }
-    req->port = ((int)meta[1] << 8) | meta[2];
-    uint8_t atype = meta[3];
+    uint8_t meta[3];
+    if (vs_read_exact(vs, meta, 3) != 0) {
+        snprintf(err, errlen, "vless: truncated port/atype");
+        return -1;
+    }
+    req->port = ((int)meta[0] << 8) | meta[1];
+    uint8_t atype = meta[2];
     if (atype == 1) {
         uint8_t v4[4];
         if (vs_read_exact(vs, v4, 4) != 0)
@@ -282,6 +323,51 @@ int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, 
 }
 
 typedef struct {
+    nk_srv_stream *stream;
+    nk_vision_state st;
+    nk_vision_io io;
+} srv_vision_ctx;
+
+static ssize_t srv_vis_tls_read(void *ctx, void *buf, size_t len)
+{
+    return nk_srv_stream_read((nk_srv_stream *)ctx, buf, len);
+}
+
+static ssize_t srv_vis_tls_write(void *ctx, const void *buf, size_t len)
+{
+    return nk_srv_stream_write_all((nk_srv_stream *)ctx, buf, len) == 0 ? (ssize_t)len : -1;
+}
+
+static size_t srv_vis_drain_raw(void *ctx, void *buf, size_t len)
+{
+    return nk_srv_stream_drain_raw((nk_srv_stream *)ctx, buf, len);
+}
+
+static ssize_t srv_vis_vs_read(void *ctx, void *buf, size_t len)
+{
+    srv_vision_ctx *vc = (srv_vision_ctx *)ctx;
+    return nk_vision_read(&vc->st, &vc->io, (uint8_t *)buf, len);
+}
+
+static int srv_vis_vs_write(void *ctx, const void *buf, size_t len)
+{
+    srv_vision_ctx *vc = (srv_vision_ctx *)ctx;
+    char err[128];
+    return nk_vision_write(&vc->st, &vc->io, NULL, 0, (const uint8_t *)buf, len, err, sizeof(err));
+}
+
+static void srv_vis_vs_close(void *ctx)
+{
+    (void)ctx;
+}
+
+static int srv_vis_vs_fd(void *ctx)
+{
+    srv_vision_ctx *vc = (srv_vision_ctx *)ctx;
+    return vc->stream ? vc->stream->fd : -1;
+}
+
+typedef struct {
     nk_srv_cfg *cfg;
     nk_srv_inbound *inb;
     nk_srv_outbound *ob;
@@ -289,6 +375,7 @@ typedef struct {
     nk_srv_vstream *vs;
     int remote_fd;
     int is_udp;
+    int is_xudp;
     int idle_ms;
     volatile int *stop;
 } relay_down_ctx;
@@ -304,7 +391,20 @@ static void *relay_down_thread(void *arg)
             continue;
         if (pr <= 0)
             break;
-        if (rc->is_udp) {
+        if (rc->is_xudp) {
+            ssize_t n = recv(rc->remote_fd, buf + 8, sizeof(buf) - 8, 0);
+            if (n <= 0)
+                break;
+            /* XUDP Keep frame: [mlen=4][sid=0][status=2 Keep][opt=1 Data][plen][data] */
+            buf[0] = 0; buf[1] = 4;
+            buf[2] = 0; buf[3] = 0;
+            buf[4] = 2; buf[5] = 1;
+            buf[6] = (uint8_t)((size_t)n >> 8);
+            buf[7] = (uint8_t)((size_t)n & 0xff);
+            if (rc->vs->write(rc->vs->ctx, buf, (size_t)n + 8) != 0)
+                break;
+            nk_srv_stats_add_traffic(rc->cfg->stats, rc->inb, rc->ob, rc->email, 0, (uint64_t)n);
+        } else if (rc->is_udp) {
             ssize_t n = recv(rc->remote_fd, buf + 2, sizeof(buf) - 2, 0);
             if (n <= 0)
                 break;
@@ -423,6 +523,58 @@ int nk_srv_check_resolved_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp
            NK_ROUTE_BLOCK;
 }
 
+static int srv_read_xudp_first(nk_srv_vstream *vs, char host[256], int *port,
+                               uint8_t *payload, size_t cap, size_t *plen_out)
+{
+    uint8_t mlb[2];
+    if (vs_read_exact(vs, mlb, 2) != 0)
+        return -1;
+    size_t mlen = ((size_t)mlb[0] << 8) | mlb[1];
+    if (mlen < 8 || mlen > 512)
+        return -1;
+    uint8_t meta[512];
+    if (vs_read_exact(vs, meta, mlen) != 0)
+        return -1;
+    /* meta: [sid 2B][status=1 New][opt][net=2 UDP][port 2B][atype][addr]... */
+    if (meta[2] != 1 || meta[4] != 2)
+        return -1;
+    *port = ((int)meta[5] << 8) | meta[6];
+    uint8_t atype = meta[7];
+    size_t o = 8;
+    if (atype == 1) {
+        if (o + 4 > mlen)
+            return -1;
+        inet_ntop(AF_INET, meta + o, host, 256);
+    } else if (atype == 2) {
+        if (o + 1 > mlen)
+            return -1;
+        size_t dl = meta[o++];
+        if (!dl || o + dl > mlen || dl >= 256)
+            return -1;
+        memcpy(host, meta + o, dl);
+        host[dl] = '\0';
+    } else if (atype == 3) {
+        if (o + 16 > mlen)
+            return -1;
+        inet_ntop(AF_INET6, meta + o, host, 256);
+    } else {
+        return -1;
+    }
+    *plen_out = 0;
+    if (meta[3] & 1) {
+        uint8_t plb[2];
+        if (vs_read_exact(vs, plb, 2) != 0)
+            return -1;
+        size_t plen = ((size_t)plb[0] << 8) | plb[1];
+        if (plen > cap)
+            return -1;
+        if (plen && vs_read_exact(vs, payload, plen) != 0)
+            return -1;
+        *plen_out = plen;
+    }
+    return 0;
+}
+
 void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop)
 {
@@ -434,7 +586,51 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
         return;
     }
 
-    int is_udp = req.cmd == VLESS_CMD_UDP;
+    int use_vision = req.is_vision && vs->raw_stream &&
+                     (vs->raw_stream->kind == NK_SRV_STREAM_REALITY ||
+                      vs->raw_stream->kind == NK_SRV_STREAM_TLS);
+    if (req.is_vision && !use_vision) {
+        NK_LOGD("[%s] vless: vision requires raw TLS/REALITY transport",
+                inb->tag ? inb->tag : "in");
+        return;
+    }
+
+    srv_vision_ctx vctx;
+    nk_srv_vstream vis_vs;
+    nk_srv_vstream *io_vs = vs;
+    if (use_vision) {
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.stream = vs->raw_stream;
+        nk_vision_init(&vctx.st, req.uuid, 1);
+        vctx.io.raw_fd = vs->raw_stream->fd;
+        vctx.io.tls_read = srv_vis_tls_read;
+        vctx.io.tls_write = srv_vis_tls_write;
+        vctx.io.drain_raw = srv_vis_drain_raw;
+        vctx.io.ctx = vs->raw_stream;
+        vis_vs.ctx = &vctx;
+        vis_vs.read = srv_vis_vs_read;
+        vis_vs.write = srv_vis_vs_write;
+        vis_vs.close = srv_vis_vs_close;
+        vis_vs.fd_hint = srv_vis_vs_fd;
+        vis_vs.raw_stream = vs->raw_stream;
+        snprintf(vis_vs.client_ip, sizeof(vis_vs.client_ip), "%s", vs->client_ip);
+        io_vs = &vis_vs;
+    }
+
+    int is_xudp = (req.cmd == VLESS_CMD_MUX && use_vision);
+    int is_udp = (req.cmd == VLESS_CMD_UDP) || is_xudp;
+    uint8_t first_dgram[16384];
+    size_t first_dgram_len = 0;
+
+    if (is_xudp) {
+        if (srv_read_xudp_first(io_vs, req.host, &req.port, first_dgram, sizeof(first_dgram),
+                                &first_dgram_len) != 0) {
+            if (use_vision)
+                nk_vision_destroy(&vctx.st);
+            return;
+        }
+    }
+
     int blocked = 0;
     nk_srv_outbound *ob = NULL;
     int remote_fd = nk_srv_route_and_dial(cfg, inb, is_udp, req.host, req.port, 10000,
@@ -442,11 +638,15 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     if (blocked) {
         NK_LOGD("[%s] blocked %s %s:%d (user=%s)", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, req.email[0] ? req.email : "-");
+        if (use_vision)
+            nk_vision_destroy(&vctx.st);
         return;
     }
     if (remote_fd < 0) {
         NK_LOGD("[%s] dial %s %s:%d failed: %s", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, err);
+        if (use_vision)
+            nk_vision_destroy(&vctx.st);
         return;
     }
 
@@ -454,18 +654,34 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     if (nk_srv_check_resolved_block(cfg, inb, is_udp, req.host, req.port, remote_fd)) {
         NK_LOGD("[%s] blocked resolved %s:%d", inb->tag ? inb->tag : "in", req.host, req.port);
         close(remote_fd);
+        if (use_vision)
+            nk_vision_destroy(&vctx.st);
         return;
     }
 
+    /* VLESS response header is always sent unpadded on outer TLS before Vision starts. */
     static const uint8_t vless_ok[2] = { 0, 0 };
     if (vs->write(vs->ctx, vless_ok, 2) != 0) {
         close(remote_fd);
+        if (use_vision)
+            nk_vision_destroy(&vctx.st);
         return;
     }
 
-    NK_LOGD("[%s] %s -> %s:%d via %s (user=%s ip=%s)", inb->tag ? inb->tag : "in",
-            is_udp ? "udp" : "tcp", req.host, req.port, ob ? ob->tag : "direct",
-            req.email[0] ? req.email : "-", vs->client_ip[0] ? vs->client_ip : "-");
+    if (is_xudp && first_dgram_len > 0) {
+        if (send(remote_fd, first_dgram, first_dgram_len, NK_MSG_NOSIGNAL) < 0) {
+            close(remote_fd);
+            if (use_vision)
+                nk_vision_destroy(&vctx.st);
+            return;
+        }
+        nk_srv_stats_add_traffic(cfg->stats, inb, ob, req.email, (uint64_t)first_dgram_len, 0);
+    }
+
+    NK_LOGD("[%s] %s%s -> %s:%d via %s (user=%s ip=%s)", inb->tag ? inb->tag : "in",
+            is_udp ? "udp" : "tcp", use_vision ? "+vision" : "", req.host, req.port,
+            ob ? ob->tag : "direct", req.email[0] ? req.email : "-",
+            vs->client_ip[0] ? vs->client_ip : "-");
 
     nk_srv_active_conn conn_node;
     int cfd = vs->fd_hint ? vs->fd_hint(vs->ctx) : -1;
@@ -476,9 +692,10 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     dctx.inb = inb;
     dctx.ob = ob;
     dctx.email = req.email;
-    dctx.vs = vs;
+    dctx.vs = io_vs;
     dctx.remote_fd = remote_fd;
     dctx.is_udp = is_udp;
+    dctx.is_xudp = is_xudp;
     dctx.idle_ms = cfg->idle_timeout_ms > 0 ? cfg->idle_timeout_ms : 60000;
     dctx.stop = stop;
 
@@ -491,21 +708,52 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     if (!started) {
         nk_srv_conn_unregister(cfg->stats, &conn_node);
         close(remote_fd);
+        if (use_vision)
+            nk_vision_destroy(&vctx.st);
         return;
     }
 
     uint8_t buf[16384];
-    if (is_udp) {
+    if (is_xudp) {
+        while (!nk_is_stopped((const int *)stop)) {
+            uint8_t mlb[2];
+            if (vs_read_exact(io_vs, mlb, 2) != 0)
+                break;
+            size_t mlen = ((size_t)mlb[0] << 8) | mlb[1];
+            if (mlen < 4 || mlen > 512)
+                break;
+            uint8_t meta[512];
+            if (vs_read_exact(io_vs, meta, mlen) != 0)
+                break;
+            if (meta[2] == 3)
+                break;
+            if (!(meta[3] & 1))
+                continue;
+            uint8_t plb[2];
+            if (vs_read_exact(io_vs, plb, 2) != 0)
+                break;
+            size_t dlen = ((size_t)plb[0] << 8) | plb[1];
+            if (dlen == 0)
+                continue;
+            if (dlen > sizeof(buf))
+                break;
+            if (vs_read_exact(io_vs, buf, dlen) != 0)
+                break;
+            if (send(remote_fd, buf, dlen, NK_MSG_NOSIGNAL) < 0)
+                break;
+            nk_srv_stats_add_traffic(cfg->stats, inb, ob, req.email, (uint64_t)dlen, 0);
+        }
+    } else if (is_udp) {
         while (!nk_is_stopped((const int *)stop)) {
             uint8_t lh[2];
-            if (vs_read_exact(vs, lh, 2) != 0)
+            if (vs_read_exact(io_vs, lh, 2) != 0)
                 break;
             size_t dlen = ((size_t)lh[0] << 8) | lh[1];
             if (dlen == 0)
                 continue;
             if (dlen > sizeof(buf))
                 break;
-            if (vs_read_exact(vs, buf, dlen) != 0)
+            if (vs_read_exact(io_vs, buf, dlen) != 0)
                 break;
             if (send(remote_fd, buf, dlen, NK_MSG_NOSIGNAL) < 0)
                 break;
@@ -513,7 +761,7 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
         }
     } else {
         while (!nk_is_stopped((const int *)stop)) {
-            ssize_t n = vs->read(vs->ctx, buf, sizeof(buf));
+            ssize_t n = io_vs->read(io_vs->ctx, buf, sizeof(buf));
             if (n <= 0)
                 break;
             if (nk_write_all(remote_fd, buf, (size_t)n) != 0)
@@ -528,4 +776,6 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     pthread_join(dtid, NULL);
     nk_srv_conn_unregister(cfg->stats, &conn_node);
     close(remote_fd);
+    if (use_vision)
+        nk_vision_destroy(&vctx.st);
 }

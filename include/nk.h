@@ -49,6 +49,8 @@ typedef struct {
     const char *asset_dir; /* directory for geosite.dat/geoip.dat/.srs/.db; NULL = env/config dir */
     int tls_fragment;        /* SNI-aware TCP packet fragmentation (sing-box tls_fragment) */
     int tls_record_fragment; /* SNI-aware TLS record fragmentation (sing-box tls_record_fragment) */
+    int no_pq;               /* disable ML-KEM-768 in REALITY ClientHello (compact X25519) */
+    int tcp_window_clamp;    /* optional TCP_WINDOW_CLAMP bytes on outbound TCP, 0 = default */
 } nk_run_opts;
 
 /* ---- configuration ---- */

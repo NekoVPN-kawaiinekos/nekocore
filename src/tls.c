@@ -59,6 +59,27 @@ int nk_tls_pending(const nk_tls *t)
                          : nk_tls_lib_pending(t->u.lib);
 }
 
+int nk_tls_is_tls13(const nk_tls *t)
+{
+    if (!t)
+        return 0;
+    return t->is_reality ? 1 : nk_tls_lib_is_tls13(t->u.lib);
+}
+
+void nk_tls_suppress_close_notify(nk_tls *t)
+{
+    if (!t || t->is_reality)
+        return;
+    nk_tls_lib_suppress_close_notify(t->u.lib);
+}
+
+size_t nk_tls_drain_raw(nk_tls *t, void *buf, size_t len)
+{
+    if (!t || !buf || !len)
+        return 0;
+    return t->is_reality ? nk_reality_drain_raw(t->u.reality, buf, len) : 0;
+}
+
 void nk_tls_close(nk_tls *t)
 {
     if (!t)

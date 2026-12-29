@@ -1175,6 +1175,18 @@ int nk_srv_reality_stream_pending(const nk_srv_stream *s)
     return c && (c->app_pos < c->app_len || c->rd_pos < c->rd_len);
 }
 
+size_t nk_srv_reality_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len)
+{
+    srv_reality_conn *c = (srv_reality_conn *)s->impl;
+    if (!c || !buf || !len || c->rd_pos >= c->rd_len)
+        return 0;
+    size_t avail = c->rd_len - c->rd_pos;
+    size_t take = avail < len ? avail : len;
+    memcpy(buf, c->rd_buf + c->rd_pos, take);
+    c->rd_pos += take;
+    return take;
+}
+
 void nk_srv_reality_stream_free(nk_srv_stream *s)
 {
     srv_reality_conn *c = (srv_reality_conn *)s->impl;

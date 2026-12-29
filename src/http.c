@@ -32,6 +32,8 @@ static int open_stream(nk_hconn *c, const char *host, int port, const nk_tls_cfg
     int fd = nk_tcp_connect_http(host, port, 10000, err, errlen);
     if (fd < 0)
         return -1;
+    if (tls && tls->tcp_window_clamp > 0)
+        nk_set_tcp_window_clamp(fd, tls->tcp_window_clamp);
     c->fd = fd;
     /* Bound TLS / HTTP2 handshake against stalled middleboxes, then clear. */
     struct timeval hs_tv = { 10, 0 };
