@@ -4,6 +4,7 @@
 
 #include "nk.h"
 
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/socket.h>
