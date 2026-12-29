@@ -495,6 +495,7 @@ static int build_dl_tls_plan(const nk_outbound *dl, const nk_tls_cfg *base_tls, 
     p->tls.verify = base_tls->verify && !dl->allow_insecure;
     p->tls.max_tls12 = dl->tls_max12;
     p->tls.ca_file = base_tls->ca_file;
+    p->tls.tcp_frag = dl->tcp_frag.enabled ? &dl->tcp_frag : base_tls->tcp_frag;
     return 0;
 }
 

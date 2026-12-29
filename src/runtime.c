@@ -143,7 +143,9 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
         p->tls.reality_shortid = p->sid;
         p->tls.reality_shortid_len = p->sid_len;
     }
-    if (ob->network == NK_NET_GRPC) {
+    if (ob->network == NK_NET_TCP) {
+        p->tls.alpn = ob->alpn;
+    } else if (ob->network == NK_NET_GRPC) {
         p->h2 = 1;
         p->tls.alpn = "h2";
     } else if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
@@ -1060,7 +1062,7 @@ static int udp_bind(int tcp_fd, char *err, size_t errlen)
 
 static int net_supported(int net)
 {
-    return net == NK_NET_XHTTP || net == NK_NET_HY2 || net == NK_NET_WS ||
+    return net == NK_NET_TCP || net == NK_NET_XHTTP || net == NK_NET_HY2 || net == NK_NET_WS ||
            net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC || net == NK_NET_DNSTT ||
            net == NK_NET_WG;
 }

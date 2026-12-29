@@ -31,8 +31,9 @@ def wait_port(port, timeout=5.0):
 
 
 class TcpEchoServer(threading.Thread):
-    def __init__(self):
+    def __init__(self, greeting=b""):
         super().__init__(daemon=True)
+        self.greeting = greeting
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -53,6 +54,8 @@ class TcpEchoServer(threading.Thread):
 
     def _serve_conn(self, c):
         with c:
+            if self.greeting:
+                c.sendall(self.greeting)
             while True:
                 data = c.recv(16384)
                 if not data:
@@ -122,7 +125,7 @@ class MockFallbackDest(threading.Thread):
         self.sock.close()
 
 
-def socks5_tcp_echo(socks_port, target_host, target_port, payload):
+def socks5_tcp_echo(socks_port, target_host, target_port, payload, greeting=b""):
     with socket.create_connection(("127.0.0.1", socks_port), timeout=5.0) as s:
         s.settimeout(5.0)
         s.sendall(b"\x05\x01\x00")
@@ -142,6 +145,8 @@ def socks5_tcp_echo(socks_port, target_host, target_port, payload):
         elif hdr[3] == 3:
             ln = s.recv(1)[0]
             s.recv(ln + 2)
+        if greeting:
+            assert s.recv(len(greeting), socket.MSG_WAITALL) == greeting
         s.sendall(payload)
         got = b""
         while len(got) < len(payload):
@@ -221,9 +226,11 @@ def main():
     print(f"  keygen: OK (pub={pub[:10]}... sid={short_id})")
 
     tcp_echo = TcpEchoServer()
+    banner = TcpEchoServer(b"ready\r\n")
     udp_echo = UdpEchoServer()
     fb_dest = MockFallbackDest()
     tcp_echo.start()
+    banner.start()
     udp_echo.start()
     fb_dest.start()
 
@@ -343,6 +350,20 @@ def main():
                 ]
             },
         }
+        raw_ports = {security: free_port() for security in ("none", "tls", "reality")}
+        for security, port in raw_ports.items():
+            stream = {"network": "tcp", "security": security}
+            if security == "tls":
+                stream["tlsSettings"] = {"certificates": [
+                    {"certificateFile": cert_path, "keyFile": key_path}]}
+            elif security == "reality":
+                stream["realitySettings"] = {
+                    "dest": f"127.0.0.1:{fb_dest.port}", "serverNames": ["example.com"],
+                    "privateKey": priv, "shortIds": [short_id]}
+            srv_cfg["inbounds"].append({
+                "tag": "raw-" + security, "listen": "127.0.0.1", "port": port,
+                "protocol": "vless", "settings": {"clients": [{"id": uuid}]},
+                "streamSettings": stream})
         srv_cfg_path = os.path.join(td, "server.json")
         with open(srv_cfg_path, "w") as f:
             json.dump(srv_cfg, f)
@@ -359,7 +380,7 @@ def main():
         srv.stdin.write(json.dumps(srv_cfg).encode())
         srv.stdin.close()
         try:
-            for p in (p_reality, p_tls_xhttp, p_xhttp_h1, p_ws, p_hu, p_grpc):
+            for p in (p_reality, p_tls_xhttp, p_xhttp_h1, p_ws, p_hu, p_grpc, *raw_ports.values()):
                 wait_port(p)
             idle_rss = read_rss_kib(srv.pid)
 
@@ -377,7 +398,7 @@ def main():
             print("  REALITY active-probe fallback: OK")
 
             def run_client_case(name, outbound, check_udp=True, check_block=False,
-                                extra_args=None, parallel=1, expect_reject=False):
+                            extra_args=None, parallel=1, expect_reject=False, server_first=False):
                 sp = free_port()
                 ccfg = {
                     "inbounds": [
@@ -419,7 +440,8 @@ def main():
                         assert not errs, f"{name} parallel errors: {errs}"
                     else:
                         msg = (f"hello-{name}-" * 512).encode()
-                        got = socks5_tcp_echo(sp, "127.0.0.1", tcp_echo.port, msg)
+                        echo = banner if server_first else tcp_echo
+                        got = socks5_tcp_echo(sp, "127.0.0.1", echo.port, msg, echo.greeting)
                         assert got == msg, f"{name} TCP mismatch ({len(got)} vs {len(msg)})"
                     if check_udp:
                         umsg = f"udp-{name}-payload-12345".encode()
@@ -433,6 +455,21 @@ def main():
                 finally:
                     cli.terminate()
                     cli.wait(timeout=5)
+
+            for security, port in raw_ports.items():
+                stream = {"network": "tcp" if security == "none" else "raw",
+                          "security": security}
+                if security == "tls":
+                    stream["tlsSettings"] = {"serverName": "localhost"}
+                    stream["sockopt"] = {"tls_fragment": "record"}
+                elif security == "reality":
+                    stream["realitySettings"] = {
+                        "serverName": "example.com", "publicKey": pub, "shortId": short_id}
+                run_client_case("raw-" + security, {
+                    "protocol": "vless", "settings": {"vnext": [{
+                        "address": "127.0.0.1", "port": port, "users": [{"id": uuid}]}]},
+                    "streamSettings": stream,
+                }, extra_args=["--ca", cert_path] if security == "tls" else [], server_first=True)
 
             # 4. REALITY + XHTTP stream-one (20 concurrent muxed streams + UDP + server block rule)
             run_client_case(
@@ -820,6 +857,7 @@ def main():
             srv.terminate()
             srv.wait(timeout=5)
             tcp_echo.stop()
+            banner.stop()
             udp_echo.stop()
             fb_dest.stop()
 

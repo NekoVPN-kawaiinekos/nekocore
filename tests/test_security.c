@@ -148,6 +148,32 @@ static void test_http1_security(void)
 {
     char err[128];
 
+    /* A CDN may send one or more interim responses. Only final headers
+     * belong in the subscription pipe, and 101 still switches protocols. */
+    {
+        int sv[2];
+        REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+        nk_hconn c;
+        init_hconn_fd(&c, sv[0]);
+        const char wire[] = "HTTP/1.1 103 Early Hints\r\nLink: <a>\r\n\r\n"
+                            "HTTP/1.1 100 Continue\r\n\r\n"
+                            "HTTP/1.1 204 No Content\r\n\r\n"
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        REQUIRE(!nk_write_all(sv[1], wire, sizeof(wire) - 1));
+        FILE *headers = tmpfile();
+        REQUIRE(headers && nk_http1_response(&c, headers, err, sizeof(err)) == 204);
+        REQUIRE(ftell(headers) == 4);
+        fclose(headers);
+        REQUIRE(nk_http1_response(&c, NULL, err, sizeof(err)) == 101 && c.hdr_upgrade_ws);
+        for (int i = 0; i < 9; i++) {
+            const char info[] = "HTTP/1.1 103 Early Hints\r\n\r\n";
+            REQUIRE(!nk_write_all(sv[1], info, sizeof(info) - 1));
+        }
+        REQUIRE(nk_http1_response(&c, NULL, err, sizeof(err)) < 0);
+        nk_hconn_close(&c);
+        close(sv[1]);
+    }
+
     /* A: Chunked response with CRLF split across tiny 1-byte writes and 2-byte reads */
     {
         int sv[2];

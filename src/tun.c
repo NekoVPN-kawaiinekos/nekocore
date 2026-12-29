@@ -89,9 +89,16 @@ typedef struct tcp_sess {
 } tcp_sess;
 
 typedef struct {
+    ip_addr_t src, dst;
+    uint16_t sport, dport;
+} udp_tuple;
+
+typedef struct {
     uint8_t data[UDP_Q_SLOTS][TUN_MTU];
     uint16_t len[UDP_Q_SLOTS];
     unsigned head, tail, count;
+    /* TUN thread only. Nonzero dport reserves this queue for a successor. */
+    udp_tuple next;
 } udp_queue;
 
 typedef struct {
@@ -169,6 +176,7 @@ struct tun_ctx {
     int nsessions, max_tcp, max_udp;
 
     udp_flow flows[TUN_MAX_UDP];
+    unsigned pending_udp;
     unsigned long tick;
 };
 
@@ -548,73 +556,20 @@ static void flow_stop(udp_flow *f)
     f->direct_fd = -1;
 }
 
-static void flow_reap(tun_ctx *c)
+static udp_flow *flow_start(tun_ctx *c, udp_flow *f, const udp_tuple *key, udp_queue *queue)
 {
-    uint32_t now = monotonic_ms();
-    for (int i = 0; i < c->max_udp; i++) {
-        udp_flow *f = &c->flows[i];
-        if (!f->active)
-            continue;
-        if (__atomic_load_n(&f->worker_done, __ATOMIC_ACQUIRE)) {
-            flow_stop(f);
-            continue;
-        }
-        uint32_t last = __atomic_load_n(&f->last_activity, __ATOMIC_RELAXED);
-        uint32_t timeout = f->dst_port == 53 ? 30000u : 120000u;
-        /* A worker can refresh last_activity after the clock sample. */
-        if (nk_is_stopped(&f->stop) || (int32_t)(now - last) >= (int32_t)timeout)
-            flow_signal_stop(f);
-    }
-}
-
-static udp_flow *flow_get(tun_ctx *c, const ip_addr_t *src, const ip_addr_t *dst,
-                          uint16_t sport, uint16_t dport)
-{
-    /* The workers own a pointer into this fixed array. Prefer an idle or
-     * already-finished slot so we never stall the TUN loop on pthread_join. */
-    udp_flow *free_slot = NULL;
-    udp_flow *done_slot = NULL;
-    udp_flow *lru_slot = NULL;
-    for (int i = 0; i < c->max_udp; i++) {
-        udp_flow *cur = &c->flows[i];
-        if (!cur->active) {
-            if (!free_slot)
-                free_slot = cur;
-            continue;
-        }
-        if (__atomic_load_n(&cur->worker_done, __ATOMIC_ACQUIRE)) {
-            if (!done_slot)
-                done_slot = cur;
-            continue;
-        }
-        if (!nk_is_stopped(&cur->stop) &&
-            ip_addr_eq(&cur->src_ip, src) && ip_addr_eq(&cur->dst_ip, dst) &&
-            cur->src_port == sport && cur->dst_port == dport) {
-            cur->used = ++c->tick;
-            return cur;
-        }
-        if (!lru_slot || cur->used < lru_slot->used)
-            lru_slot = cur;
-    }
-    udp_flow *f = free_slot ? free_slot : done_slot;
-    if (!f) {
-        if (lru_slot)
-            flow_signal_stop(lru_slot);
-        return NULL;
-    }
-    if (f->active)
-        flow_stop(f);
     f->direct_fd = -1;
     f->ctx = c;
-    f->src_ip = *src;
-    f->dst_ip = *dst;
-    f->src_port = sport;
-    f->dst_port = dport;
-    if (!ipaddr_ntoa_r(dst, f->host, sizeof(f->host))) {
+    f->src_ip = key->src;
+    f->dst_ip = key->dst;
+    f->src_port = key->sport;
+    f->dst_port = key->dport;
+    if (!ipaddr_ntoa_r(&f->dst_ip, f->host, sizeof(f->host))) {
+        free(queue);
         memset(f, 0, sizeof(*f));
         return NULL;
     }
-    f->txq = (udp_queue *)calloc(1, sizeof(*f->txq));
+    f->txq = queue ? queue : calloc(1, sizeof(*f->txq));
     if (!f->txq) {
         memset(f, 0, sizeof(*f));
         return NULL;
@@ -640,6 +595,96 @@ static udp_flow *flow_get(tun_ctx *c, const ip_addr_t *src, const ip_addr_t *dst
     f->used = ++c->tick;
     NK_LOGD("tun udp flow created");
     return f;
+}
+
+static void flow_reap(tun_ctx *c)
+{
+    uint32_t now = monotonic_ms();
+    for (int i = 0; i < c->max_udp; i++) {
+        udp_flow *f = &c->flows[i];
+        if (!f->active)
+            continue;
+        if (__atomic_load_n(&f->worker_done, __ATOMIC_ACQUIRE)) {
+            udp_queue *queue = f->txq;
+            if (queue->next.dport) {
+                /* No workers remain on this queue. Move it to the new
+                 * flow without allocating another eight MTU buffers. */
+                udp_tuple next = queue->next;
+                queue->next.dport = 0;
+                f->txq = NULL;
+                c->pending_udp--;
+                flow_stop(f);
+                flow_start(c, f, &next, queue);
+            } else {
+                flow_stop(f);
+            }
+            continue;
+        }
+        if (f->txq->next.dport)
+            continue; /* Already stopping for a replacement. */
+        uint32_t last = __atomic_load_n(&f->last_activity, __ATOMIC_RELAXED);
+        uint32_t timeout = f->dst_port == 53 ? 30000u : 120000u;
+        /* A worker can refresh last_activity after the clock sample. */
+        if (nk_is_stopped(&f->stop) || (int32_t)(now - last) >= (int32_t)timeout)
+            flow_signal_stop(f);
+    }
+}
+
+static udp_flow *flow_get(tun_ctx *c, const ip_addr_t *src, const ip_addr_t *dst,
+                          uint16_t sport, uint16_t dport)
+{
+    /* The workers own a pointer into this fixed array. Prefer an idle or
+     * already-finished slot so we never stall the TUN loop on pthread_join. */
+    udp_flow *free_slot = NULL;
+    udp_flow *done_slot = NULL;
+    udp_flow *lru_slot = NULL;
+    for (int i = 0; i < c->max_udp; i++) {
+        udp_flow *cur = &c->flows[i];
+        if (!cur->active) {
+            if (!free_slot)
+                free_slot = cur;
+            continue;
+        }
+        const udp_tuple *next = &cur->txq->next;
+        if (next->dport) {
+            if (next->sport == sport && next->dport == dport &&
+                ip_addr_eq(&next->src, src) && ip_addr_eq(&next->dst, dst))
+                return cur;
+            continue;
+        }
+        if (__atomic_load_n(&cur->worker_done, __ATOMIC_ACQUIRE)) {
+            if (!done_slot)
+                done_slot = cur;
+            continue;
+        }
+        if (!nk_is_stopped(&cur->stop) &&
+            ip_addr_eq(&cur->src_ip, src) && ip_addr_eq(&cur->dst_ip, dst) &&
+            cur->src_port == sport && cur->dst_port == dport) {
+            cur->used = ++c->tick;
+            return cur;
+        }
+        if (!lru_slot || cur->used < lru_slot->used)
+            lru_slot = cur;
+    }
+    udp_flow *f = free_slot ? free_slot : done_slot;
+    udp_tuple key = { *src, *dst, sport, dport };
+    if (f) {
+        if (f->active)
+            flow_stop(f);
+        return flow_start(c, f, &key, NULL);
+    }
+    if (!lru_slot)
+        return NULL; /* Every slot already has a queued replacement. */
+
+    /* Both upload loops check stop under the queue lock before dequeuing.
+     * After this barrier the old worker can finish its in-flight packet,
+     * but cannot send the new flow's datagrams to the old destination. */
+    flow_signal_stop(lru_slot);
+    udp_queue *queue = lru_slot->txq;
+    queue->head = queue->tail = queue->count = 0;
+    queue->next = key;
+    c->pending_udp++;
+    return lru_slot;
 }
 
 static void flow_send(tun_ctx *c, udp_flow *f, const uint8_t *data, size_t len)
@@ -1888,6 +1933,8 @@ int nk_tun_run(int tun_fd, int mtu, int vnet, int control, int max_conns, const 
             sys_check_timeouts();
             flow_reap(&c);
             last_timer = now;
+        } else if (c.pending_udp) {
+            flow_reap(&c);
         }
 
         if (c.agg_len)

@@ -249,6 +249,7 @@ typedef struct {
     int32_t h2_init_window;
     uint32_t h2_max_frame;
     int h2_headers_done;
+    unsigned h2_interim;
     int h2_stream_done;
     unsigned char *h2_frame;
     uint32_t h2_frame_cap;
@@ -266,6 +267,8 @@ typedef struct {
     uint32_t h2_recv_stream_unacked;
 } nk_hconn;
 
+int nk_hconn_open_raw(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls,
+                      char *err, size_t errlen);
 int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
                   char *err, size_t errlen);
 void nk_hconn_close(nk_hconn *c);

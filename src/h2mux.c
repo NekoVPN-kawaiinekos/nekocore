@@ -58,6 +58,7 @@ struct nk_h2mux_stream {
     int32_t peer_stream_window;
     uint32_t recv_stream_unacked;
     int headers_done;
+    unsigned interim;
     int status;
     int remote_eof;
     int reset;
@@ -496,8 +497,10 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
     }
 
     case H2_FRAME_GOAWAY: {
-        uint32_t last_sid = len >= 8 ? (be32(frame) & 0x7FFFFFFF) : 0;
-        uint32_t errcode = len >= 8 ? be32(frame + 4) : 0;
+        if (sid || len < 8)
+            return -1;
+        uint32_t last_sid = be32(frame) & 0x7FFFFFFF;
+        uint32_t errcode = be32(frame + 4);
         NK_LOGD("h2mux: GOAWAY last_stream=%u error=0x%x", last_sid, errcode);
         int empty = 0;
         pthread_mutex_lock(&c->state_lock);
@@ -540,14 +543,16 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
             if (s) {
                 if (type == H2_FRAME_HEADERS && !s->headers_done) {
                     s->status = nk_h2_indexed_status(frame, len, flags);
-                    if (s->status >= 300) {
+                    if (s->status >= 300 || s->status == 101 ||
+                        (s->status && s->status < 200 &&
+                         ((flags & H2_FLAG_END_STREAM) || ++s->interim > 8))) {
                         s->aborted = 1;
                         pthread_cond_broadcast(&c->tx_cond);
                     }
                 }
                 if (type == H2_FRAME_HEADERS && (flags & H2_FLAG_END_STREAM))
                     s->remote_eof = 1;
-                if (flags & H2_FLAG_END_HEADERS)
+                if ((flags & H2_FLAG_END_HEADERS) && (!s->status || s->status >= 200))
                     s->headers_done = 1;
                 if (s->headers_done || s->remote_eof || s->aborted)
                     pthread_cond_signal(&s->rx_cond);

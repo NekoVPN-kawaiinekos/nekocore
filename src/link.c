@@ -4,7 +4,13 @@
 #include <errno.h>
 #include <unistd.h>
 
+typedef struct {
+    nk_hconn stream;
+    nk_tls_cfg tls;
+} raw_link;
+
 struct nk_link {
+    raw_link *raw;
     nk_xhttp *xh;
     nk_ws *ws;
     nk_grpc *grpc;
@@ -29,7 +35,15 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->wg = tls->wg;
     x->dnstt_vless = x->dnstt && ob->uuid && *ob->uuid;
     x->h2mux = tls->h2mux;
-    if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
+    if (ob->network == NK_NET_TCP) {
+        x->raw = calloc(1, sizeof(*x->raw));
+        if (!x->raw) {
+            free(x);
+            return NULL;
+        }
+        x->raw->stream.fd = -1;
+        x->raw->tls = *tls;
+    } else if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
         if (!(x->ws = nk_ws_new(ob, tls))) {
             free(x);
             return NULL;
@@ -94,6 +108,20 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         snprintf(err, errlen, "cannot open dnstt VLESS stream");
         return -1;
     }
+    if (x->raw) {
+        const nk_tls_cfg *tls = x->ob->security == NK_SEC_NONE ? NULL : &x->raw->tls;
+        nk_hconn *c = &x->raw->stream;
+        if (nk_hconn_open_raw(c, x->ob->addr, x->ob->port, tls, err, errlen) < 0)
+            return -1;
+        /* Server-first TCP protocols need the destination before any payload.
+         * UDP keeps the request and its first length-prefixed datagram together. */
+        if (!udp) {
+            if (nk_hconn_write(c, header, *hlen, err, errlen) < 0)
+                return -1;
+            *hlen = 0;
+        }
+        return 0;
+    }
     if (x->ws)
         return nk_ws_open(x->ws, err, errlen);
     if (x->grpc)
@@ -128,6 +156,10 @@ void nk_link_free(nk_link *x)
         return;
     if (x->fd >= 0)
         close(x->fd);
+    if (x->raw) {
+        nk_hconn_close(&x->raw->stream);
+        free(x->raw);
+    }
     if (x->ms)
         nk_h2mux_close(x->ms);
     if (x->ws)
@@ -141,6 +173,8 @@ void nk_link_free(nk_link *x)
 
 int nk_link_down_fd(const nk_link *x)
 {
+    if (x->raw)
+        return x->raw->stream.fd;
     if (x->ms)
         return -1;
     if (x->ws)
@@ -159,6 +193,8 @@ int nk_link_packet_size(const nk_link *x)
 
 int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
 {
+    if (x->raw)
+        return nk_vless_read_response(&x->raw->stream, err, errlen);
     if (x->ms)
         return nk_h2mux_begin_down(x->ms, err, errlen);
     if (x->ws)
@@ -183,6 +219,8 @@ int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
 
 ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
 {
+    if (x->raw)
+        return nk_hconn_read_body(&x->raw->stream, buf, len);
     if (x->ms)
         return nk_h2mux_read(x->ms, buf, len);
     if (x->ws)
@@ -219,6 +257,8 @@ ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
 
 int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t errlen)
 {
+    if (x->raw)
+        return nk_hconn_write(&x->raw->stream, data, len, err, errlen);
     if (x->ms)
         return nk_h2mux_write(x->ms, data, len, err, errlen);
     if (x->ws)
@@ -239,7 +279,7 @@ int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t
 {
     if (x->xh)
         return nk_vless_post_udp(x->xh, scratch, header, hlen, data, len);
-    if (x->ms || x->ws || x->grpc || x->dnstt_vless) {
+    if (x->raw || x->ms || x->ws || x->grpc || x->dnstt_vless) {
         size_t max = (size_t)nk_link_packet_size(x);
         if (len > 65535 || hlen + 2 > max)
             return -1;

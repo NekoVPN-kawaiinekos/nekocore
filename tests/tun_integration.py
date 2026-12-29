@@ -63,6 +63,8 @@ class PacketUp(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"\x00\x00" + data)
+        if cmd == 2 and data.endswith(b"-first"):
+            self.wfile.write(uploads.get(timeout=5))
         if data == b"socks":
             # Keep the download alive across both upload socket lifetimes.
             for expected in (b"idle", b"again"):
@@ -170,6 +172,20 @@ def check_udp(client):
             assert reply[:6] == struct.pack("!HHH", 53, port, 8 + len(data))
             assert reply[6:8] != bytes(2) and reply[8:] == data
 
+    # Several replacements may be draining at once. A second packet for
+    # the same pending flow must retain its port and position in the queue.
+    ports = range(32001, 32005)
+    received = {port: [] for port in ports}
+    for port in ports:
+        for suffix in (b"-first", b"-second"):
+            client.send(packet(V4, 17, udp(port, struct.pack("!H", port) + suffix)))
+    for _ in range(2 * len(ports)):
+        reply = receive(client, V4, 17)
+        port = struct.unpack_from("!H", reply, 2)[0]
+        assert reply[8:10] == struct.pack("!H", port)
+        received[port].append(reply[10:])
+    assert all(items == [b"-first", b"-second"] for items in received.values())
+
 
 def tcp(port, seq, ack, flags, data=b""):
     return struct.pack("!HHIIBBHHH", 32000, port, seq, ack, 0x50, flags, 8192, 0, 0) + data
@@ -258,7 +274,7 @@ def deny_socket(channel, inbound):
                 assert outbound.getsockname()[1] == 0
 
 
-def check(core, profile, missing_fd=False, busy=False, protect=False):
+def check(core, profile, missing_fd=False, busy=False, protect=False, low_memory=False):
     with ExitStack() as stack:
         listener = stack.enter_context(socket.socket(socket.AF_UNIX))
         name = "nekocore-" + uuid.uuid4().hex
@@ -269,7 +285,10 @@ def check(core, profile, missing_fd=False, busy=False, protect=False):
         stack.enter_context(client)
         stack.enter_context(tun)
         client.settimeout(3)
-        process = subprocess.Popen([core, "run", "--tun-socket", name])
+        cmd = [core, "run", "--tun-socket", name]
+        if low_memory:
+            cmd.extend(["--max-conns", "6"])
+        process = subprocess.Popen(cmd)
         try:
             channel = stack.enter_context(listener.accept()[0])
             channel.settimeout(3)
@@ -369,7 +388,9 @@ def main(core):
             uplinkHTTPMethod="GET", uplinkDataPlacement="header",
             scMaxEachPostBytes=1024, uplinkChunkSize=256,
             xPaddingObfsMode=True, xPaddingBytes="100-100", xPaddingMethod="tokenish")
-        check(core, profile)
+        # Lite's low-memory mode has six UDP slots. All 22 IPv4/IPv6 flows
+        # must receive their first reply without a client retry.
+        check(core, profile, low_memory=True)
         assert server.full_packet
         server.shutdown()
     print("tun_integration ok")

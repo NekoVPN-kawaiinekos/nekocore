@@ -189,6 +189,7 @@ int main(void)
         "\"extra\":{\"headers\":{\"User-Agent\":\"inner-ua\",\"X-Inner\":\"two\",\"Cookie\":\"b=2\"},"
         "\"xmux\":{\"hKeepAlivePeriod\":15,\"hMaxRequestTimes\":\"400-800\",\"hMaxReusableSecs\":\"60-120\"},"
         "\"downloadSettings\":{\"address\":\"5.6.7.8\",\"port\":8443,\"network\":\"xhttp\",\"security\":\"tls\","
+        "\"sockopt\":{\"tls_fragment\":\"record\"},"
         "\"tlsSettings\":{\"serverName\":\"dl.example.com\",\"alpn\":[\"h2\"]},"
         "\"xhttpSettings\":{\"host\":\"dl.example.com\",\"path\":\"/dl\",\"headers\":{\"X-Dl\":\"ok\"}}}}}}}]}";
     memset(&err, 0, sizeof(err));
@@ -225,6 +226,8 @@ int main(void)
             CHECK(ob->dl_ob->security == NK_SEC_TLS && ob->dl_ob->sni &&
                   !strcmp(ob->dl_ob->sni, "dl.example.com"));
             CHECK(ob->dl_ob->xp_path && !strcmp(ob->dl_ob->xp_path, "/dl"));
+            CHECK(ob->dl_ob->tcp_frag.enabled && ob->dl_ob->tcp_frag.sni_split_record &&
+                  !ob->dl_ob->tcp_frag.sni_split_packet && !ob->tcp_frag.enabled);
             CHECK(ob->dl_ob->nheaders == 1 && !strcmp(ob->dl_ob->headers[0].key, "X-Dl"));
         }
         nk_xhttp_opts opts;
@@ -489,6 +492,67 @@ int main(void)
         }
     }
 #endif
+
+    /* Reject unknown transports and unsupported wire formats even in a mixed list. */
+    {
+#define LINK_TCP "vless://11111111-1111-4111-8111-111111111111@localhost:443?type="
+        const char *links =
+            LINK_TCP "bogus&security=none\n"
+            LINK_TCP "tcp&security=xtls\n"
+            LINK_TCP "tcp&security=tls&flow=xtls-rprx-vision\n"
+            LINK_TCP "tcp&security=tls&encryption=unknown\n"
+            LINK_TCP "raw&headerType=http\n"
+            LINK_TCP "raw&security=tls&sni=localhost&alpn=h2%2Chttp%2F1.1\n"
+            LINK_TCP "tcp&headerType=none&security=none\n"
+            LINK_TCP "splithttp&path=%2Fedge\n"
+            LINK_TCP "websocket&security=tls\n";
+#undef LINK_TCP
+        nk_config *c = nk_config_load_string(links, strlen(links), &err);
+        CHECK(c && nk_config_outbound_count(c, 0) == 4);
+        if (c && nk_config_outbound_count(c, 0) == 4) {
+            nk_outbound *out = c->profiles[0].outbounds;
+            CHECK(out[0].network == NK_NET_TCP && out[0].security == NK_SEC_TLS &&
+                  out[0].alpn && !strcmp(out[0].alpn, "h2,http/1.1"));
+            CHECK(out[1].network == NK_NET_TCP && out[1].security == NK_SEC_NONE);
+            CHECK(out[2].network == NK_NET_XHTTP && !strcmp(out[2].xp_path, "/edge"));
+            CHECK(out[3].network == NK_NET_WS);
+        }
+        nk_config_free(c);
+    }
+
+    {
+        const char *streams[] = {
+            "{\"network\":\"raw\",\"security\":\"tls\","
+                "\"sockopt\":{\"tls_fragment\":\"segment\",\"tls_fragment_fallback_delay\":\"9999999999999999m\"}}",
+            "{\"network\":\"splithttp\",\"splithttpSettings\":{\"path\":\"/edge\"}}",
+            "{\"network\":\"tcp\",\"rawSettings\":{\"header\":{\"type\":\"http\"}}}",
+            "{\"network\":\"raw\",\"tcpSettings\":{\"header\":{\"type\":12}}}",
+            "{\"network\":\"tcp\",\"security\":\"unknown\"}",
+            "{\"network\":\"unknown\"}",
+            "{\"network\":\"xhttp\",\"xhttpSettings\":{\"downloadSettings\":{\"port\":70000}}}",
+            "{\"network\":\"xhttp\",\"xhttpSettings\":{\"downloadSettings\":{\"network\":\"ws\"}}}",
+        };
+        for (size_t i = 0; i < sizeof(streams) / sizeof(*streams); i++) {
+            char text[512];
+            int n = snprintf(text, sizeof(text),
+                "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{"
+                "\"address\":\"localhost\",\"users\":[{\"id\":\"11111111-1111-4111-8111-111111111111\"}]}]},"
+                "\"streamSettings\":%s}]}", streams[i]);
+            CHECK(n > 0 && (size_t)n < sizeof(text));
+            nk_config *c = nk_config_load_string(text, strlen(text), &err);
+            CHECK(c && nk_config_outbound_count(c, 0) == (i < 2));
+            if (c && nk_config_outbound_count(c, 0)) {
+                nk_outbound *out = c->profiles[0].outbounds;
+                if (i == 0) {
+                    CHECK(out->network == NK_NET_TCP && out->tcp_frag.sni_split_packet &&
+                          out->tcp_frag.fallback_delay_ms == 500);
+                } else if (i == 1) {
+                    CHECK(out->network == NK_NET_XHTTP && !strcmp(out->xp_path, "/edge"));
+                }
+            }
+            nk_config_free(c);
+        }
+    }
 
     /* Regression checks: type confusion, missing fields, CRLF, NULL err, port bounds */
     {

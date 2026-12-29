@@ -25,7 +25,7 @@ static void jrange(const nk_json *v, int *from, int *to)
     if (!v)
         return;
     if (v->type == NK_JSON_NUMBER) {
-        *from = *to = (int)v->u.number;
+        *from = *to = nk_json_int(v, 0);
     } else if (v->type == NK_JSON_STRING && v->u.string.ptr) {
         const char *s = v->u.string.ptr;
         char *end = NULL;
@@ -135,34 +135,38 @@ static void merge_headers(nk_outbound *ob, nk_arena *a, const nk_json *h)
     ob->nheaders = n;
 }
 
-static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err);
+static int parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err);
+static int parse_finalmask_tcp(nk_outbound *ob, const nk_json *fm);
+static void parse_tls_frag_fields(nk_tcp_frag_spec *f, const nk_json *obj);
+static int vless_security(const char *sec);
 
-static void parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json *ds, nk_error *err)
+static int parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json *ds, nk_error *err)
 {
-    if (!ds || ds->type != NK_JSON_OBJECT)
-        return;
+    if (ds->type != NK_JSON_OBJECT)
+        return -1;
+    const char *net = jstr(ds, "network");
+    if (nk_json_get(ds, "network") && (!net || (strcmp(net, "xhttp") && strcmp(net, "splithttp"))))
+        return -1;
     nk_outbound *dl = (nk_outbound *)nk_arena_calloc(a, sizeof(*dl));
     if (!dl)
-        return;
+        return -1;
     dl->tag = nk_arena_strdup(a, "download");
     dl->addr = jstr_dup(a, ds, "address");
     if (!dl->addr || !*dl->addr)
         dl->addr = ob->addr;
     dl->port = nk_json_int(nk_json_get(ds, "port"), ob->port > 0 ? ob->port : 443);
     if (dl->port < 1 || dl->port > 65535 || !dl->addr || nk_has_ctl_or_space(dl->addr))
-        return;
+        return -1;
     dl->uuid = ob->uuid;
     dl->network = NK_NET_XHTTP;
 
     const char *sec = jstr(ds, "security");
-    if (sec && !strcmp(sec, "tls"))
-        dl->security = NK_SEC_TLS;
-    else if (sec && !strcmp(sec, "reality"))
-        dl->security = NK_SEC_REALITY;
-    else if (sec && !strcmp(sec, "none"))
-        dl->security = NK_SEC_NONE;
-    else
-        dl->security = ob->security;
+    dl->security = sec && *sec ? vless_security(sec) : ob->security;
+    if (dl->security < 0 || (!sec && nk_json_get(ds, "security")) ||
+        parse_finalmask_tcp(dl, nk_json_get(ds, "finalmask")) < 0)
+        return -1;
+    parse_tls_frag_fields(&dl->tcp_frag, ds);
+    parse_tls_frag_fields(&dl->tcp_frag, nk_json_get(ds, "sockopt"));
 
     const nk_json *ts = nk_json_get(ds, "tlsSettings");
     if (ts && ts->type == NK_JSON_OBJECT) {
@@ -187,8 +191,10 @@ static void parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json 
     }
 
     const nk_json *dxs = nk_json_get(ds, "xhttpSettings");
-    if (dxs && dxs->type == NK_JSON_OBJECT)
-        parse_xhttp(dl, a, dxs, err);
+    if (!dxs)
+        dxs = nk_json_get(ds, "splithttpSettings");
+    if (parse_xhttp(dl, a, dxs, err) < 0 || dl->dl_ob)
+        return -1;
     if (!dl->xp_path)
         dl->xp_path = ob->xp_path ? ob->xp_path : (char *)"/";
     if (!dl->xp_host)
@@ -199,12 +205,13 @@ static void parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json 
         dl->sess_key = ob->sess_key;
     ob->dl_ob = dl;
     ob->separate_download = 1;
+    return 0;
 }
 
-static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x, nk_error *err)
+static int xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x, nk_error *err)
 {
     if (!x || x->type != NK_JSON_OBJECT)
-        return;
+        return -1;
 
     const char *s;
     if ((s = jstr(x, "mode")) && !nk_has_ctl_or_space(s))
@@ -244,8 +251,11 @@ static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x, nk_error
         ob->pad_obfs = nk_json_bool(v, 0);
     if ((v = nk_json_get(x, "noGRPCHeader")))
         ob->no_grpc_header = nk_json_bool(v, 0);
-    if ((v = nk_json_get(x, "downloadSettings")) && v->type == NK_JSON_OBJECT)
-        parse_download_settings(ob, a, v, err);
+    if ((v = nk_json_get(x, "downloadSettings")) && v->type != NK_JSON_NULL &&
+        parse_download_settings(ob, a, v, err) < 0) {
+        nk_err_set(err, "invalid XHTTP downloadSettings");
+        return -1;
+    }
 
     int from = 0, to = 0;
     if ((v = nk_json_get(x, "xPaddingBytes"))) {
@@ -301,13 +311,15 @@ static void xhttp_apply(nk_outbound *ob, nk_arena *a, const nk_json *x, nk_error
     }
 
     merge_headers(ob, a, nk_json_get(x, "headers"));
+    return 0;
 }
 
-static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err)
+static int parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_error *err)
 {
-    if (!xs || xs->type != NK_JSON_OBJECT)
-        return;
-    xhttp_apply(ob, a, xs, err);
+    if (!xs || xs->type == NK_JSON_NULL)
+        return 0;
+    if (xhttp_apply(ob, a, xs, err) < 0)
+        return -1;
     const nk_json *extra = nk_json_get(xs, "extra");
     if (extra) {
         const nk_json *ex = extra;
@@ -316,8 +328,8 @@ static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_erro
             const char *s = nk_json_string(extra, &len);
             ex = nk_json_parse(a, s, len, NULL, err);
         }
-        if (ex && ex->type == NK_JSON_OBJECT)
-            xhttp_apply(ob, a, ex, err);
+        if (ex && ex->type == NK_JSON_OBJECT && xhttp_apply(ob, a, ex, err) < 0)
+            return -1;
         /* Xray keeps host/path/mode from the outer object when present. */
         const char *s;
         if ((s = jstr(xs, "host")) && *s && !nk_has_ctl_or_space(s))
@@ -327,6 +339,7 @@ static void parse_xhttp(nk_outbound *ob, nk_arena *a, const nk_json *xs, nk_erro
         if ((s = jstr(xs, "mode")) && *s && !nk_has_ctl_or_space(s))
             ob->xp_mode = nk_arena_strdup(a, s);
     }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -571,7 +584,7 @@ static int parse_duration_ms_str(const nk_json *v, int def_ms)
     if (!v)
         return def_ms;
     if (v->type == NK_JSON_NUMBER)
-        return (int)v->u.number;
+        return nk_json_int(v, def_ms);
     if (v->type != NK_JSON_STRING)
         return def_ms;
     const char *s = nk_json_string(v, NULL);
@@ -581,13 +594,11 @@ static int parse_duration_ms_str(const nk_json *v, int def_ms)
     long n = strtol(s, &end, 10);
     if (end == s || n <= 0)
         return def_ms;
-    if (end[0] == 'm' && end[1] == 's')
-        return (int)n;
-    if (end[0] == 's' || end[0] == '\0')
-        return (int)(n * 1000L);
-    if (end[0] == 'm')
-        return (int)(n * 60000L);
-    return def_ms;
+    int scale = !strcmp(end, "ms") ? 1 : (!*end || !strcmp(end, "s")) ? 1000 :
+                !strcmp(end, "m") ? 60000 : 0;
+    if (!scale || n > INT_MAX / scale)
+        return def_ms;
+    return (int)n * scale;
 }
 
 static void parse_xray_fragment_obj(nk_tcp_frag_spec *f, const nk_json *st)
@@ -625,6 +636,11 @@ static void parse_tls_frag_fields(nk_tcp_frag_spec *f, const nk_json *obj)
         return;
     int sp = nk_json_bool(nk_json_get(obj, "tls_fragment"), 0);
     int sr = nk_json_bool(nk_json_get(obj, "tls_record_fragment"), 0);
+    const char *method = jstr(obj, "tls_fragment");
+    if (method && !strcmp(method, "segment"))
+        sp = 1;
+    if (method && !strcmp(method, "record"))
+        sr = 1;
     if (sp || sr) {
         memset(f, 0, sizeof(*f));
         f->enabled = 1;
@@ -1044,6 +1060,46 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
     return hy2_valid(ob) ? 0 : -1;
 }
 
+static int vless_network(const char *net)
+{
+    if (!strcmp(net, "tcp") || !strcmp(net, "raw"))
+        return NK_NET_TCP;
+    if (!strcmp(net, "xhttp") || !strcmp(net, "splithttp"))
+        return NK_NET_XHTTP;
+    if (!strcmp(net, "ws") || !strcmp(net, "websocket"))
+        return NK_NET_WS;
+    if (!strcmp(net, "httpupgrade"))
+        return NK_NET_HTTPUPGRADE;
+    if (!strcmp(net, "grpc"))
+        return NK_NET_GRPC;
+    return is_dnstt_name(net) ? NK_NET_DNSTT : -1;
+}
+
+static int vless_security(const char *sec)
+{
+    if (!sec || !*sec || !strcmp(sec, "none"))
+        return NK_SEC_NONE;
+    if (!strcmp(sec, "tls"))
+        return NK_SEC_TLS;
+    return !strcmp(sec, "reality") ? NK_SEC_REALITY : -1;
+}
+
+static int none_or_empty(const char *s)
+{
+    return !s || !*s || !strcmp(s, "none");
+}
+
+static int raw_settings_supported(const nk_json *settings)
+{
+    const nk_json *header = nk_json_get(settings, "header");
+    if (settings && settings->type != NK_JSON_OBJECT)
+        return 0;
+    if (!header)
+        return 1;
+    const char *type = jstr(header, "type");
+    return header->type == NK_JSON_OBJECT && (!nk_json_get(header, "type") || (type && none_or_empty(type)));
+}
+
 static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_error *err)
 {
     memset(ob, 0, sizeof(*ob));
@@ -1072,26 +1128,20 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
 
     const nk_json *ss = nk_json_get(o, "streamSettings");
     const char *net = jstr(ss, "network");
-    if (net && !strcmp(net, "xhttp"))
-        ob->network = NK_NET_XHTTP;
-    else if (net && !strcmp(net, "ws"))
-        ob->network = NK_NET_WS;
-    else if (net && !strcmp(net, "httpupgrade"))
-        ob->network = NK_NET_HTTPUPGRADE;
-    else if (net && !strcmp(net, "grpc"))
-        ob->network = NK_NET_GRPC;
-    else if (is_dnstt_name(net))
-        ob->network = NK_NET_DNSTT;
-    else
-        ob->network = NK_NET_TCP;
-
     const char *sec = jstr(ss, "security");
-    if (sec && !strcmp(sec, "tls"))
-        ob->security = NK_SEC_TLS;
-    else if (sec && !strcmp(sec, "reality"))
-        ob->security = NK_SEC_REALITY;
-    else
-        ob->security = NK_SEC_NONE;
+    const char *encryption = jstr(user, "encryption");
+    ob->network = vless_network(net ? net : "tcp");
+    ob->security = vless_security(sec);
+    if ((ss && ss->type != NK_JSON_OBJECT) || (nk_json_get(ss, "network") && !net) ||
+        (nk_json_get(ss, "security") && !sec) || ob->network < 0 || ob->security < 0 ||
+        (nk_json_get(user, "flow") && (!ob->flow || *ob->flow)) ||
+        (nk_json_get(user, "encryption") && (!encryption || !none_or_empty(encryption))) ||
+        (ob->network == NK_NET_TCP &&
+         (!raw_settings_supported(nk_json_get(ss, "tcpSettings")) ||
+          !raw_settings_supported(nk_json_get(ss, "rawSettings"))))) {
+        nk_err_set(err, "vless outbound %s: unsupported transport, security or flow", ob->tag);
+        return -1;
+    }
 
     const nk_json *ts = nk_json_get(ss, "tlsSettings");
     if (ts) {
@@ -1120,7 +1170,9 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     }
 
     if (ob->network == NK_NET_XHTTP) {
-        parse_xhttp(ob, a, nk_json_get(ss, "xhttpSettings"), err);
+        const nk_json *xs = nk_json_get(ss, "xhttpSettings");
+        if (parse_xhttp(ob, a, xs ? xs : nk_json_get(ss, "splithttpSettings"), err) < 0)
+            return -1;
     } else if (ob->network == NK_NET_WS || ob->network == NK_NET_HTTPUPGRADE) {
         const nk_json *ws = nk_json_get(ss, ob->network == NK_NET_WS ? "wsSettings"
                                                                      : "httpupgradeSettings");
@@ -1423,7 +1475,6 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         return -1;
     ob->uuid = u.userinfo;
     ob->flow = query_get(a, u.query, "flow");
-    ob->network = NK_NET_XHTTP;
     ob->sni = query_get(a, u.query, "sni");
     ob->alpn = query_get(a, u.query, "alpn");
     ob->fingerprint = query_get(a, u.query, "fp");
@@ -1443,17 +1494,17 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         return -1;
 
     char *type = query_get(a, u.query, "type");
-    if (type && !strcmp(type, "tcp"))
-        ob->network = NK_NET_TCP;
-    else if (type && !strcmp(type, "ws"))
-        ob->network = NK_NET_WS;
-    else if (type && !strcmp(type, "httpupgrade"))
-        ob->network = NK_NET_HTTPUPGRADE;
-    else if (type && !strcmp(type, "grpc")) {
-        ob->network = NK_NET_GRPC;
+    /* Preserve the legacy XHTTP default for links without a type. */
+    ob->network = vless_network(type ? type : "xhttp");
+    ob->security = vless_security(query_get(a, u.query, "security"));
+    if (ob->network < 0 || ob->security < 0 || (ob->flow && *ob->flow) ||
+        !none_or_empty(query_get(a, u.query, "encryption")) ||
+        (ob->network == NK_NET_TCP && !none_or_empty(query_get(a, u.query, "headerType"))))
+        return -1;
+    if (ob->network == NK_NET_GRPC) {
         if (ob->xp_mode && !strcmp(ob->xp_mode, "multi"))
             ob->grpc_multi = 1;
-    } else if (is_dnstt_name(type)) {
+    } else if (ob->network == NK_NET_DNSTT) {
         int noiz = !strcasecmp(type, "noizdns");
         char *dom = query_get(a, u.query, "domain");
         char *pub = query_get(a, u.query, "pubkey");
@@ -1461,7 +1512,6 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
             pub = query_get(a, u.query, "pbk");
         if (!dom || !*dom || nk_has_ctl_or_space(dom) || !hex64_valid(pub))
             return -1;
-        ob->network = NK_NET_DNSTT;
         ob->dnstt_domain = dom;
         ob->dnstt_pubkey = pub;
         ob->dnstt_doh = query_get(a, u.query, "doh");
@@ -1483,21 +1533,13 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
             ob->dnstt_mtu = atoi(mtu_s);
     }
 
-    char *sec = query_get(a, u.query, "security");
-    if (sec && !strcmp(sec, "reality"))
-        ob->security = NK_SEC_REALITY;
-    else if (sec && !strcmp(sec, "tls"))
-        ob->security = NK_SEC_TLS;
-    else
-        ob->security = NK_SEC_NONE;
-
     char *extra = query_get(a, u.query, "extra");
     if (extra && ob->network == NK_NET_XHTTP) {
         nk_error err;
         memset(&err, 0, sizeof(err));
         nk_json *ex = nk_json_parse(a, extra, strlen(extra), NULL, &err);
-        if (ex && ex->type == NK_JSON_OBJECT)
-            xhttp_apply(ob, a, ex, &err);
+        if (ex && ex->type == NK_JSON_OBJECT && xhttp_apply(ob, a, ex, &err) < 0)
+            return -1;
     }
     if (!ob->xp_host)
         ob->xp_host = ob->sni;

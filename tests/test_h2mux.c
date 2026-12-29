@@ -305,9 +305,11 @@ static void test_window_credit_and_goaway(void)
     expect_preface(peer2);
     read_frame(peer2, &type, &flags, &sid, buf, sizeof(buf));
     REQUIRE(type == 1 && sid == 1);
-    write_frame(peer2, 1, 0x5, 1, "\x8c", 1);
+    /* A 103 is not a successful final response. The trailing 429 wins. */
+    write_frame(peer2, 1, 0x4, 1, "\x48\x82\x08\x19", 4);
+    write_frame(peer2, 1, 0x5, 1, "\x48\x83\x68\x4f\xff", 5);
     REQUIRE(nk_h2mux_wait_headers(s_new, err, sizeof(err)) < 0);
-    REQUIRE(strstr(err, "HTTP 400") != NULL);
+    REQUIRE(strstr(err, "HTTP 429") != NULL);
 
     nk_h2mux_close(s5);
     nk_h2mux_close(s_new);

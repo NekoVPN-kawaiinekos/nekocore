@@ -273,9 +273,40 @@ static int maybe_send_window_updates_locked(nk_hconn *c)
     return 0;
 }
 
-/* A response starts with :status. Recognize HPACK static table entries
- * 8..14 without allocating a dynamic table. Return 0 for other encodings
- * or a prefix split across frames, preserving the old pass-through path. */
+/* Three decimal digits occupy 15..18 bits in the HPACK Huffman alphabet.
+ * Decode just those symbols and the trailing one bits (RFC 7541 Appendix B). */
+static int huffman_status(const uint8_t *p, size_t n)
+{
+    if (n != 2 && n != 3)
+        return 0;
+    uint32_t bits = 0;
+    for (size_t i = 0; i < n; i++)
+        bits = bits << 8 | p[i];
+    unsigned left = (unsigned)n * 8;
+    int status = 0;
+    for (int i = 0; i < 3; i++) {
+        if (left < 5)
+            return 0;
+        unsigned digit = (bits >> (left - 5)) & 31;
+        if (digit <= 2) {
+            left -= 5;
+        } else {
+            if (left < 6)
+                return 0;
+            unsigned code = (bits >> (left - 6)) & 63;
+            if (code < 25 || code > 31)
+                return 0;
+            digit = code - 22;
+            left -= 6;
+        }
+        status = status * 10 + (int)digit;
+    }
+    unsigned pad = (1u << left) - 1;
+    return left <= 7 && (bits & pad) == pad && status >= 100 ? status : 0;
+}
+
+/* Recognize :status as a static entry or a literal with an indexed name.
+ * Preserve pass-through for dynamic entries and prefixes split across frames. */
 int nk_h2_indexed_status(const uint8_t *frame, size_t len, uint8_t flags)
 {
     static const int statuses[] = { 200, 204, 206, 304, 400, 404, 500 };
@@ -295,9 +326,29 @@ int nk_h2_indexed_status(const uint8_t *frame, size_t len, uint8_t flags)
                 ;
         }
     }
-    if (off >= len || frame[off] < 0x88 || frame[off] > 0x8e)
+    if (off >= len)
         return 0;
-    return statuses[frame[off] - 0x88];
+    unsigned field = frame[off++];
+    if (field & 0x80)
+        return field >= 0x88 && field <= 0x8e ? statuses[field - 0x88] : 0;
+    unsigned name = field & (field & 0x40 ? 0x3f : 0x0f);
+    if (name < 8 || name > 14 || off >= len)
+        return 0;
+    unsigned size = frame[off++];
+    if ((size & 0x7f) > len - off)
+        return 0;
+    if (size & 0x80)
+        return huffman_status(frame + off, size & 0x7f);
+    if (size != 3)
+        return 0;
+    int status = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned ch = frame[off + i];
+        if (ch < '0' || ch > '9')
+            return 0;
+        status = status * 10 + (int)(ch - '0');
+    }
+    return status >= 100 ? status : 0;
 }
 
 /* Handles one frame. Returns -1 on a fatal connection/stream error. */
@@ -358,11 +409,20 @@ static int process_frame(nk_hconn *c, int *have_data)
         }
         break;
     }
-    case H2_FRAME_GOAWAY:
-        NK_LOGW("h2: GOAWAY last_stream=%u error=0x%x",
-                c->h2_frame_len >= 8 ? be32(c->h2_frame) & 0x7fffffff : 0,
-                c->h2_frame_len >= 8 ? be32(c->h2_frame + 4) : 0);
-        return -1;
+    case H2_FRAME_GOAWAY: {
+        c->conn_close = 1;
+        if (c->h2_frame_sid || c->h2_frame_len < 8)
+            return -1;
+        uint32_t last = be32(c->h2_frame) & 0x7fffffff;
+        uint32_t code = be32(c->h2_frame + 4);
+        /* A graceful shutdown can precede the final response or DATA.
+         * Drain the accepted stream, then retire this connection. */
+        if (code || !c->h2_stream || c->h2_stream > last) {
+            NK_LOGW("h2: GOAWAY last_stream=%u error=0x%x", last, code);
+            return -1;
+        }
+        break;
+    }
     case H2_FRAME_RST:
         if (c->h2_frame_sid == c->h2_stream) {
             NK_LOGW("h2: RST_STREAM error=0x%x",
@@ -372,8 +432,15 @@ static int process_frame(nk_hconn *c, int *have_data)
         break;
     case H2_FRAME_HEADERS:
         if (c->h2_frame_sid == c->h2_stream) {
-            if (!c->h2_headers_done)
+            if (!c->h2_headers_done) {
                 c->status = nk_h2_indexed_status(c->h2_frame, c->h2_frame_len, c->h2_frame_flags);
+                if (c->status && c->status < 200) {
+                    if (c->status == 101 || (c->h2_frame_flags & H2_FLAG_END_STREAM) ||
+                        ++c->h2_interim > 8)
+                        return -1;
+                    break;
+                }
+            }
             if (c->h2_frame_flags & H2_FLAG_END_HEADERS)
                 c->h2_headers_done = 1;
             if (c->h2_frame_flags & H2_FLAG_END_STREAM)
@@ -382,7 +449,7 @@ static int process_frame(nk_hconn *c, int *have_data)
         break;
     case H2_FRAME_CONT:
         if (c->h2_frame_sid == c->h2_stream) {
-            if (c->h2_frame_flags & H2_FLAG_END_HEADERS)
+            if ((c->h2_frame_flags & H2_FLAG_END_HEADERS) && (!c->status || c->status >= 200))
                 c->h2_headers_done = 1;
         }
         break;
@@ -668,6 +735,10 @@ int nk_h2_encode_head(const char *head, size_t len, int is_tls, unsigned char **
 int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, char *err,
                     size_t errlen)
 {
+    if (c->conn_close) {
+        snprintf(err, errlen, "h2: connection draining");
+        return -1;
+    }
     int blen = nk_h2_encode_head(head, len, c->tls != NULL, &c->h2_hpack, &c->h2_hpack_cap, err,
                                  errlen);
     if (blen < 0)
@@ -681,6 +752,7 @@ int nk_h2_send_head(nk_hconn *c, const char *head, size_t len, int has_body, cha
     c->h2_next_stream += 2;
     c->h2_peer_stream_window = c->h2_init_window;
     c->status = 0;
+    c->h2_interim = 0;
     c->h2_headers_done = 0;
     c->h2_stream_done = 0;
     c->h2_frame_len = 0;

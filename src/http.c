@@ -21,8 +21,8 @@ static char *find_ci(const char *hay, const char *needle)
     return NULL;
 }
 
-int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
-                  char *err, size_t errlen)
+static int open_stream(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
+                       char *err, size_t errlen)
 {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
@@ -45,19 +45,28 @@ int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls
             return -1;
         }
     }
-    if (h2) {
-        if (nk_h2_init(c, err, errlen) < 0) {
-            nk_hconn_close(c);
-            return -1;
-        }
-        struct timeval no_tv = { 0, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &no_tv, sizeof(no_tv));
-        return 0;
+    if (h2 && nk_h2_init(c, err, errlen) < 0) {
+        nk_hconn_close(c);
+        return -1;
     }
     struct timeval no_tv = { 0, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &no_tv, sizeof(no_tv));
+    return 0;
+}
+
+int nk_hconn_open_raw(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls,
+                      char *err, size_t errlen)
+{
+    return open_stream(c, host, port, tls, 0, err, errlen);
+}
+
+int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
+                  char *err, size_t errlen)
+{
+    int rc = open_stream(c, host, port, tls, h2, err, errlen);
+    if (rc < 0 || h2)
+        return rc;
     c->rbuf = (unsigned char *)malloc(NK_HCONN_RBUF);
     if (!c->rbuf) {
         snprintf(err, errlen, "out of memory");
@@ -280,14 +289,33 @@ int nk_hconn_read_response(nk_hconn *c, char *err, size_t errlen)
 int nk_http1_response(nk_hconn *c, FILE *headers, char *err, size_t errlen)
 {
     char line[4096];
-    if (get_line(c, line, sizeof(line)) < 0) {
-        snprintf(err, errlen, "read status line failed");
-        return -1;
-    }
     int status = 0;
-    if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1 || status < 100 || status > 999) {
-        snprintf(err, errlen, "bad status line: %.64s", line);
-        return -1;
+    for (unsigned interim = 0;; interim++) {
+        if (get_line(c, line, sizeof(line)) < 0) {
+            snprintf(err, errlen, "read status line failed");
+            return -1;
+        }
+        if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1 || status < 100 || status > 999) {
+            snprintf(err, errlen, "bad status line: %.64s", line);
+            return -1;
+        }
+        /* 101 hands the socket to WS/HTTPUpgrade. Keep other 1xx blocks
+         * out of the body parser and Lite's subscription header pipe. */
+        if (status == 101 || status >= 200)
+            break;
+        if (interim >= 8) {
+            snprintf(err, errlen, "too many informational responses");
+            return -1;
+        }
+        for (unsigned lines = 0;; lines++) {
+            int n = get_line(c, line, sizeof(line));
+            if (n < 0 || lines > 128) {
+                snprintf(err, errlen, "invalid informational headers");
+                return -1;
+            }
+            if (!n)
+                break;
+        }
     }
     c->status = status;
     c->ws_accept[0] = '\0';

@@ -47,6 +47,9 @@ static void response_status(void)
     REQUIRE(!nk_h2_init(&c, err, sizeof(err)));
     const char request[] = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
     const unsigned char replies[] = {
+        /* 103 Early Hints (literal, Huffman) with a continuation. */
+        0,0,4, 1,0, 0,0,0,1, 0x48,0x82,0x08,0x19,
+        0,0,0, 9,4, 0,0,0,1,
         /* PADDED + PRIORITY, table size update, indexed :status 400. */
         0,0,11, 1,0x2d, 0,0,0,1, 1, 0,0,0,0,0, 0x3f,0xe1,0x1f, 0x8c, 0,
         /* A new stream on the same connection must not inherit the error. */
@@ -59,6 +62,41 @@ static void response_status(void)
     REQUIRE(nk_h2_read_response(&c, err, sizeof(err)) == 200);
     REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x01\x8c", 2, 8));
     REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x3f\x8c", 2, 0));
+    REQUIRE(nk_h2_indexed_status((const uint8_t *)"\x08\x03" "429", 5, 0) == 429);
+    REQUIRE(nk_h2_indexed_status((const uint8_t *)"\x18\x82\x6c\x02", 4, 0) == 502);
+    REQUIRE(nk_h2_indexed_status((const uint8_t *)"\x48\x83\x6c\x0c\xff", 5, 0) == 503);
+    REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x48\x83\x6c\x0c\xfe", 5, 0));
+    REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x48\x83\x6c\x0c", 4, 0));
+    REQUIRE(!nk_h2_indexed_status((const uint8_t *)"\x48\x03" "4x9", 5, 0));
+    nk_hconn_close(&c);
+    close(pair[1]);
+}
+
+static void goaway(unsigned last, unsigned code)
+{
+    int pair[2];
+    REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    nk_hconn c = { .fd = pair[0] };
+    char err[128], data[8];
+    const char request[] = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    REQUIRE(!nk_h2_init(&c, err, sizeof(err)));
+    REQUIRE(!nk_h2_send_head(&c, request, strlen(request), 0, err, sizeof(err)));
+    const unsigned char reply[] = {
+        0,0,8, 7,0, 0,0,0,0, 0,0,0,last, 0,0,0,code,
+        0,0,1, 1,4, 0,0,0,1, 0x88,
+        0,0,2, 0,1, 0,0,0,1, 'o','k'
+    };
+    REQUIRE(!nk_write_all(pair[1], reply, sizeof(reply)));
+    int status = nk_h2_read_response(&c, err, sizeof(err));
+    if (last == 1 && !code) {
+        REQUIRE(status == 200);
+        REQUIRE(nk_h2_read_body(&c, data, sizeof(data)) == 2 && !memcmp(data, "ok", 2));
+        REQUIRE(nk_h2_read_body(&c, data, sizeof(data)) == 0);
+    } else {
+        REQUIRE(status < 0);
+    }
+    REQUIRE(!nk_hconn_reusable(&c));
+    REQUIRE(nk_h2_send_head(&c, request, strlen(request), 0, err, sizeof(err)) < 0);
     nk_hconn_close(&c);
     close(pair[1]);
 }
@@ -143,6 +181,9 @@ int main(void)
 {
     alarm(12);
     response_status();
+    goaway(1, 0);
+    goaway(0, 0);
+    goaway(1, 2);
     idle_upload();
     duplex(0);
     duplex(1);

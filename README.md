@@ -7,7 +7,7 @@ Built for places where Go and Rust cores struggle to fit: 128 MB routers, old An
 ## Features
 
 - **Protocols:** VLESS (TCP + UDP), Hysteria 2 (`QUIC=1`, BBR, Salamander obfs), DNSTT / NoizDNS (UDP DNS TXT or DoH)
-- **Transports & masking:** XHTTP (`packet-up`, `stream-up`, `stream-one` with HTTP/2 mux), WebSocket, HTTPUpgrade, gRPC, `finalmask` (UDP mask chains + TCP `fragment`)
+- **Transports & masking:** Raw TCP, XHTTP (`packet-up`, `stream-up`, `stream-one` with HTTP/2 mux), WebSocket, HTTPUpgrade, gRPC, `finalmask` (UDP mask chains + TCP `fragment`)
 - **TLS:** OpenSSL or mbedTLS, plus built-in TLS 1.3 REALITY with `X25519MLKEM768` (ChaCha20-Poly1305 friendly)
 - **Inbounds:** SOCKS5 (TCP + UDP), HTTP proxy, transparent TCP (`TPROXY` / `REDIRECT`), DNS forwarder, and dual-stack `TUN` (lwIP)
 - **Routing & geofiles:** `proxy` / `direct` / `block` rules with TLS SNI & HTTP `Host` sniffing; reads Xray (`geosite.dat`, `geoip.dat`) and sing-box (`.srs` v1–v5, `.json`, `geosite.db`, `geoip.db`)
@@ -48,6 +48,21 @@ Fetch and inspect a subscription:
 ./build/mbedtls-hy2/nekocore list -c sub.json
 ./build/mbedtls-hy2/nekocore run -c sub.json -p 0 -l 127.0.0.1:10808
 ```
+
+## VLESS transport compatibility
+
+Use `network: "tcp"` or `"raw"` in Xray JSON, or `type=tcp` or `type=raw` in a share link.
+Raw VLESS supports TCP and length-prefixed UDP over TLS, REALITY and plain TCP.
+Use TLS or REALITY on untrusted networks. Plain TCP sends the VLESS request in cleartext.
+The client requires an empty flow, VLESS encryption set to `none` or omitted, and no custom
+TCP header. Profiles requiring Vision are skipped. The raw client sends the destination
+immediately so services such as SSH can send a greeting first.
+
+The client also accepts `splithttp` for XHTTP and `websocket` for WS. For XHTTP with
+separate `downloadSettings`, the download inherits the upload's TLS fragmentation
+settings unless it supplies its own. Set `sockopt.tls_fragment` to `"segment"` or
+`"record"` on the relevant stream. The existing `tls_fragment: true` and
+`tls_record_fragment: true` flags still work. These settings are optional.
 
 ## Server (`nekoserver`)
 
