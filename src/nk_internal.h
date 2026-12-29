@@ -288,6 +288,12 @@ typedef struct {
     uint32_t h2_recv_stream_unacked;
 } nk_hconn;
 
+/* A raw or upgraded stream may have read ahead of the socket. */
+static inline int nk_hconn_pending(const nk_hconn *c)
+{
+    return c->rpos < c->rlen || (c->tls && nk_tls_pending(c->tls));
+}
+
 int nk_hconn_open_raw(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls,
                       char *err, size_t errlen);
 int nk_hconn_open(nk_hconn *c, const char *host, int port, const nk_tls_cfg *tls, int h2,
@@ -762,6 +768,7 @@ void nk_ws_free(nk_ws *w);
 int nk_ws_open(nk_ws *w, char *err, size_t errlen);
 int nk_ws_begin_down(nk_ws *w, char *err, size_t errlen);
 int nk_ws_fd(const nk_ws *w);
+int nk_ws_pending(const nk_ws *w);
 ssize_t nk_ws_read(nk_ws *w, void *buf, size_t len);
 int nk_ws_write(nk_ws *w, const void *data, size_t len, char *err, size_t errlen);
 

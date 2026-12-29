@@ -209,6 +209,53 @@ def unix_api_call(sock_path, method, path, body=None):
     return status, json.loads(rbody.decode())
 
 
+def check_smux_read_ahead(client_bin, td, uuid):
+    """Two smux frames in one HTTPUpgrade read must not need a third packet."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        sp = free_port()
+        path = os.path.join(td, "smux-read-ahead.json")
+        outbound = {
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "127.0.0.1", "port": listener.getsockname()[1],
+                                    "users": [{"id": uuid}]}]},
+            "streamSettings": {"network": "httpupgrade", "security": "none"},
+            "multiplex": {"enabled": True, "protocol": "smux"},
+        }
+        with open(path, "w") as f:
+            json.dump({"outbounds": [outbound]}, f)
+        cli = subprocess.Popen([client_bin, "run", "-c", path, "-l", f"127.0.0.1:{sp}", "-q"])
+        try:
+            wait_port(sp)
+            with socket.create_connection(("127.0.0.1", sp), timeout=4) as app:
+                app.sendall(b"\x05\x01\x00")
+                assert app.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+                app.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50")
+                assert app.recv(10, socket.MSG_WAITALL)[:2] == b"\x05\x00"
+                with listener.accept()[0] as peer, peer.makefile("rb") as reader:
+                    peer.settimeout(4)
+                    while reader.readline() not in (b"\r\n", b""):
+                        pass
+                    peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                                 b"Upgrade: websocket\r\n\r\n")
+                    # VLESS domain request, sing-mux session header, then smux SYN.
+                    header = reader.read(23)
+                    assert header[21] == 2
+                    reader.read(header[22] + 2)
+                    ver, cmd, _, sid = struct.unpack("<BBHI", reader.read(8))
+                    assert (ver, cmd) == (2, 0)
+                    # Batch the VLESS reply, stream status and server greeting.
+                    status = struct.pack("<BBHI", 2, 2, 1, sid) + b"\0"
+                    greeting = struct.pack("<BBHI", 2, 2, 5, sid) + b"hello"
+                    peer.sendall(b"\0\0" + status + greeting)
+                    assert app.recv(5, socket.MSG_WAITALL) == b"hello"
+        finally:
+            cli.terminate()
+            cli.wait(timeout=5)
+
+
 def main():
     if len(sys.argv) != 3:
         print(f"usage: {sys.argv[0]} <nekocore> <nekoserver>", file=sys.stderr)
@@ -574,6 +621,7 @@ def main():
             finally:
                 inner_tls_echo.stop()
 
+            check_smux_read_ahead(client_bin, td, uuid)
             # 3c. sing-mux (smux v2) over REALITY TCP (unpadded + 16-op padded), WS, HTTPUpgrade, plain TCP
             run_client_case(
                 "smux-reality",

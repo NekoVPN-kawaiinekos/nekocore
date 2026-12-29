@@ -1438,12 +1438,8 @@ static void carrier_close(void *ctx)
 static int carrier_poll_read(void *ctx, int timeout_ms)
 {
     client_carrier *cc = (client_carrier *)ctx;
-    if (!cc->is_ws) {
-        if (cc->hconn.rlen > cc->hconn.rpos)
-            return 1;
-        if (cc->hconn.tls && nk_tls_pending(cc->hconn.tls))
-            return 1;
-    }
+    if (cc->is_ws ? nk_ws_pending(cc->ws) : nk_hconn_pending(&cc->hconn))
+        return 1;
     int fd = cc->is_ws ? nk_ws_fd(cc->ws) : cc->hconn.fd;
     if (fd < 0)
         return -1;

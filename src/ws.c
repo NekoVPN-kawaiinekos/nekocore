@@ -125,6 +125,11 @@ int nk_ws_fd(const nk_ws *w)
     return w && w->c.fd >= 0 ? w->c.fd : -1;
 }
 
+int nk_ws_pending(const nk_ws *w)
+{
+    return w && nk_hconn_pending(&w->c);
+}
+
 int nk_ws_open(nk_ws *w, char *err, size_t errlen)
 {
     char host[272], path[2048];
