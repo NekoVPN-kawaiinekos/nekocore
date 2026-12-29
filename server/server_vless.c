@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -575,6 +576,355 @@ static int srv_read_xudp_first(nk_srv_vstream *vs, char host[256], int *port,
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Server-side sing-mux (smux v2) over VLESS                          */
+/* ------------------------------------------------------------------ */
+
+static ssize_t srv_smux_io_read(void *ctx, void *buf, size_t len)
+{
+    nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    return vs->read(vs->ctx, buf, len);
+}
+
+static int srv_smux_io_write(void *ctx, const void *buf, size_t len)
+{
+    nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    return vs->write(vs->ctx, buf, len);
+}
+
+static void srv_smux_io_shutdown(void *ctx)
+{
+    nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    if (vs->fd_hint) {
+        int fd = vs->fd_hint(vs->ctx);
+        if (fd >= 0)
+            shutdown(fd, SHUT_RDWR);
+    }
+}
+
+static int srv_smux_io_poll(void *ctx, int timeout_ms)
+{
+    nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    if (vs->raw_stream && nk_srv_stream_pending(vs->raw_stream))
+        return 1;
+    int fd = vs->fd_hint ? vs->fd_hint(vs->ctx) : -1;
+    if (fd < 0)
+        return 1;
+    struct pollfd pf;
+    pf.fd = fd;
+    pf.events = POLLIN;
+    pf.revents = 0;
+    int r = poll(&pf, 1, timeout_ms);
+    if (r < 0)
+        return errno == EINTR ? 0 : -1;
+    return r;
+}
+
+typedef struct {
+    nk_smux_stream *st;
+    int status_sent;
+} srv_smux_vs_ctx;
+
+static ssize_t srv_smux_vs_read(void *ctx, void *buf, size_t len)
+{
+    srv_smux_vs_ctx *sc = (srv_smux_vs_ctx *)ctx;
+    return nk_smux_stream_read(sc->st, buf, len);
+}
+
+static int srv_smux_vs_write(void *ctx, const void *buf, size_t len)
+{
+    srv_smux_vs_ctx *sc = (srv_smux_vs_ctx *)ctx;
+    char err[64];
+    if (!sc->status_sent) {
+        sc->status_sent = 1;
+        if (len <= 16384u) {
+            uint8_t tmp[1 + 16384];
+            tmp[0] = NK_SINGMUX_STATUS_OK;
+            if (len)
+                memcpy(tmp + 1, buf, len);
+            return nk_smux_stream_write(sc->st, tmp, 1u + len, err, sizeof(err));
+        }
+        uint8_t ok = NK_SINGMUX_STATUS_OK;
+        if (nk_smux_stream_write(sc->st, &ok, 1, err, sizeof(err)) != 0)
+            return -1;
+    }
+    return nk_smux_stream_write(sc->st, buf, len, err, sizeof(err));
+}
+
+static void srv_smux_vs_close(void *ctx)
+{
+    (void)ctx;
+}
+
+static int srv_smux_vs_fd(void *ctx)
+{
+    (void)ctx;
+    return -1;
+}
+
+typedef struct {
+    nk_srv_cfg *cfg;
+    nk_srv_inbound *inb;
+    nk_smux_stream *st;
+    char email[128];
+    char client_ip[48];
+    volatile int *stop;
+    int *drop_flag;
+    pthread_mutex_t *wlock;
+    pthread_cond_t *wcond;
+    int *active_workers;
+} srv_smux_stream_job;
+
+static void *srv_smux_stream_thread(void *arg)
+{
+    srv_smux_stream_job *job = (srv_smux_stream_job *)arg;
+    nk_smux_stream *st = job->st;
+    int is_udp = 0, packet_addr = 0, port = 0;
+    char host[256] = { 0 };
+
+    if (nk_singmux_read_stream_req(st, &is_udp, &packet_addr, host, &port) != 0)
+        goto done;
+    if (packet_addr) {
+        nk_singmux_write_stream_resp_err(st, "packet_addr unsupported");
+        goto done;
+    }
+
+    int blocked = 0;
+    nk_srv_outbound *ob = NULL;
+    char err[256] = { 0 };
+    int remote_fd = nk_srv_route_and_dial(job->cfg, job->inb, is_udp, host, port, 10000,
+                                          &ob, &blocked, err, sizeof(err));
+    if (blocked) {
+        NK_LOGD("[%s] smux blocked %s %s:%d (user=%s)",
+                job->inb->tag ? job->inb->tag : "in", is_udp ? "udp" : "tcp", host, port,
+                job->email[0] ? job->email : "-");
+        nk_singmux_write_stream_resp_err(st, "blocked by rules");
+        goto done;
+    }
+    if (remote_fd < 0) {
+        NK_LOGD("[%s] smux dial %s %s:%d failed: %s",
+                job->inb->tag ? job->inb->tag : "in", is_udp ? "udp" : "tcp", host, port, err);
+        nk_singmux_write_stream_resp_err(st, err[0] ? err : "dial failed");
+        goto done;
+    }
+    if (nk_srv_check_resolved_block(job->cfg, job->inb, is_udp, host, port, remote_fd)) {
+        close(remote_fd);
+        nk_singmux_write_stream_resp_err(st, "blocked resolved address");
+        goto done;
+    }
+
+    NK_LOGD("[%s] smux %s -> %s:%d via %s (user=%s ip=%s)",
+            job->inb->tag ? job->inb->tag : "in", is_udp ? "udp" : "tcp", host, port,
+            ob ? ob->tag : "direct", job->email[0] ? job->email : "-",
+            job->client_ip[0] ? job->client_ip : "-");
+
+    srv_smux_vs_ctx sctx;
+    sctx.st = st;
+    sctx.status_sent = 0;
+    nk_srv_vstream svs;
+    memset(&svs, 0, sizeof(svs));
+    svs.ctx = &sctx;
+    svs.read = srv_smux_vs_read;
+    svs.write = srv_smux_vs_write;
+    svs.close = srv_smux_vs_close;
+    svs.fd_hint = srv_smux_vs_fd;
+    snprintf(svs.client_ip, sizeof(svs.client_ip), "%s", job->client_ip);
+
+    relay_down_ctx dctx;
+    dctx.cfg = job->cfg;
+    dctx.inb = job->inb;
+    dctx.ob = ob;
+    dctx.email = job->email;
+    dctx.vs = &svs;
+    dctx.remote_fd = remote_fd;
+    dctx.is_udp = is_udp;
+    dctx.is_xudp = 0;
+    dctx.idle_ms = job->cfg->idle_timeout_ms > 0 ? job->cfg->idle_timeout_ms : 60000;
+    dctx.stop = job->stop;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    pthread_t dtid;
+    int started = pthread_create(&dtid, &attr, relay_down_thread, &dctx) == 0;
+    pthread_attr_destroy(&attr);
+    if (!started) {
+        close(remote_fd);
+        goto done;
+    }
+
+    uint8_t buf[16384];
+    if (is_udp) {
+        while (!nk_is_stopped((const int *)job->stop) &&
+               !__atomic_load_n(job->drop_flag, __ATOMIC_ACQUIRE)) {
+            uint8_t lh[2];
+            if (vs_read_exact(&svs, lh, 2) != 0)
+                break;
+            size_t dlen = ((size_t)lh[0] << 8) | lh[1];
+            if (dlen == 0)
+                continue;
+            if (dlen > sizeof(buf))
+                break;
+            if (vs_read_exact(&svs, buf, dlen) != 0)
+                break;
+            if (send(remote_fd, buf, dlen, NK_MSG_NOSIGNAL) < 0)
+                break;
+            nk_srv_stats_add_traffic(job->cfg->stats, job->inb, ob, job->email, (uint64_t)dlen, 0);
+        }
+    } else {
+        while (!nk_is_stopped((const int *)job->stop) &&
+               !__atomic_load_n(job->drop_flag, __ATOMIC_ACQUIRE)) {
+            ssize_t n = nk_smux_stream_read(st, buf, sizeof(buf));
+            if (n <= 0)
+                break;
+            if (nk_write_all(remote_fd, buf, (size_t)n) != 0)
+                break;
+            nk_srv_stats_add_traffic(job->cfg->stats, job->inb, ob, job->email, (uint64_t)n, 0);
+        }
+    }
+
+    shutdown(remote_fd, SHUT_WR);
+    if (is_udp)
+        shutdown(remote_fd, SHUT_RDWR);
+    pthread_join(dtid, NULL);
+    close(remote_fd);
+
+done:
+    nk_smux_stream_close(st);
+    pthread_mutex_lock(job->wlock);
+    (*job->active_workers)--;
+    if (*job->active_workers == 0)
+        pthread_cond_signal(job->wcond);
+    pthread_mutex_unlock(job->wlock);
+    free(job);
+    return NULL;
+}
+
+static void srv_handle_singmux(nk_srv_cfg *cfg, nk_srv_inbound *inb, nk_srv_vstream *vs,
+                               const nk_srv_vless_req *req, volatile int *stop)
+{
+    static const uint8_t vless_ok[2] = { 0, 0 };
+    if (vs->write(vs->ctx, vless_ok, 2) != 0)
+        return;
+
+    nk_smux_io io;
+    io.ctx = vs;
+    io.read = srv_smux_io_read;
+    io.write_all = srv_smux_io_write;
+    io.shutdown = srv_smux_io_shutdown;
+    io.close = NULL;
+    io.poll_read = srv_smux_io_poll;
+
+    int proto = -1, padding = 0;
+    if (nk_singmux_read_session_req(&io, &proto, &padding) != 0) {
+        NK_LOGD("[%s] sing-mux: bad session header", inb->tag ? inb->tag : "in");
+        return;
+    }
+    if (proto != NK_SINGMUX_PROTO_SMUX) {
+        NK_LOGD("[%s] sing-mux: unsupported mux protocol %d (only smux=0 supported)",
+                inb->tag ? inb->tag : "in", proto);
+        return;
+    }
+    if (inb->smux_require_padding && !padding) {
+        NK_LOGD("[%s] sing-mux: rejected unpadded session", inb->tag ? inb->tag : "in");
+        return;
+    }
+
+    nk_singmux_pad pad;
+    if (padding) {
+        nk_singmux_pad_init(&pad, io, 0);
+        io = nk_singmux_pad_io(&pad);
+    }
+
+    nk_smux_cfg scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.is_server = 1;
+    scfg.version = 2;
+    scfg.max_stream_buf = 512u * 1024u;
+    scfg.max_recv_buf = 4u * 1024u * 1024u;
+    scfg.max_streams = 256u;
+
+    nk_smux_session *sess = nk_smux_session_new(io, &scfg);
+    if (!sess) {
+        if (padding)
+            free(pad.wbuf);
+        return;
+    }
+
+    NK_LOGD("[%s] sing-mux smux session started (padding=%d user=%s ip=%s)",
+            inb->tag ? inb->tag : "in", padding, req->email[0] ? req->email : "-",
+            vs->client_ip[0] ? vs->client_ip : "-");
+
+    int drop_flag = 0;
+    nk_srv_active_conn conn_node;
+    int cfd = vs->fd_hint ? vs->fd_hint(vs->ctx) : -1;
+    nk_srv_conn_register(cfg->stats, &conn_node, req->email, vs->client_ip, cfd, -1);
+    conn_node.drop_flag = &drop_flag;
+
+    pthread_mutex_t wlock;
+    pthread_cond_t wcond;
+    pthread_mutex_init(&wlock, NULL);
+    pthread_cond_init(&wcond, NULL);
+    int active_workers = 0;
+
+    while (!nk_is_stopped((const int *)stop) &&
+           !__atomic_load_n(&drop_flag, __ATOMIC_ACQUIRE)) {
+        nk_smux_stream *st = nk_smux_session_accept(sess, 1000);
+        if (!st) {
+            if (nk_smux_session_dead(sess))
+                break;
+            continue;
+        }
+        srv_smux_stream_job *job = (srv_smux_stream_job *)calloc(1, sizeof(*job));
+        if (!job) {
+            nk_smux_stream_close(st);
+            continue;
+        }
+        job->cfg = cfg;
+        job->inb = inb;
+        job->st = st;
+        snprintf(job->email, sizeof(job->email), "%s", req->email);
+        snprintf(job->client_ip, sizeof(job->client_ip), "%s", vs->client_ip);
+        job->stop = stop;
+        job->drop_flag = &drop_flag;
+        job->wlock = &wlock;
+        job->wcond = &wcond;
+        job->active_workers = &active_workers;
+
+        pthread_mutex_lock(&wlock);
+        active_workers++;
+        pthread_mutex_unlock(&wlock);
+
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 192 * 1024);
+        pthread_t th;
+        int rc = pthread_create(&th, &attr, srv_smux_stream_thread, job);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            pthread_mutex_lock(&wlock);
+            active_workers--;
+            pthread_mutex_unlock(&wlock);
+            nk_smux_stream_close(st);
+            free(job);
+            continue;
+        }
+        pthread_detach(th);
+    }
+
+    nk_smux_session_wait_close(sess);
+    pthread_mutex_lock(&wlock);
+    while (active_workers > 0)
+        pthread_cond_wait(&wcond, &wlock);
+    pthread_mutex_unlock(&wlock);
+
+    nk_srv_conn_unregister(cfg->stats, &conn_node);
+    pthread_cond_destroy(&wcond);
+    pthread_mutex_destroy(&wlock);
+    if (padding)
+        free(pad.wbuf);
+}
+
 void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop)
 {
@@ -583,6 +933,12 @@ void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     char err[512] = { 0 };
     if (read_vless_header_stream(inb, vs, &req, err, sizeof(err)) != 0) {
         NK_LOGD("[%s] %s", inb->tag ? inb->tag : "in", err);
+        return;
+    }
+
+    if (!req.is_vision && req.cmd == VLESS_CMD_TCP && req.port == NK_SINGMUX_PORT &&
+        strcasecmp(req.host, NK_SINGMUX_HOST) == 0) {
+        srv_handle_singmux(cfg, inb, vs, &req, stop);
         return;
     }
 

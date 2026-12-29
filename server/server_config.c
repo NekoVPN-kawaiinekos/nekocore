@@ -193,6 +193,11 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
 
     const nk_json *sockopt = nk_json_get(ss, "sockopt");
     inb->accept_proxy_protocol = nk_json_bool(nk_json_get(sockopt, "acceptProxyProtocol"), 0);
+    {
+        const nk_json *mx = nk_json_get(ji, "multiplex");
+        if (mx && mx->type == NK_JSON_OBJECT && nk_json_bool(nk_json_get(mx, "enabled"), 0))
+            inb->smux_require_padding = nk_json_bool(nk_json_get(mx, "padding"), 0);
+    }
 
     const nk_json *xs = nk_json_get(ss, "xhttpSettings");
     if (!xs)

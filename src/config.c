@@ -1253,6 +1253,28 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         if (nk_json_bool(nk_json_get(so, "noPq"), 0))
             ob->no_pq = 1;
     }
+    {
+        const nk_json *mx = nk_json_get(o, "multiplex");
+        if (!mx || mx->type != NK_JSON_OBJECT)
+            mx = nk_json_get(o, "mux");
+        if (mx && mx->type == NK_JSON_OBJECT && nk_json_bool(nk_json_get(mx, "enabled"), 0)) {
+            const char *mp = jstr(mx, "protocol");
+            if (!mp || !*mp || !strcasecmp(mp, "smux")) {
+                ob->smux_enabled = 1;
+                ob->smux_padding = nk_json_bool(nk_json_get(mx, "padding"), 0);
+                int mc = nk_json_int(nk_json_get(mx, "max_connections"), 0);
+                if (mc <= 0)
+                    mc = nk_json_int(nk_json_get(mx, "maxConnections"), 0);
+                if (mc > 0)
+                    ob->smux_max_conns = mc > 8 ? 8 : mc;
+                int ms = nk_json_int(nk_json_get(mx, "max_streams"), 0);
+                if (ms <= 0)
+                    ms = nk_json_int(nk_json_get(mx, "concurrency"), 0);
+                if (ms > 0)
+                    ob->smux_max_streams = ms;
+            }
+        }
+    }
     outbound_defaults(ob);
     return 0;
 }
@@ -1571,6 +1593,13 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         nk_json *ex = nk_json_parse(a, extra, strlen(extra), NULL, &err);
         if (ex && ex->type == NK_JSON_OBJECT && xhttp_apply(ob, a, ex, &err) < 0)
             return -1;
+    }
+    char *mux_q = query_get(a, u.query, "mux");
+    if (mux_q && !strcasecmp(mux_q, "smux")) {
+        ob->smux_enabled = 1;
+        char *mp = query_get(a, u.query, "muxpad");
+        if (mp && (!strcmp(mp, "1") || !strcasecmp(mp, "true")))
+            ob->smux_padding = 1;
     }
     if (!ob->xp_host)
         ob->xp_host = ob->sni;

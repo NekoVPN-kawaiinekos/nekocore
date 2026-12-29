@@ -160,6 +160,9 @@ typedef struct nk_dnstt nk_dnstt;
 typedef struct nk_kcp nk_kcp;
 typedef struct nk_wg nk_wg;
 typedef struct nk_vision_link nk_vision_link;
+typedef struct nk_smux_session nk_smux_session;
+typedef struct nk_smux_stream nk_smux_stream;
+typedef struct nk_smux_pool nk_smux_pool;
 
 typedef struct {
     int enabled;
@@ -197,6 +200,7 @@ typedef struct {
     nk_h2mux *h2mux;
     nk_dnstt *dnstt;
     nk_wg *wg;
+    nk_smux_pool *smux;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
@@ -438,6 +442,12 @@ struct nk_outbound {
     int xmux_max_req_from, xmux_max_req_to;
     int xmux_max_sec_from, xmux_max_sec_to;
 
+    /* sing-mux (smux v2) */
+    int smux_enabled;
+    int smux_padding;
+    int smux_max_conns;
+    int smux_max_streams;
+
     /* padding */
     int pad_obfs;
     char *pad_placement;
@@ -644,6 +654,80 @@ int nk_h2mux_write_end(nk_h2mux_stream *s, const void *data, size_t len, int end
                        char *err, size_t errlen);
 void nk_h2mux_abort(nk_h2mux_stream *s);
 void nk_h2mux_close(nk_h2mux_stream *s);
+
+/* xtaci/smux v2 + sing-mux (sp.mux.sing-box.arpa:444) multiplexer (smux.c) */
+#define NK_SINGMUX_HOST "sp.mux.sing-box.arpa"
+#define NK_SINGMUX_PORT 444
+#define NK_SINGMUX_PROTO_SMUX 0
+#define NK_SINGMUX_FLAG_UDP 0x0001u
+#define NK_SINGMUX_FLAG_ADDR 0x0002u
+#define NK_SINGMUX_STATUS_OK 0
+#define NK_SINGMUX_STATUS_ERR 1
+
+typedef struct {
+    void *ctx;
+    ssize_t (*read)(void *ctx, void *buf, size_t len);
+    int (*write_all)(void *ctx, const void *buf, size_t len);
+    void (*shutdown)(void *ctx);
+    void (*close)(void *ctx);
+    int (*poll_read)(void *ctx, int timeout_ms);
+} nk_smux_io;
+
+typedef struct {
+    int is_server;
+    int version; /* 1 or 2 (default 2) */
+    uint32_t max_stream_buf;
+    uint32_t max_recv_buf;
+    uint32_t keepalive_ms;
+    uint32_t timeout_ms;
+    uint32_t max_streams;
+} nk_smux_cfg;
+
+typedef struct {
+    nk_smux_io inner;
+    int owned;
+    int rd_ops;
+    size_t rd_rem;
+    size_t rd_pad;
+    int wr_ops;
+    uint8_t *wbuf;
+    size_t wcap;
+} nk_singmux_pad;
+
+void nk_singmux_pad_init(nk_singmux_pad *p, nk_smux_io inner, int owned);
+nk_smux_io nk_singmux_pad_io(nk_singmux_pad *p);
+
+size_t nk_singmux_encode_session_req(uint8_t *buf, size_t cap, int padding);
+int nk_singmux_write_session_req(const nk_smux_io *io, int padding);
+int nk_singmux_read_session_req(const nk_smux_io *io, int *proto_out, int *padding_out);
+size_t nk_singmux_encode_stream_req(uint8_t *buf, size_t cap, int is_udp, const char *host,
+                                    int port);
+int nk_singmux_read_stream_req(nk_smux_stream *st, int *is_udp, int *packet_addr, char host[256],
+                               int *port);
+int nk_singmux_read_stream_resp(nk_smux_stream *st, char *err, size_t errlen);
+int nk_singmux_write_stream_resp_err(nk_smux_stream *st, const char *msg);
+
+nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg);
+int nk_smux_session_dead(nk_smux_session *s);
+uint32_t nk_smux_session_active(nk_smux_session *s);
+void nk_smux_session_close(nk_smux_session *s);
+void nk_smux_session_wait_close(nk_smux_session *s);
+nk_smux_stream *nk_smux_session_open(nk_smux_session *s, char *err, size_t errlen);
+nk_smux_stream *nk_smux_session_accept(nk_smux_session *s, int timeout_ms);
+ssize_t nk_smux_stream_read(nk_smux_stream *st, void *buf, size_t len);
+int nk_smux_stream_write(nk_smux_stream *st, const void *data, size_t len, char *err,
+                         size_t errlen);
+void nk_smux_stream_abort(nk_smux_stream *st);
+void nk_smux_stream_close(nk_smux_stream *st);
+uint32_t nk_smux_stream_id(const nk_smux_stream *st);
+
+nk_smux_pool *nk_smux_pool_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns,
+                               int padding);
+nk_smux_stream *nk_smux_pool_open(nk_smux_pool *p, const char *host, int port, int is_udp,
+                                  char *err, size_t errlen);
+int nk_smux_stream_begin_down(nk_smux_stream *st, char *err, size_t errlen);
+void nk_smux_pool_stop(nk_smux_pool *p);
+void nk_smux_pool_free(nk_smux_pool *p);
 
 nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns);
 void nk_hy2_stop(nk_hy2 *client);

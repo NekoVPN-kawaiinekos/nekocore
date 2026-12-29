@@ -87,6 +87,7 @@ typedef struct {
     int network;  /* NK_NET_TCP | NK_NET_XHTTP | NK_NET_WS | NK_NET_HTTPUPGRADE | NK_NET_GRPC */
     int security; /* NK_SEC_NONE | NK_SEC_TLS | NK_SEC_REALITY */
     int accept_proxy_protocol;
+    int smux_require_padding;
 
     /* Dynamic client table (protected by clients_lock for live add/remove) */
     pthread_rwlock_t clients_lock;

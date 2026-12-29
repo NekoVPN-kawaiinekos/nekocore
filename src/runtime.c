@@ -36,6 +36,7 @@ struct nk_runtime {
     nk_router *router;
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
+    nk_smux_pool *smux;
     nk_dnstt *dnstt;
     nk_wg *wg;
     const nk_outbound *ob;
@@ -107,6 +108,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     const nk_outbound *ob = rt->ob;
     p->tls.hy2 = rt->hy2;
     p->tls.h2mux = rt->h2mux;
+    p->tls.smux = rt->smux;
     p->tls.dnstt = rt->dnstt;
     p->tls.wg = rt->wg;
     p->tls.tcp_frag = rt->frag_override.enabled ? &rt->frag_override
@@ -1213,6 +1215,15 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         if (tls_plan_make(rt, &plan, perr, sizeof(perr)) == 0 && plan.h2)
             rt->h2mux = nk_h2mux_new(pick, &plan.tls, rt->max_conns);
     }
+    if ((opts->smux || pick->smux_enabled) && !nk_vision_is_flow(pick->flow) &&
+        (pick->network == NK_NET_TCP || pick->network == NK_NET_WS ||
+         pick->network == NK_NET_HTTPUPGRADE)) {
+        tls_plan plan;
+        char perr[128];
+        if (tls_plan_make(rt, &plan, perr, sizeof(perr)) == 0)
+            rt->smux = nk_smux_pool_new(pick, &plan.tls, rt->max_conns,
+                                        opts->smux_padding || pick->smux_padding);
+    }
     if (opts->listen) {
         char host[256];
         int port;
@@ -1422,6 +1433,8 @@ finish:
 #endif
     if (rt->h2mux)
         nk_h2mux_stop(rt->h2mux);
+    if (rt->smux)
+        nk_smux_pool_stop(rt->smux);
     if (rt->dnstt)
         nk_dnstt_stop(rt->dnstt);
     if (rt->wg)
@@ -1469,6 +1482,7 @@ void nk_runtime_free(nk_runtime *rt)
     nk_hy2_free(rt->hy2);
 #endif
     nk_h2mux_free(rt->h2mux);
+    nk_smux_pool_free(rt->smux);
     nk_dnstt_free(rt->dnstt);
     nk_wg_free(rt->wg);
     nk_router_free(rt->router);

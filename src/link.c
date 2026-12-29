@@ -17,6 +17,8 @@ struct nk_link {
     nk_grpc *grpc;
     nk_h2mux *h2mux;
     nk_h2mux_stream *ms;
+    nk_smux_pool *smux;
+    nk_smux_stream *smux_s;
     const nk_outbound *ob;
     nk_hy2 *hy2;
     nk_dnstt *dnstt;
@@ -36,7 +38,10 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->wg = tls->wg;
     x->dnstt_vless = x->dnstt && ob->uuid && *ob->uuid;
     x->h2mux = (tls->h2mux && nk_h2mux_is_stream_one(tls->h2mux)) ? tls->h2mux : NULL;
-    if (ob->network == NK_NET_TCP && nk_vision_is_flow(ob->flow)) {
+    x->smux = tls->smux;
+    if (x->smux) {
+        /* Pooled sing-mux (smux v2) handles TCP/WS/HTTPUpgrade streams directly. */
+    } else if (ob->network == NK_NET_TCP && nk_vision_is_flow(ob->flow)) {
         if (!(x->vision = nk_vision_link_new(ob, tls))) {
             free(x);
             return NULL;
@@ -101,6 +106,12 @@ int nk_link_open(nk_link *x, const char *host, int port, int udp, uint8_t header
         snprintf(err, errlen, "cannot open dnstt stream");
         return -1;
     }
+    if (x->smux) {
+        *hlen = 0;
+        x->udp = udp;
+        x->smux_s = nk_smux_pool_open(x->smux, host, port, udp, err, errlen);
+        return x->smux_s ? 0 : -1;
+    }
     uint8_t uuid[16];
     if (!x->ob->uuid || nk_uuid_parse(x->ob->uuid, uuid)) {
         snprintf(err, errlen, "invalid VLESS request");
@@ -161,6 +172,10 @@ void nk_link_abort(nk_link *x)
         nk_h2mux_abort(x->ms);
         return;
     }
+    if (x->smux_s) {
+        nk_smux_stream_abort(x->smux_s);
+        return;
+    }
     if (x->xh) {
         nk_xhttp_abort(x->xh);
         return;
@@ -184,6 +199,8 @@ void nk_link_free(nk_link *x)
     }
     if (x->ms)
         nk_h2mux_close(x->ms);
+    if (x->smux_s)
+        nk_smux_stream_close(x->smux_s);
     if (x->ws)
         nk_ws_free(x->ws);
     if (x->grpc)
@@ -199,7 +216,7 @@ int nk_link_down_fd(const nk_link *x)
         return nk_vision_link_fd(x->vision);
     if (x->raw)
         return x->raw->stream.fd;
-    if (x->ms)
+    if (x->ms || x->smux_s)
         return -1;
     if (x->ws)
         return nk_ws_fd(x->ws);
@@ -223,6 +240,8 @@ int nk_link_begin_down(nk_link *x, char *err, size_t errlen)
         return nk_vless_read_response(&x->raw->stream, err, errlen);
     if (x->ms)
         return nk_h2mux_begin_down(x->ms, err, errlen);
+    if (x->smux_s)
+        return nk_smux_stream_begin_down(x->smux_s, err, errlen);
     if (x->ws)
         return nk_ws_begin_down(x->ws, err, errlen);
     if (x->grpc)
@@ -251,6 +270,8 @@ ssize_t nk_link_read(nk_link *x, void *buf, size_t len)
         return nk_hconn_read_body(&x->raw->stream, buf, len);
     if (x->ms)
         return nk_h2mux_read(x->ms, buf, len);
+    if (x->smux_s)
+        return nk_smux_stream_read(x->smux_s, buf, len);
     if (x->ws)
         return nk_ws_read(x->ws, buf, len);
     if (x->grpc)
@@ -291,6 +312,8 @@ int nk_link_post(nk_link *x, const void *data, size_t len, char *err, size_t err
         return nk_hconn_write(&x->raw->stream, data, len, err, errlen);
     if (x->ms)
         return nk_h2mux_write(x->ms, data, len, err, errlen);
+    if (x->smux_s)
+        return nk_smux_stream_write(x->smux_s, data, len, err, errlen);
     if (x->ws)
         return nk_ws_write(x->ws, data, len, err, errlen);
     if (x->grpc)
@@ -317,7 +340,7 @@ int nk_link_post_udp(nk_link *x, uint8_t *scratch, const uint8_t *header, size_t
     }
     if (x->xh)
         return nk_vless_post_udp(x->xh, scratch, header, hlen, data, len);
-    if (x->raw || x->ms || x->ws || x->grpc || x->dnstt_vless) {
+    if (x->raw || x->ms || x->smux_s || x->ws || x->grpc || x->dnstt_vless) {
         size_t max = (size_t)nk_link_packet_size(x);
         if (len > 65535 || hlen + 2 > max)
             return -1;

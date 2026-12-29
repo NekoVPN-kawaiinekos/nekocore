@@ -32,8 +32,11 @@
 #define SMUX_CMD_UPD 4
 #define SMUX_INIT_WIN 262144u
 #define SMUX_MAX_BUF (1024u * 1024u)
+#define SMUX_MAX_TOTAL_RX (2u * 1024u * 1024u)
 #define SMUX_UPD_THRESH 32768u
 #define SMUX_MAX_FRAME 16384u
+#define SMUX_KEEPALIVE_MS 10000u
+#define SMUX_KEEPALIVE_TIMEOUT_MS 35000u
 #define DNSTT_MAX_RX_BUF (256u * 1024u)
 #define DNSTT_KCP_BACKPRESSURE 128u
 
@@ -643,6 +646,8 @@ struct nk_dnstt {
     uint64_t next_poll_ms;
     uint32_t poll_delay_ms;
     uint64_t handshake_deadline_ms;
+    uint64_t last_rx_ms;
+    uint64_t last_nop_ms;
     int pending_polls;
 
     /* Noise framing buffer (from KCP) */
@@ -652,8 +657,10 @@ struct nk_dnstt {
     /* smux framing buffer (decrypted plaintext from Noise) */
     uint8_t *smux_rx;
     size_t smux_rx_len, smux_rx_cap;
+    size_t total_rx_bytes;
 
     uint32_t next_sid;
+    unsigned tx_rr;
     dnstt_flow slots[DNSTT_MAX_FLOWS];
 };
 
@@ -765,10 +772,12 @@ static int smux_send_frame(nk_dnstt *d, uint8_t cmd, uint32_t sid, const uint8_t
     return noise_write_bytes(d, data, len);
 }
 
-static int flow_rx_push(dnstt_flow *f, const uint8_t *data, size_t len)
+static int flow_rx_push(nk_dnstt *d, dnstt_flow *f, const uint8_t *data, size_t len)
 {
     if (!len)
         return 0;
+    if (d->total_rx_bytes > SMUX_MAX_TOTAL_RX || len > SMUX_MAX_TOTAL_RX - d->total_rx_bytes)
+        return -1;
     if (f->rx_len + len > f->rx_cap) {
         size_t ncap = f->rx_cap ? f->rx_cap : 16384;
         while (ncap < f->rx_len + len)
@@ -799,6 +808,7 @@ static int flow_rx_push(dnstt_flow *f, const uint8_t *data, size_t len)
     if (len > first)
         memcpy(f->rx, data + first, len - first);
     f->rx_len += len;
+    d->total_rx_bytes += len;
     return 0;
 }
 
@@ -808,6 +818,8 @@ static void release_flow(nk_dnstt *d, dnstt_flow *f, int send_fin)
         return;
     if (send_fin && d->state == DS_READY && f->sid)
         (void)smux_send_frame(d, SMUX_CMD_FIN, f->sid, NULL, 0);
+    if (f->rx_len)
+        d->total_rx_bytes = d->total_rx_bytes >= f->rx_len ? d->total_rx_bytes - f->rx_len : 0;
     close(f->fd);
     free(f->rx);
     memset(f, 0, sizeof(*f));
@@ -838,6 +850,7 @@ static void session_reset(nk_dnstt *d)
     nk_noise_nk_free(&d->noise);
     d->noise_rx_len = 0;
     d->smux_rx_len = 0;
+    d->total_rx_bytes = 0;
     d->state = DS_DOWN;
     d->pending_polls = 0;
     d->txid_pos = 0;
@@ -920,6 +933,8 @@ static int session_start(nk_dnstt *d)
         return -1;
 
     d->start_ms = mono_ms();
+    d->last_rx_ms = d->start_ms;
+    d->last_nop_ms = d->start_ms;
     d->poll_delay_ms = DNSTT_INIT_POLL_MS;
     d->next_poll_ms = d->start_ms + d->poll_delay_ms;
     d->handshake_deadline_ms = d->start_ms + 15000ULL;
@@ -1018,7 +1033,7 @@ static int handle_socks_reply(nk_dnstt *d, dnstt_flow *f, const uint8_t *data, s
         f->incr += (uint32_t)pos;
     }
     if (pos < len)
-        return flow_rx_push(f, data + pos, len - pos);
+        return flow_rx_push(d, f, data + pos, len - pos);
     return 0;
 }
 
@@ -1046,10 +1061,11 @@ static int process_smux(nk_dnstt *d)
         if (d->smux_rx_len < 8u + flen)
             break;
         const uint8_t *payload = d->smux_rx + 8;
+        d->last_rx_ms = mono_ms();
         dnstt_flow *f = find_flow(d, sid);
         if (cmd == SMUX_CMD_PSH && f && !f->dead) {
             int rc = f->socks_stage ? handle_socks_reply(d, f, payload, flen)
-                                    : flow_rx_push(f, payload, flen);
+                                    : flow_rx_push(d, f, payload, flen);
             if (rc != 0)
                 f->dead = 1;
         } else if (cmd == SMUX_CMD_UPD && f && flen >= 8) {
@@ -1124,6 +1140,8 @@ static int drain_kcp_to_noise(nk_dnstt *d)
                 return -1;
             }
             d->state = DS_READY;
+            d->last_rx_ms = mono_ms();
+            d->last_nop_ms = d->last_rx_ms;
             NK_LOGD("dnstt: Noise NK handshake complete (%s)", d->ob->dnstt_domain);
             for (int i = 0; i < DNSTT_MAX_FLOWS; i++) {
                 if (d->slots[i].fd >= 0 && !d->slots[i].sid) {
@@ -1268,15 +1286,24 @@ static int tick(nk_dnstt *d)
     if (drain_kcp_to_noise(d) != 0)
         return -1;
 
-    /* Service local socketpair flows */
+    /* Service local socketpair flows in two passes (smux shaper priority):
+     * 1) Drain RX buffers and emit control frames (UPD/FIN/NOP) first so
+     *    control traffic is never starved behind bulk PSH frames.
+     * 2) Fair-queue TX (PSH) round-robin across active flows. */
+    int active_flows = 0;
     for (int i = 0; i < DNSTT_MAX_FLOWS; i++) {
         dnstt_flow *f = &d->slots[i];
         if (f->fd < 0)
             continue;
+        active_flows++;
         short ev = pfds[i + 2].revents;
         if (ev & (POLLERR | POLLNVAL)) {
             f->dead = 1;
-            f->rx_len = 0;
+            if (f->rx_len) {
+                d->total_rx_bytes =
+                    d->total_rx_bytes >= f->rx_len ? d->total_rx_bytes - f->rx_len : 0;
+                f->rx_len = 0;
+            }
         }
         if (f->rx_len > 0) {
             while (f->rx_len > 0) {
@@ -1287,6 +1314,8 @@ static int tick(nk_dnstt *d)
                 if (n > 0) {
                     f->rx_head = (f->rx_head + (size_t)n) % f->rx_cap;
                     f->rx_len -= (size_t)n;
+                    d->total_rx_bytes =
+                        d->total_rx_bytes >= (size_t)n ? d->total_rx_bytes - (size_t)n : 0;
                     f->num_read += (uint32_t)n;
                     f->incr += (uint32_t)n;
                 } else if (n < 0 && errno == EINTR) {
@@ -1295,9 +1324,17 @@ static int tick(nk_dnstt *d)
                     break;
                 } else {
                     f->dead = 1;
+                    d->total_rx_bytes =
+                        d->total_rx_bytes >= f->rx_len ? d->total_rx_bytes - f->rx_len : 0;
                     f->rx_len = 0;
                     break;
                 }
+            }
+            if (f->rx_len == 0 && f->rx_cap > 65536u) {
+                free(f->rx);
+                f->rx = NULL;
+                f->rx_cap = 0;
+                f->rx_head = 0;
             }
             if (!f->dead && f->incr >= SMUX_UPD_THRESH && d->state == DS_READY) {
                 f->incr = 0;
@@ -1313,7 +1350,32 @@ static int tick(nk_dnstt *d)
                 (void)smux_send_frame(d, SMUX_CMD_UPD, f->sid, upd, 8);
             }
         }
-        if (!f->dead && (ev & POLLIN) && d->state == DS_READY && f->sid && !f->socks_stage &&
+        if (f->dead && f->rx_len == 0)
+            release_flow(d, f, 1);
+    }
+
+    /* smux v2 NOP keepalive & dead-peer detection */
+    now_ms = mono_ms();
+    if (d->state == DS_READY && active_flows > 0) {
+        if (now_ms >= d->last_rx_ms && now_ms - d->last_rx_ms >= SMUX_KEEPALIVE_TIMEOUT_MS) {
+            NK_LOGW("dnstt: smux keepalive timeout, resetting session");
+            return -1;
+        }
+        if (now_ms >= d->last_rx_ms && now_ms - d->last_rx_ms >= SMUX_KEEPALIVE_MS &&
+            now_ms >= d->last_nop_ms && now_ms - d->last_nop_ms >= SMUX_KEEPALIVE_MS) {
+            d->last_nop_ms = now_ms;
+            (void)smux_send_frame(d, SMUX_CMD_NOP, 0, NULL, 0);
+        }
+    }
+
+    unsigned start = d->tx_rr % DNSTT_MAX_FLOWS;
+    for (unsigned step = 0; step < DNSTT_MAX_FLOWS; step++) {
+        int i = (int)((start + step) % DNSTT_MAX_FLOWS);
+        dnstt_flow *f = &d->slots[i];
+        if (f->fd < 0 || f->dead)
+            continue;
+        short ev = pfds[i + 2].revents;
+        if ((ev & POLLIN) && d->state == DS_READY && f->sid && !f->socks_stage &&
             nk_kcp_waitsnd(d->kcp) < DNSTT_KCP_BACKPRESSURE) {
             int64_t inflight = (int64_t)(uint32_t)(f->num_written - f->peer_consumed);
             int64_t win = (int64_t)f->peer_window - inflight;
@@ -1325,13 +1387,14 @@ static int tick(nk_dnstt *d)
                     if (smux_send_frame(d, SMUX_CMD_PSH, f->sid, buf, (uint16_t)n) != 0)
                         return -1;
                     f->num_written += (uint32_t)n;
+                    d->tx_rr = (unsigned)(i + 1) % DNSTT_MAX_FLOWS;
                 } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     f->dead = 1;
+                    if (f->rx_len == 0)
+                        release_flow(d, f, 1);
                 }
             }
         }
-        if (f->dead && f->rx_len == 0)
-            release_flow(d, f, 1);
     }
 
     nk_kcp_flush(d->kcp);

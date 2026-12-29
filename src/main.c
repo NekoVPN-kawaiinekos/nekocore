@@ -36,7 +36,7 @@ static void usage(FILE *out)
             "  nekocore run  -c <config> [-test] [-p <profile>] [-t <tag>] [-l host:port]\n"
             "                [--insecure] [--ca <pem>] [--asset-dir <dir>] [--max-conns N]\n"
             "                [--http1] [--tls-fragment] [--tls-record-fragment] [--no-pq]\n"
-            "                [--tcp-window-clamp N] [--gid N]\n"
+            "                [--tcp-window-clamp N] [--smux] [--smux-padding] [--gid N]\n"
             "                [--tun <ifname>] [--mtu N] [--mark N] [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
             "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
@@ -313,6 +313,8 @@ static int cmd_run(int argc, char **argv)
     int tls_record_fragment = 0;
     int no_pq = 0;
     int tcp_window_clamp = 0;
+    int smux = 0;
+    int smux_padding = 0;
     int test_only = 0;
     int gid = 0;
     int tun_fd = -1;
@@ -355,6 +357,12 @@ static int cmd_run(int argc, char **argv)
             tls_record_fragment = 1;
         else if (!strcmp(argv[i], "--no-pq"))
             no_pq = 1;
+        else if (!strcmp(argv[i], "--smux"))
+            smux = 1;
+        else if (!strcmp(argv[i], "--smux-padding")) {
+            smux = 1;
+            smux_padding = 1;
+        }
         else if (!strcmp(argv[i], "--tcp-window-clamp") && i + 1 < argc) {
             if (parse_int_arg(argv[++i], 256, 65535, &tcp_window_clamp) != 0) {
                 fprintf(stderr, "nekocore: invalid --tcp-window-clamp\n");
@@ -448,6 +456,8 @@ static int cmd_run(int argc, char **argv)
     opts.tls_record_fragment = tls_record_fragment;
     opts.no_pq = no_pq;
     opts.tcp_window_clamp = tcp_window_clamp;
+    opts.smux = smux;
+    opts.smux_padding = smux_padding;
     opts.gid = gid;
     opts.tun_fd = tun_fd;
     opts.tun_mtu = tun_mtu;

@@ -44,6 +44,21 @@
 #define H2MUX_TX_TIMEOUT_SEC 15
 #define H2MUX_STACK_SIZE (96 * 1024)
 #define H2MUX_MAX_RX_FRAME 16384u
+#define H2MUX_INTERACTIVE_MAX 1024u
+
+enum {
+    H2_TX_PRIO_CTRL = 0,
+    H2_TX_PRIO_INTERACTIVE = 1,
+    H2_TX_PRIO_BULK = 2
+};
+
+typedef struct h2_tx_waiter {
+    int prio;
+    uint32_t sid;
+    uint64_t seq;
+    int granted;
+    struct h2_tx_waiter *next;
+} h2_tx_waiter;
 
 typedef struct h2mux_conn h2mux_conn;
 
@@ -87,6 +102,11 @@ struct h2mux_conn {
     nk_tls *tls;
 
     pthread_mutex_t write_lock;
+    pthread_cond_t tx_arb_cond;
+    int tx_busy;
+    uint64_t tx_seq;
+    uint32_t tx_last_bulk_sid;
+    h2_tx_waiter *tx_waiters;
     unsigned char *wbuf;
     size_t wbuf_cap;
     uint32_t next_stream_id;
@@ -94,6 +114,8 @@ struct h2mux_conn {
     pthread_mutex_t state_lock;
     pthread_cond_t tx_cond;
     nk_h2mux_stream *buckets[H2MUX_BUCKETS];
+    size_t rx_total_bytes;
+    size_t rx_max_total;
     int refcnt;
     uint32_t active_streams;
     uint32_t streams_opened;
@@ -223,7 +245,76 @@ static int raw_read(h2mux_conn *c, void *buf, size_t len)
     return 0;
 }
 
-/* Caller must hold c->write_lock. */
+/* Priority + fair-queue TX gate (smux shaper-style).
+ * Control frames (SETTINGS/PING/WINDOW_UPDATE/RST/HEADERS) jump ahead of
+ * interactive small DATA, which jumps ahead of bulk DATA. Bulk writers from
+ * different streams alternate round-robin to prevent single-stream starvation. */
+static void tx_acquire(h2mux_conn *c, int prio, uint32_t sid)
+{
+    pthread_mutex_lock(&c->write_lock);
+    if (!c->tx_busy) {
+        c->tx_busy = 1;
+        if (prio == H2_TX_PRIO_BULK && sid)
+            c->tx_last_bulk_sid = sid;
+        pthread_mutex_unlock(&c->write_lock);
+        return;
+    }
+    h2_tx_waiter w;
+    w.prio = prio;
+    w.sid = sid;
+    w.seq = ++c->tx_seq;
+    w.granted = 0;
+    w.next = c->tx_waiters;
+    c->tx_waiters = &w;
+    while (!w.granted)
+        pthread_cond_wait(&c->tx_arb_cond, &c->write_lock);
+    pthread_mutex_unlock(&c->write_lock);
+}
+
+static void tx_release(h2mux_conn *c)
+{
+    pthread_mutex_lock(&c->write_lock);
+    h2_tx_waiter **best_slot = NULL;
+    h2_tx_waiter *best = NULL;
+    for (h2_tx_waiter **slot = &c->tx_waiters; *slot; slot = &(*slot)->next) {
+        h2_tx_waiter *w = *slot;
+        if (!best) {
+            best = w;
+            best_slot = slot;
+            continue;
+        }
+        int better = 0;
+        if (w->prio != best->prio) {
+            better = w->prio < best->prio;
+        } else if (w->prio == H2_TX_PRIO_BULK) {
+            int w_same = (w->sid != 0 && w->sid == c->tx_last_bulk_sid);
+            int b_same = (best->sid != 0 && best->sid == c->tx_last_bulk_sid);
+            if (w_same != b_same)
+                better = !w_same;
+            else
+                better = w->seq < best->seq;
+        } else {
+            better = w->seq < best->seq;
+        }
+        if (better) {
+            best = w;
+            best_slot = slot;
+        }
+    }
+    if (best) {
+        *best_slot = best->next;
+        best->next = NULL;
+        best->granted = 1;
+        if (best->prio == H2_TX_PRIO_BULK && best->sid)
+            c->tx_last_bulk_sid = best->sid;
+        pthread_cond_broadcast(&c->tx_arb_cond);
+    } else {
+        c->tx_busy = 0;
+    }
+    pthread_mutex_unlock(&c->write_lock);
+}
+
+/* Caller must hold TX ownership via tx_acquire(). */
 static int send_frame_locked(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t sid,
                              const void *payload, uint32_t len)
 {
@@ -269,9 +360,9 @@ static int send_window_updates(h2mux_conn *c, uint32_t conn_inc, uint32_t sid, u
         put_be32(buf + n, stream_inc);
         n += 4;
     }
-    pthread_mutex_lock(&c->write_lock);
+    tx_acquire(c, H2_TX_PRIO_CTRL, 0);
     int rc = raw_write(c, buf, n);
-    pthread_mutex_unlock(&c->write_lock);
+    tx_release(c);
     return rc;
 }
 
@@ -320,6 +411,7 @@ static void conn_destroy(h2mux_conn *c)
         close(c->fd);
     free(c->wbuf);
     pthread_cond_destroy(&c->tx_cond);
+    pthread_cond_destroy(&c->tx_arb_cond);
     pthread_mutex_destroy(&c->state_lock);
     pthread_mutex_destroy(&c->write_lock);
     free(c);
@@ -395,6 +487,8 @@ static int stream_rx_append_locked(h2mux_conn *c, nk_h2mux_stream *s, const uint
     size_t max_cap = (size_t)c->mux->local_stream_win + 65536u;
     if (need > max_cap)
         return -1;
+    if (c->rx_total_bytes > c->rx_max_total || len > c->rx_max_total - c->rx_total_bytes)
+        return -1;
     if (need > s->rx_cap) {
         size_t ncap = s->rx_cap ? s->rx_cap : c->mux->rx_init_cap;
         while (ncap < need) {
@@ -430,6 +524,7 @@ static int stream_rx_append_locked(h2mux_conn *c, nk_h2mux_stream *s, const uint
     if (len > first)
         memcpy(s->rx_buf, data + first, len - first);
     s->rx_len += len;
+    c->rx_total_bytes += len;
     return 0;
 }
 
@@ -481,9 +576,9 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
             pthread_mutex_unlock(&c->state_lock);
             if (err)
                 return -1;
-            pthread_mutex_lock(&c->write_lock);
+            tx_acquire(c, H2_TX_PRIO_CTRL, 0);
             int rc = send_frame_locked(c, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, NULL, 0);
-            pthread_mutex_unlock(&c->write_lock);
+            tx_release(c);
             if (rc < 0)
                 return -1;
         }
@@ -491,9 +586,9 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
 
     case H2_FRAME_PING:
         if (!(flags & H2_FLAG_ACK) && len >= 8) {
-            pthread_mutex_lock(&c->write_lock);
+            tx_acquire(c, H2_TX_PRIO_CTRL, 0);
             int rc = send_frame_locked(c, H2_FRAME_PING, H2_FLAG_ACK, 0, frame, 8);
-            pthread_mutex_unlock(&c->write_lock);
+            tx_release(c);
             if (rc < 0)
                 return -1;
         }
@@ -671,9 +766,9 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
         if (reset_stream) {
             unsigned char rst[4];
             put_be32(rst, H2_ERR_CANCEL);
-            pthread_mutex_lock(&c->write_lock);
+            tx_acquire(c, H2_TX_PRIO_CTRL, 0);
             int rc = send_frame_locked(c, H2_FRAME_RST, 0, sid, rst, sizeof(rst));
-            pthread_mutex_unlock(&c->write_lock);
+            tx_release(c);
             if (rc < 0)
                 return -1;
         }
@@ -762,9 +857,9 @@ static void *reader_main(void *arg)
                 if (send_ping) {
                     unsigned char opaque[8];
                     nk_rand_bytes(opaque, sizeof(opaque));
-                    pthread_mutex_lock(&c->write_lock);
+                    tx_acquire(c, H2_TX_PRIO_CTRL, 0);
                     int prc = send_frame_locked(c, H2_FRAME_PING, 0, 0, opaque, sizeof(opaque));
-                    pthread_mutex_unlock(&c->write_lock);
+                    tx_release(c);
                     if (prc < 0)
                         break;
                 }
@@ -926,7 +1021,9 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
             c->max_reusable_ms = (uint64_t)secs * 1000u;
     }
     c->refcnt = 2; /* 1 for caller, 1 for reader_main */
+    c->rx_max_total = (size_t)m->local_conn_win + 128u * 1024u;
     pthread_mutex_init(&c->write_lock, NULL);
+    pthread_cond_init(&c->tx_arb_cond, NULL);
     pthread_mutex_init(&c->state_lock, NULL);
     {
         pthread_condattr_t ca;
@@ -953,6 +1050,7 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
             nk_tls_close(c->tls);
         close(c->fd);
         pthread_cond_destroy(&c->tx_cond);
+        pthread_cond_destroy(&c->tx_arb_cond);
         pthread_mutex_destroy(&c->state_lock);
         pthread_mutex_destroy(&c->write_lock);
         free(c);
@@ -1120,12 +1218,12 @@ static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t
     s->local_eof = !has_body;
     s->discard_body = discard_body;
 
-    pthread_mutex_lock(&c->write_lock);
+    tx_acquire(c, H2_TX_PRIO_CTRL, 0);
     pthread_mutex_lock(&c->state_lock);
     if (c->dead || c->goaway_recv || c->active_streams >= c->peer_max_streams ||
         c->next_stream_id >= 0x7FFFFFF0u) {
         pthread_mutex_unlock(&c->state_lock);
-        pthread_mutex_unlock(&c->write_lock);
+        tx_release(c);
         pthread_cond_destroy(&s->rx_cond);
         free(s);
         return 1;
@@ -1162,7 +1260,7 @@ static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t
         off += n;
         first = 0;
     }
-    pthread_mutex_unlock(&c->write_lock);
+    tx_release(c);
 
     if (!send_ok) {
         pthread_mutex_lock(&c->state_lock);
@@ -1530,6 +1628,13 @@ ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len)
                 memcpy((uint8_t *)buf + first, s->rx_buf, take - first);
             s->rx_head = (s->rx_head + take) % s->rx_cap;
             s->rx_len -= take;
+            c->rx_total_bytes = c->rx_total_bytes >= take ? c->rx_total_bytes - take : 0;
+            if (s->rx_len == 0 && s->rx_cap > 4u * m->rx_init_cap) {
+                free(s->rx_buf);
+                s->rx_buf = NULL;
+                s->rx_cap = 0;
+                s->rx_head = 0;
+            }
             c->recv_conn_unacked += (uint32_t)take;
             s->recv_stream_unacked += (uint32_t)take;
             if (c->recv_conn_unacked >= m->conn_wu_thresh) {
@@ -1568,18 +1673,18 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
     h2mux_conn *c = s->conn;
     const unsigned char *p = (const unsigned char *)data;
     if (!len && end_stream) {
-        pthread_mutex_lock(&c->write_lock);
+        tx_acquire(c, H2_TX_PRIO_CTRL, s->sid);
         pthread_mutex_lock(&c->state_lock);
         if (s->aborted || s->reset || c->dead) {
             pthread_mutex_unlock(&c->state_lock);
-            pthread_mutex_unlock(&c->write_lock);
+            tx_release(c);
             snprintf(err, errlen, "h2mux: stream closed");
             return -1;
         }
         s->local_eof = 1;
         pthread_mutex_unlock(&c->state_lock);
         int rc = send_frame_locked(c, H2_FRAME_DATA, H2_FLAG_END_STREAM, s->sid, NULL, 0);
-        pthread_mutex_unlock(&c->write_lock);
+        tx_release(c);
         if (rc < 0) {
             conn_fail(c);
             snprintf(err, errlen, "h2mux: send end failed");
@@ -1619,19 +1724,20 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
         }
         pthread_mutex_unlock(&c->state_lock);
 
-        /* Reserve window & verify stream state under write_lock -> state_lock
+        /* Reserve window & verify stream state under TX token -> state_lock
          * so reader_main cannot emit RST_STREAM before our DATA hits the wire. */
-        pthread_mutex_lock(&c->write_lock);
+        int prio = len <= H2MUX_INTERACTIVE_MAX ? H2_TX_PRIO_INTERACTIVE : H2_TX_PRIO_BULK;
+        tx_acquire(c, prio, s->sid);
         pthread_mutex_lock(&c->state_lock);
         if (s->aborted || s->reset || c->dead) {
             pthread_mutex_unlock(&c->state_lock);
-            pthread_mutex_unlock(&c->write_lock);
+            tx_release(c);
             snprintf(err, errlen, "h2mux: stream closed");
             return -1;
         }
         if (c->peer_conn_window <= 0 || s->peer_stream_window <= 0) {
             pthread_mutex_unlock(&c->state_lock);
-            pthread_mutex_unlock(&c->write_lock);
+            tx_release(c);
             continue;
         }
         uint32_t max_data = c->peer_max_frame;
@@ -1652,7 +1758,7 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
         pthread_mutex_unlock(&c->state_lock);
 
         int rc = send_frame_locked(c, H2_FRAME_DATA, flags, s->sid, p, (uint32_t)n);
-        pthread_mutex_unlock(&c->write_lock);
+        tx_release(c);
         if (rc < 0) {
             conn_fail(c);
             snprintf(err, errlen, "h2mux: send data failed");
@@ -1707,6 +1813,7 @@ void nk_h2mux_close(nk_h2mux_stream *s)
     kick_drain = unlink_stream_locked(c, s);
     if (s->rx_len) {
         c->recv_conn_unacked += (uint32_t)s->rx_len;
+        c->rx_total_bytes = c->rx_total_bytes >= s->rx_len ? c->rx_total_bytes - s->rx_len : 0;
         s->rx_len = 0;
     }
     if (!c->dead) {
@@ -1744,9 +1851,9 @@ void nk_h2mux_close(nk_h2mux_stream *s)
             put_frame_hdr(buf + n, H2_FRAME_DATA, H2_FLAG_END_STREAM, sid, 0);
             n += 9;
         }
-        pthread_mutex_lock(&c->write_lock);
+        tx_acquire(c, H2_TX_PRIO_CTRL, 0);
         int rc = raw_write(c, buf, n);
-        pthread_mutex_unlock(&c->write_lock);
+        tx_release(c);
         if (rc < 0)
             conn_fail(c);
     }

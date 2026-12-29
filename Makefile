@@ -138,8 +138,8 @@ install: $(BIN)
 # no client lwIP/TUN/SOCKS/HY2/DNSTT/runtime.
 COMMON_SRC := src/arena.c src/log.c src/util.c src/json.c src/net.c src/crypto.c \
               src/x25519.c src/mlkem.c src/inflate.c src/geo.c third_party/mlkem/mlkem_native.c \
-              src/tls.c $(TLS_SRC) src/http.c src/h2.c src/h2mux.c src/xhttp.c src/ws.c \
-              src/grpc.c src/vless.c src/vision.c src/finalmask.c
+              src/tls.c $(TLS_SRC) src/http.c src/h2.c src/h2mux.c src/smux.c src/xhttp.c \
+              src/ws.c src/grpc.c src/vless.c src/vision.c src/finalmask.c
 COMMON_OBJ := $(patsubst %.c,$(OUT)/%.o,$(COMMON_SRC))
 
 SERVER_SRC := $(filter-out server/main.c server/test_%.c,$(wildcard server/*.c))

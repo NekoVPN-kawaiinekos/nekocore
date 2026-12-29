@@ -574,6 +574,83 @@ def main():
             finally:
                 inner_tls_echo.stop()
 
+            # 3c. sing-mux (smux v2) over REALITY TCP (unpadded + 16-op padded), WS, HTTPUpgrade, plain TCP
+            run_client_case(
+                "smux-reality",
+                {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1", "port": raw_ports["reality"],
+                        "users": [{"id": uuid}],
+                    }]},
+                    "streamSettings": {
+                        "network": "tcp", "security": "reality",
+                        "realitySettings": {
+                            "serverName": "example.com", "publicKey": pub, "shortId": short_id,
+                        },
+                    },
+                    "multiplex": {"enabled": True, "protocol": "smux", "padding": False,
+                                  "max_connections": 2, "max_streams": 32},
+                },
+                check_udp=True,
+                check_block=True,
+                parallel=20,
+                server_first=True,
+            )
+            run_client_case(
+                "smux-reality-padded",
+                {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1", "port": raw_ports["reality"],
+                        "users": [{"id": uuid}],
+                    }]},
+                    "streamSettings": {
+                        "network": "tcp", "security": "reality",
+                        "realitySettings": {
+                            "serverName": "example.com", "publicKey": pub, "shortId": short_id,
+                        },
+                    },
+                    "multiplex": {"enabled": True, "protocol": "smux", "padding": True},
+                },
+                check_udp=True,
+                check_block=True,
+                parallel=10,
+                server_first=True,
+            )
+            run_client_case(
+                "smux-ws-padded",
+                {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1", "port": p_ws, "users": [{"id": uuid}],
+                    }]},
+                    "streamSettings": {
+                        "network": "ws", "security": "none",
+                        "wsSettings": {"path": "/ws", "host": "ws.local"},
+                    },
+                },
+                check_udp=True,
+                parallel=8,
+                extra_args=["--smux-padding"],
+            )
+            run_client_case(
+                "smux-httpupgrade",
+                {
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1", "port": p_hu, "users": [{"id": uuid}],
+                    }]},
+                    "streamSettings": {
+                        "network": "httpupgrade", "security": "none",
+                        "httpupgradeSettings": {"path": "/hu", "host": "hu.local"},
+                    },
+                },
+                check_udp=True,
+                parallel=8,
+                extra_args=["--smux"],
+            )
+
             # 4. REALITY + XHTTP stream-one (20 concurrent muxed streams + UDP + server block rule)
             run_client_case(
                 "reality-xhttp-stream-one",
