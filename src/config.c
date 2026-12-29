@@ -1214,14 +1214,14 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
             const char *wh = jstr(ws, "host");
             if (wp && !nk_has_ctl_or_space(wp))
                 ob->xp_path = nk_arena_strdup(a, wp);
-            if (wh && !nk_has_ctl_or_space(wh))
+            if (wh && *wh && !nk_has_ctl_or_space(wh))
                 ob->xp_host = nk_arena_strdup(a, wh);
             const nk_json *hdrs = nk_json_get(ws, "headers");
             if (hdrs && hdrs->type == NK_JSON_OBJECT) {
                 merge_headers(ob, a, hdrs);
                 if (!ob->xp_host) {
                     const char *hh = jstr(hdrs, "Host");
-                    if (!hh)
+                    if (!hh || !*hh)
                         hh = jstr(hdrs, "host");
                     if (hh && !nk_has_ctl_or_space(hh))
                         ob->xp_host = nk_arena_strdup(a, hh);
@@ -1564,8 +1564,9 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         return -1;
 
     char *type = query_get(a, u.query, "type");
-    /* Preserve the legacy XHTTP default for links without a type. */
-    ob->network = vless_network(type ? type : "xhttp");
+    /* Vision requires raw TCP. Other untyped links retain the XHTTP default. */
+    ob->network = type ? vless_network(type)
+                       : (nk_vision_is_flow(ob->flow) ? NK_NET_TCP : NK_NET_XHTTP);
     ob->security = vless_security(query_get(a, u.query, "security"));
     if (ob->network < 0 || ob->security < 0 ||
         !vless_flow_supported(ob->flow, ob->network, ob->security) ||

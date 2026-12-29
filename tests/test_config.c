@@ -444,7 +444,7 @@ int main(void)
             "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]},"
             "\"streamSettings\":{\"network\":\"ws\",\"security\":\"tls\","
             "\"tlsSettings\":{\"serverName\":\"ws.example.com\"},"
-            "\"wsSettings\":{\"path\":\"/ws?ed=2048\",\"headers\":{\"Host\":\"cdn.ws.test\",\"X-Test\":\"1\"}},"
+            "\"wsSettings\":{\"path\":\"/ws?ed=2048\",\"host\":\"\",\"headers\":{\"Host\":\"cdn.ws.test\",\"X-Test\":\"1\"}},"
             "\"finalmask\":{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"10-20\",\"delay\":\"0-0\"}}]}}},"
             "{\"tag\":\"hu-out\",\"protocol\":\"vless\","
             "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
@@ -536,7 +536,8 @@ int main(void)
 
     /* Reject unknown transports and unsupported wire formats even in a mixed list. */
     {
-#define LINK_TCP "vless://11111111-1111-4111-8111-111111111111@localhost:443?type="
+#define LINK_BASE "vless://11111111-1111-4111-8111-111111111111@localhost:443?"
+#define LINK_TCP LINK_BASE "type="
         const char *links =
             LINK_TCP "bogus&security=none\n"
             LINK_TCP "tcp&security=xtls\n"
@@ -550,11 +551,16 @@ int main(void)
             LINK_TCP "splithttp&path=%2Fedge\n"
             LINK_TCP "websocket&security=tls\n"
             LINK_TCP "tcp&security=tls&flow=xtls-rprx-vision&sni=localhost\n"
-            LINK_TCP "tcp&security=reality&flow=xtls-rprx-vision-udp443&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
+            LINK_TCP "tcp&security=reality&flow=xtls-rprx-vision-udp443&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+            LINK_BASE "security=tls&flow=xtls-rprx-vision&headerType=http\n"
+            LINK_BASE "security=none&flow=xtls-rprx-vision\n"
+            LINK_BASE "security=tls&flow=xtls-rprx-vision\n"
+            LINK_BASE "security=tls&path=%2Flegacy\n";
 #undef LINK_TCP
+#undef LINK_BASE
         nk_config *c = nk_config_load_string(links, strlen(links), &err);
-        CHECK(c && nk_config_outbound_count(c, 0) == 6);
-        if (c && nk_config_outbound_count(c, 0) == 6) {
+        CHECK(c && nk_config_outbound_count(c, 0) == 8);
+        if (c && nk_config_outbound_count(c, 0) == 8) {
             nk_outbound *out = c->profiles[0].outbounds;
             CHECK(out[0].network == NK_NET_TCP && out[0].security == NK_SEC_TLS &&
                   out[0].alpn && !strcmp(out[0].alpn, "h2,http/1.1"));
@@ -565,6 +571,8 @@ int main(void)
                   out[4].flow && !strcmp(out[4].flow, "xtls-rprx-vision"));
             CHECK(out[5].network == NK_NET_TCP && out[5].security == NK_SEC_REALITY &&
                   out[5].flow && !strcmp(out[5].flow, "xtls-rprx-vision-udp443"));
+            CHECK(out[6].network == NK_NET_TCP && nk_vision_is_flow(out[6].flow));
+            CHECK(out[7].network == NK_NET_XHTTP && !strcmp(out[7].xp_path, "/legacy"));
         }
         nk_config_free(c);
     }
