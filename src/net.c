@@ -547,15 +547,29 @@ static int protect_outbound(int fd)
     return reply == 1 ? 0 : -1;
 }
 
-/* Keep only successful destinations, with separate TCP/UDP entries. */
+/* Cache successful destinations. TCP retains one alternate from the same
+ * DNS answer so the cached path can still race a stalled first address. */
 #define DNS_CACHE_CAP 128
+
+typedef struct {
+    union {
+        struct sockaddr sa;
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } addr;
+    socklen_t len;
+} dns_target;
+
+typedef struct {
+    dns_target primary, backup;
+    uint64_t used;
+} dns_choices;
 
 typedef struct {
     char *host;
     int port, socktype;
-    unsigned char addr[sizeof(struct sockaddr_in6)];
-    socklen_t addrlen;
-    uint64_t expires, used;
+    dns_choices choices;
+    uint64_t expires;
 } dns_entry;
 
 static dns_entry g_dns_cache[DNS_CACHE_CAP];
@@ -598,27 +612,42 @@ static dns_entry *dns_find(const char *host, int port, int socktype)
     return NULL;
 }
 
-static int dns_cache_lookup(const char *host, int port, int socktype, struct sockaddr_storage *out,
-                            socklen_t *outlen)
+static int dns_cache_lookup(const char *host, int port, int socktype, dns_choices *out)
 {
     pthread_mutex_lock(&g_dns_lock);
     dns_entry *e = dns_find(host, port, socktype);
     int found = e && e->expires > net_mono_ms();
     if (found) {
-        memcpy(out, e->addr, e->addrlen);
-        *outlen = e->addrlen;
-        e->used = ++g_dns_tick;
+        e->choices.used = ++g_dns_tick;
+        *out = e->choices;
     }
     pthread_mutex_unlock(&g_dns_lock);
     return found ? 0 : -1;
 }
 
-static void dns_cache_store(const char *host, int port, int socktype, const struct sockaddr *addr,
-                            socklen_t addrlen, uint64_t expires)
+static void dns_cache_store(const char *host, int port, int socktype, const struct addrinfo *winner,
+                            const struct addrinfo *list, uint64_t expires)
 {
     uint64_t now = net_mono_ms();
-    if (expires <= now || strlen(host) > 255 || (size_t)addrlen > sizeof(g_dns_cache[0].addr))
+    dns_choices choices = { 0 };
+    if (expires <= now || strlen(host) > 255 || winner->ai_addrlen > sizeof(choices.primary.addr))
         return;
+    memcpy(&choices.primary.addr, winner->ai_addr, winner->ai_addrlen);
+    choices.primary.len = winner->ai_addrlen;
+    for (const struct addrinfo *ai = list; ai; ai = ai->ai_next) {
+        if ((ai->ai_family != AF_INET && ai->ai_family != AF_INET6) ||
+            ai->ai_addrlen > sizeof(choices.backup.addr) ||
+            (ai->ai_addrlen == winner->ai_addrlen &&
+             !memcmp(ai->ai_addr, winner->ai_addr, ai->ai_addrlen)))
+            continue;
+        /* Prefer another address family, then a different IP on this one. */
+        if (choices.backup.len && ai->ai_family == winner->ai_family)
+            continue;
+        memcpy(&choices.backup.addr, ai->ai_addr, ai->ai_addrlen);
+        choices.backup.len = ai->ai_addrlen;
+        if (ai->ai_family != winner->ai_family)
+            break;
+    }
     char *copy = strdup(host);
     if (!copy)
         return;
@@ -632,7 +661,7 @@ static void dns_cache_store(const char *host, int port, int socktype, const stru
                 e = slot;
                 break;
             }
-            if (slot->used < e->used)
+            if (slot->choices.used < e->choices.used)
                 e = slot;
         }
     }
@@ -640,19 +669,26 @@ static void dns_cache_store(const char *host, int port, int socktype, const stru
     e->host = copy;
     e->port = port;
     e->socktype = socktype;
-    memcpy(e->addr, addr, addrlen);
-    e->addrlen = addrlen;
+    choices.used = ++g_dns_tick;
+    e->choices = choices;
     e->expires = expires;
-    e->used = ++g_dns_tick;
     pthread_mutex_unlock(&g_dns_lock);
 }
 
-static void dns_cache_invalidate(const char *host, int port, int socktype)
+/* A late result must not overwrite a newer lookup or extend the DNS TTL. */
+static void dns_cache_feedback(const char *host, int port, int socktype, uint64_t used, int promote)
 {
     pthread_mutex_lock(&g_dns_lock);
     dns_entry *e = dns_find(host, port, socktype);
-    if (e)
-        e->expires = 0;
+    if (e && e->choices.used == used) {
+        if (promote) {
+            dns_target old = e->choices.primary;
+            e->choices.primary = e->choices.backup;
+            e->choices.backup = old;
+        } else {
+            e->expires = 0;
+        }
+    }
     pthread_mutex_unlock(&g_dns_lock);
 }
 
@@ -673,11 +709,12 @@ int nk_udp_connect(const char *host, int port)
     socklen_t len;
     if (!parse_literal_addr(host, port, &ss, &len))
         return udp_connect_addr((struct sockaddr *)&ss, len);
-    if (!dns_cache_lookup(host, port, SOCK_DGRAM, &ss, &len)) {
-        int fd = udp_connect_addr((struct sockaddr *)&ss, len);
+    dns_choices cached;
+    if (!dns_cache_lookup(host, port, SOCK_DGRAM, &cached)) {
+        int fd = udp_connect_addr(&cached.primary.addr.sa, cached.primary.len);
         if (fd >= 0)
             return fd;
-        dns_cache_invalidate(host, port, SOCK_DGRAM);
+        dns_cache_feedback(host, port, SOCK_DGRAM, cached.used, 0);
     }
     resolved_addrs res;
     char err[128];
@@ -688,7 +725,7 @@ int nk_udp_connect(const char *host, int port)
     for (struct addrinfo *ai = res.list; ai; ai = ai->ai_next) {
         fd = udp_connect_addr(ai->ai_addr, ai->ai_addrlen);
         if (fd >= 0) {
-            dns_cache_store(host, port, SOCK_DGRAM, ai->ai_addr, ai->ai_addrlen, expires);
+            dns_cache_store(host, port, SOCK_DGRAM, ai, NULL, expires);
             break;
         }
     }
@@ -699,6 +736,7 @@ int nk_udp_connect(const char *host, int port)
 static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int timeout_ms,
                             int *last_errno, int fastopen)
 {
+    uint64_t deadline = timeout_ms > 0 ? net_mono_ms() + (uint64_t)timeout_ms : 0;
     int fd = socket(addr->sa_family, SOCK_STREAM, 0);
     if (fd < 0) {
         *last_errno = errno;
@@ -730,7 +768,6 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
         return fd;
     }
     if (errno == EINPROGRESS || errno == EINTR) {
-        uint64_t deadline = timeout_ms > 0 ? net_mono_ms() + (uint64_t)timeout_ms : 0;
         for (;;) {
             int rem = -1;
             if (timeout_ms >= 0) {
@@ -779,7 +816,7 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
 #define HE_STAGGER_MS 250ULL
 
 static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_errno, int fastopen,
-                            struct sockaddr_storage *won_addr, socklen_t *won_len)
+                            struct addrinfo **won)
 {
     struct addrinfo *v4[HE_MAX_CANDS], *v6[HE_MAX_CANDS], *cands[HE_MAX_CANDS];
     size_t n4 = 0, n6 = 0, nc = 0;
@@ -808,10 +845,8 @@ static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_err
     if (nc == 1) {
         int fd = tcp_connect_addr(cands[0]->ai_addr, cands[0]->ai_addrlen, timeout_ms, last_errno,
                                   fastopen);
-        if (fd >= 0 && won_addr && won_len) {
-            memcpy(won_addr, cands[0]->ai_addr, cands[0]->ai_addrlen);
-            *won_len = cands[0]->ai_addrlen;
-        }
+        if (fd >= 0)
+            *won = cands[0];
         return fd;
     }
 
@@ -828,6 +863,10 @@ static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_err
 
     for (;;) {
         now = net_mono_ms();
+        if (launched && timeout_ms >= 0 && now >= deadline) {
+            *last_errno = ETIMEDOUT;
+            break;
+        }
         while (launched < nc && (active == 0 || now >= next_launch)) {
             struct addrinfo *ai = cands[launched];
             int fd = socket(ai->ai_family, SOCK_STREAM, 0);
@@ -876,6 +915,8 @@ static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_err
             break;
         if (active == 0)
             break;
+        /* Android's socket protection handshake can itself take time. */
+        now = net_mono_ms();
         if (timeout_ms >= 0 && now >= deadline) {
             *last_errno = ETIMEDOUT;
             break;
@@ -943,10 +984,7 @@ static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_err
             close(winner);
             return -1;
         }
-        if (won_addr && won_len) {
-            memcpy(won_addr, cands[winner_idx]->ai_addr, cands[winner_idx]->ai_addrlen);
-            *won_len = cands[winner_idx]->ai_addrlen;
-        }
+        *won = cands[winner_idx];
     }
     return winner;
 }
@@ -969,9 +1007,23 @@ static int tcp_connect(const char *host, int port, int timeout_ms, char *err, si
         return -1;
     }
 
-    if (dns_cache_lookup(host, port, SOCK_STREAM, &ss, &slen) == 0) {
-        int fd = tcp_connect_addr((const struct sockaddr *)&ss, slen, timeout_ms, &last_errno, fastopen);
+    struct addrinfo *won = NULL;
+    dns_choices cached;
+    uint64_t deadline = 0;
+    if (dns_cache_lookup(host, port, SOCK_STREAM, &cached) == 0) {
+        struct addrinfo backup = { .ai_family = cached.backup.addr.sa.sa_family,
+                                   .ai_addr = &cached.backup.addr.sa,
+                                   .ai_addrlen = cached.backup.len };
+        struct addrinfo primary = { .ai_family = cached.primary.addr.sa.sa_family,
+                                    .ai_addr = &cached.primary.addr.sa,
+                                    .ai_addrlen = cached.primary.len,
+                                    .ai_next = cached.backup.len ? &backup : NULL };
+        if (timeout_ms > 0)
+            deadline = net_mono_ms() + (uint64_t)timeout_ms;
+        int fd = tcp_connect_race(&primary, timeout_ms, &last_errno, fastopen, &won);
         if (fd >= 0) {
+            if (won == &backup)
+                dns_cache_feedback(host, port, SOCK_STREAM, cached.used, 1);
             nk_set_nodelay(fd);
             nk_set_tcp_keepalive(fd);
             return fd;
@@ -980,19 +1032,30 @@ static int tcp_connect(const char *host, int port, int timeout_ms, char *err, si
             snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(last_errno));
             return -1;
         }
-        dns_cache_invalidate(host, port, SOCK_STREAM);
+        dns_cache_feedback(host, port, SOCK_STREAM, cached.used, 0);
+        if (deadline && net_mono_ms() >= deadline) {
+            snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(ETIMEDOUT));
+            return -1;
+        }
     }
 
     resolved_addrs res;
     if (resolve(host, port, &res, SOCK_STREAM, err, errlen) != 0)
         return -1;
 
-    uint64_t expires = net_mono_ms() + res.ttl * 1000u;
-    struct sockaddr_storage won;
-    socklen_t wonlen = 0;
-    int fd = tcp_connect_race(res.list, timeout_ms, &last_errno, fastopen, &won, &wonlen);
+    uint64_t now = net_mono_ms();
+    if (deadline) {
+        if (now >= deadline) {
+            free_resolved(&res);
+            snprintf(err, errlen, "connect %s:%d: %s", host, port, strerror(ETIMEDOUT));
+            return -1;
+        }
+        timeout_ms = (int)(deadline - now);
+    }
+    uint64_t expires = now + res.ttl * 1000u;
+    int fd = tcp_connect_race(res.list, timeout_ms, &last_errno, fastopen, &won);
     if (fd >= 0) {
-        dns_cache_store(host, port, SOCK_STREAM, (const struct sockaddr *)&won, wonlen, expires);
+        dns_cache_store(host, port, SOCK_STREAM, won, res.list, expires);
     } else if (fd == -2) {
         fd = -1;
     }

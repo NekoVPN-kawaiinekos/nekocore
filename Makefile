@@ -198,7 +198,7 @@ dns-cache-test: $(OUT)/dns_cache
 	$<
 
 $(OUT)/dns_cache: tests/dns_cache.c $(LIB)
-	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -Wl,--wrap=getaddrinfo,--wrap=clock_gettime $(LINK_LIBS) -o $@
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -Wl,--wrap=getaddrinfo,--wrap=clock_gettime,--wrap=connect $(LINK_LIBS) -o $@
 
 .PHONY: direct-test
 direct-test: $(BIN)
