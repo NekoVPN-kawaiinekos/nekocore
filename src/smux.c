@@ -123,6 +123,7 @@ struct nk_smux_session {
     uint64_t created_ms;
     uint64_t last_active_ms;
     uint64_t last_rx_ms;
+    uint64_t last_tx_ms;
     uint64_t last_nop_ms;
 };
 
@@ -711,25 +712,30 @@ static int smux_send_frame_locked(nk_smux_session *s, uint8_t cmd, uint32_t sid,
     hdr[1] = cmd;
     put_le16(hdr + 2, len);
     put_le32(hdr + 4, sid);
-    if (len == 0)
-        return s->io.write_all(s->io.ctx, hdr, SMUX_HDR_LEN);
-    if (len <= 1024u) {
+    int rc;
+    if (len == 0) {
+        rc = s->io.write_all(s->io.ctx, hdr, SMUX_HDR_LEN);
+    } else if (len <= 1024u) {
         uint8_t stack[SMUX_HDR_LEN + 1024u];
         memcpy(stack, hdr, SMUX_HDR_LEN);
         memcpy(stack + SMUX_HDR_LEN, data, len);
-        return s->io.write_all(s->io.ctx, stack, SMUX_HDR_LEN + len);
+        rc = s->io.write_all(s->io.ctx, stack, SMUX_HDR_LEN + len);
+    } else {
+        size_t need = SMUX_HDR_LEN + len;
+        if (need > s->wbuf_cap) {
+            uint8_t *nb = (uint8_t *)realloc(s->wbuf, need);
+            if (!nb)
+                return -1;
+            s->wbuf = nb;
+            s->wbuf_cap = need;
+        }
+        memcpy(s->wbuf, hdr, SMUX_HDR_LEN);
+        memcpy(s->wbuf + SMUX_HDR_LEN, data, len);
+        rc = s->io.write_all(s->io.ctx, s->wbuf, need);
     }
-    size_t need = SMUX_HDR_LEN + len;
-    if (need > s->wbuf_cap) {
-        uint8_t *nb = (uint8_t *)realloc(s->wbuf, need);
-        if (!nb)
-            return -1;
-        s->wbuf = nb;
-        s->wbuf_cap = need;
-    }
-    memcpy(s->wbuf, hdr, SMUX_HDR_LEN);
-    memcpy(s->wbuf + SMUX_HDR_LEN, data, len);
-    return s->io.write_all(s->io.ctx, s->wbuf, need);
+    if (rc == 0)
+        __atomic_store_n(&s->last_tx_ms, smux_mono_ms(), __ATOMIC_RELEASE);
+    return rc;
 }
 
 static int smux_send_ctrl(nk_smux_session *s, uint8_t cmd, uint32_t sid, const void *data,
@@ -801,13 +807,19 @@ static void *smux_reader_main(void *arg)
     for (;;) {
         if (s->io.poll_read) {
             int poll_ms = 2000;
-            if (s->keepalive_ms && s->keepalive_ms < (uint32_t)poll_ms)
-                poll_ms = (int)s->keepalive_ms;
+            if (s->keepalive_ms) {
+                uint32_t half = s->keepalive_ms / 2u;
+                if (half < 20u)
+                    half = 20u;
+                if (half < (uint32_t)poll_ms)
+                    poll_ms = (int)half;
+            }
             int r = s->io.poll_read(s->io.ctx, poll_ms);
             if (r < 0)
                 break;
             if (r == 0) {
                 uint64_t now = smux_mono_ms();
+                uint64_t ltx = __atomic_load_n(&s->last_tx_ms, __ATOMIC_ACQUIRE);
                 int dead = 0, send_nop = 0;
                 pthread_mutex_lock(&s->state_lock);
                 if (s->dead) {
@@ -815,9 +827,10 @@ static void *smux_reader_main(void *arg)
                 } else if (s->timeout_ms && now >= s->last_rx_ms &&
                            now - s->last_rx_ms >= s->timeout_ms) {
                     dead = 1;
-                } else if (s->keepalive_ms && now >= s->last_rx_ms &&
-                           now - s->last_rx_ms >= s->keepalive_ms && now >= s->last_nop_ms &&
-                           now - s->last_nop_ms >= s->keepalive_ms) {
+                } else if (s->keepalive_ms &&
+                           ((now >= ltx && now - ltx >= s->keepalive_ms) ||
+                            (now >= s->last_rx_ms && now - s->last_rx_ms >= s->keepalive_ms)) &&
+                           now >= s->last_nop_ms && now - s->last_nop_ms >= s->keepalive_ms) {
                     s->last_nop_ms = now;
                     send_nop = 1;
                 }
@@ -846,6 +859,7 @@ static void *smux_reader_main(void *arg)
 
         uint64_t now = smux_mono_ms();
         int send_fin_sid = 0;
+        int send_nop_reply = 0;
         pthread_mutex_lock(&s->state_lock);
         s->last_rx_ms = now;
         if (cmd == SMUX_CMD_SYN) {
@@ -903,15 +917,31 @@ static void *smux_reader_main(void *arg)
                 pthread_cond_broadcast(&s->tx_cond);
             }
         } else if (cmd == SMUX_CMD_NOP) {
-            /* Keepalive received; last_rx_ms already updated. */
+            /* Keepalive received; reply if silent for >= keepalive_ms/2 (prevents ping-pong). */
+            uint64_t ltx = __atomic_load_n(&s->last_tx_ms, __ATOMIC_ACQUIRE);
+            if (s->keepalive_ms && now >= ltx && now - ltx >= s->keepalive_ms / 2u &&
+                now >= s->last_nop_ms && now - s->last_nop_ms >= s->keepalive_ms / 2u) {
+                s->last_nop_ms = now;
+                send_nop_reply = 1;
+            }
         } else {
             pthread_mutex_unlock(&s->state_lock);
             break;
+        }
+        if (!send_nop_reply && s->keepalive_ms) {
+            uint64_t ltx = __atomic_load_n(&s->last_tx_ms, __ATOMIC_ACQUIRE);
+            if (now >= ltx && now - ltx >= s->keepalive_ms && now >= s->last_nop_ms &&
+                now - s->last_nop_ms >= s->keepalive_ms) {
+                s->last_nop_ms = now;
+                send_nop_reply = 1;
+            }
         }
         pthread_mutex_unlock(&s->state_lock);
 
         if (send_fin_sid)
             (void)smux_send_ctrl(s, SMUX_CMD_FIN, sid, NULL, 0);
+        if (send_nop_reply)
+            (void)smux_send_ctrl(s, SMUX_CMD_NOP, 0, NULL, 0);
     }
 
 out:
@@ -971,6 +1001,7 @@ nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg)
     s->created_ms = smux_mono_ms();
     s->last_active_ms = s->created_ms;
     s->last_rx_ms = s->created_ms;
+    s->last_tx_ms = s->created_ms;
     s->last_nop_ms = s->created_ms;
     s->refcnt = 2; /* caller + reader thread */
     s->reader_alive = 1;
