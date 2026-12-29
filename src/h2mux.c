@@ -966,6 +966,7 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         fd = nk_tcp_connect_http(m->ob->addr, m->ob->port, 10000, err, errlen);
         if (fd < 0)
             return NULL;
+        nk_set_tcp_notsent_lowat(fd, 65536);
         if (m->tls.tcp_window_clamp > 0)
             nk_set_tcp_window_clamp(fd, m->tls.tcp_window_clamp);
         struct timeval hs_tv = { 10, 0 };

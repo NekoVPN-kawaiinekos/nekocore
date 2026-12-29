@@ -480,6 +480,8 @@ int nk_srv_chain_dial(const nk_srv_outbound *ob, const char *host, int port, int
             return -1;
         }
         nk_set_nodelay(r->tcp_fd);
+        if (ob->tcp_cc[0])
+            (void)nk_set_tcp_congestion(r->tcp_fd, ob->tcp_cc);
         if (v->security != NK_SEC_NONE) {
             r->tcp_tls = nk_tls_connect(r->tcp_fd, &ob->vless_tls, err, errlen);
             if (!r->tcp_tls) {

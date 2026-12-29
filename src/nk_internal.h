@@ -135,6 +135,10 @@ int nk_set_nonblock(int fd, int on);
 int nk_set_nodelay(int fd);
 void nk_set_tcp_keepalive(int fd);
 void nk_set_tcp_window_clamp(int fd, int clamp);
+int nk_tcp_cc_valid(const char *algo);
+void nk_set_default_tcp_cc(const char *algo);
+int nk_set_tcp_congestion(int fd, const char *algo);
+void nk_set_tcp_notsent_lowat(int fd, uint32_t bytes);
 int nk_write_all(int fd, const void *buf, size_t len);
 int nk_fd_write_all(int fd, const void *buf, size_t len);
 int nk_read_full(int fd, void *buf, size_t len);
@@ -487,6 +491,8 @@ struct nk_outbound {
     int dnstt_raw;
     uint32_t fwmark; /* streamSettings.sockopt.mark */
     int tcp_window_clamp; /* streamSettings.sockopt.tcpWindowClamp */
+    char *tcp_cc; /* streamSettings.sockopt.tcpCongestion */
+    char *hy2_congestion; /* streamSettings.finalmask.quicParams.congestion */
 
     /* wireguard / amneziawg */
     char *wg_privkey;
@@ -729,7 +735,8 @@ int nk_smux_stream_begin_down(nk_smux_stream *st, char *err, size_t errlen);
 void nk_smux_pool_stop(nk_smux_pool *p);
 void nk_smux_pool_free(nk_smux_pool *p);
 
-nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns);
+nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns,
+                   const char *cc_override);
 void nk_hy2_stop(nk_hy2 *client);
 void nk_hy2_free(nk_hy2 *client);
 int nk_hy2_open(nk_hy2 *client, const char *host, int port, int udp);

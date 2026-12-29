@@ -153,6 +153,9 @@ static void *conn_worker(void *arg)
     free(job);
 
     nk_set_nodelay(fd);
+    if (inb->tcp_cc && *inb->tcp_cc)
+        (void)nk_set_tcp_congestion(fd, inb->tcp_cc);
+    nk_set_tcp_notsent_lowat(fd, 131072);
 
     char cip[48] = { 0 };
     get_peer_ip(fd, cip);
@@ -272,7 +275,7 @@ static void usage(void)
     fprintf(stderr,
             "Usage:\n"
             "  nekoserver [run] -c <config.json|stdin> [-test] [--api-socket <unix-path>]\n"
-            "             [--asset-dir <dir>] [--max-conns N] [-v|-q]\n"
+            "             [--asset-dir <dir>] [--max-conns N] [--tcp-cc <algo>] [-v|-q]\n"
             "  nekoserver keygen | x25519\n"
             "  nekoserver version\n");
 }
@@ -317,6 +320,13 @@ int main(int argc, char **argv)
             api_socket = argv[++i];
         } else if (!strcmp(argv[i], "--max-conns") && i + 1 < argc) {
             max_conns = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--tcp-cc") && i + 1 < argc) {
+            const char *algo = argv[++i];
+            if (!nk_tcp_cc_valid(algo)) {
+                fprintf(stderr, "nekoserver: invalid --tcp-cc '%s'\n", algo);
+                return 2;
+            }
+            nk_set_default_tcp_cc(algo);
         } else if (!strcmp(argv[i], "-v")) {
             nk_log_set_level(NK_LOG_DEBUG);
         } else if (!strcmp(argv[i], "-q")) {
@@ -420,6 +430,8 @@ int main(int argc, char **argv)
             nk_srv_config_free(cfg);
             return 1;
         }
+        if (inb->tcp_cc && *inb->tcp_cc)
+            (void)nk_set_tcp_congestion(inb->listen_fd, inb->tcp_cc);
         NK_LOGI("[%s] listening %s:%d (vless/%s/%s, %zu client%s)", inb->tag, inb->listen,
                 inb->port, net_name(inb->network), sec_name(inb->security), inb->nclients,
                 inb->nclients == 1 ? "" : "s");

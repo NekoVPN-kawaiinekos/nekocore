@@ -1166,6 +1166,10 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         nk_set_outbound_mark(opts->fwmark);
     else if (pick->fwmark)
         nk_set_outbound_mark(pick->fwmark);
+    if (opts->tcp_cc && *opts->tcp_cc)
+        nk_set_default_tcp_cc(opts->tcp_cc);
+    else if (pick->tcp_cc && *pick->tcp_cc)
+        nk_set_default_tcp_cc(pick->tcp_cc);
     rt->stop_pipe[0] = rt->stop_pipe[1] = -1;
     pthread_mutex_init(&rt->lock, NULL);
     pthread_cond_init(&rt->drained, NULL);
@@ -1187,7 +1191,8 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     }
 
 #ifdef NK_HY2
-    if (pick->network == NK_NET_HY2 && !(rt->hy2 = nk_hy2_new(pick, opts->ca_file, rt->max_conns))) {
+    if (pick->network == NK_NET_HY2 &&
+        !(rt->hy2 = nk_hy2_new(pick, opts->ca_file, rt->max_conns, opts->quic_cc))) {
         nk_err_set(err, "cannot initialize Hysteria 2");
         nk_runtime_free(rt);
         return NULL;

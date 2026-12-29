@@ -53,6 +53,8 @@ typedef struct {
     int tcp_window_clamp;    /* optional TCP_WINDOW_CLAMP bytes on outbound TCP, 0 = default */
     int smux;                /* enable sing-mux (smux v2) multiplexing over VLESS */
     int smux_padding;        /* enable sing-mux v1 16-op padding layer */
+    const char *tcp_cc;      /* TCP congestion control: "auto" (default), "bbr", "bbr2", "cubic", "reno", "default" */
+    const char *quic_cc;     /* QUIC/HY2 congestion control: "bbr" (default), "cubic", "reno" */
 } nk_run_opts;
 
 /* ---- configuration ---- */

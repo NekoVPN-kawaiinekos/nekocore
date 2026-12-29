@@ -1060,6 +1060,12 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
     if (parse_finalmask_udp(ob, a, nk_json_get(ss, "finalmask")) != 0)
         return -1;
     {
+        const nk_json *qp = nk_json_get(nk_json_get(ss, "finalmask"), "quicParams");
+        const char *qcc = jstr(qp, "congestion");
+        if (qcc && nk_tcp_cc_valid(qcc))
+            ob->hy2_congestion = nk_arena_strdup(a, qcc);
+    }
+    {
         const nk_json *so = nk_json_get(ss, "sockopt");
         int mk = nk_json_int(nk_json_get(so, "mark"), 0);
         if (mk > 0)
@@ -1069,6 +1075,9 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
             ob->tcp_window_clamp = wc;
         if (nk_json_bool(nk_json_get(so, "noPq"), 0))
             ob->no_pq = 1;
+        const char *tcc = jstr(so, "tcpCongestion");
+        if (tcc && nk_tcp_cc_valid(tcc))
+            ob->tcp_cc = nk_arena_strdup(a, tcc);
     }
     return hy2_valid(ob) ? 0 : -1;
 }
@@ -1252,6 +1261,9 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
             ob->tcp_window_clamp = wc;
         if (nk_json_bool(nk_json_get(so, "noPq"), 0))
             ob->no_pq = 1;
+        const char *tcc = jstr(so, "tcpCongestion");
+        if (tcc && nk_tcp_cc_valid(tcc))
+            ob->tcp_cc = nk_arena_strdup(a, tcc);
     }
     {
         const nk_json *mx = nk_json_get(o, "multiplex");
@@ -1505,6 +1517,9 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         const char *obfs_pw = query_get(a, u.query, "obfs-password");
         ob->auth = nk_uri_userinfo(a, u.userinfo);
         ob->sni = query_get(a, u.query, "sni");
+        char *qcc = query_get(a, u.query, "congestion");
+        if (qcc && nk_tcp_cc_valid(qcc))
+            ob->hy2_congestion = qcc;
         if (query_get(a, u.query, "pinSHA256") ||
             (insecure && strcmp(insecure, "0") && strcmp(insecure, "false")))
             return -1;

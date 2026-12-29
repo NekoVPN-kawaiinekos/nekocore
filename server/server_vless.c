@@ -233,8 +233,11 @@ int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, 
         if (is_udp)
             return nk_udp_connect(host, port);
         int fd = nk_tcp_connect(host, port, timeout_ms, err, errlen);
-        if (fd >= 0)
+        if (fd >= 0) {
             nk_set_nodelay(fd);
+            if (ob && ob->tcp_cc[0])
+                (void)nk_set_tcp_congestion(fd, ob->tcp_cc);
+        }
         return fd;
     }
 
@@ -295,6 +298,7 @@ int nk_srv_dial_outbound(const nk_srv_outbound *ob, const char *host, int port, 
         }
 
         nk_set_nonblock(s, 1);
+        (void)nk_set_tcp_congestion(s, ob->tcp_cc[0] ? ob->tcp_cc : NULL);
         int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) {
             nk_set_nonblock(s, 0);

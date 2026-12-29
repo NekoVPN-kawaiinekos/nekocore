@@ -370,9 +370,13 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
-    ctx->cc_algo = (inb->hy2_congestion && !strcasecmp(inb->hy2_congestion, "cubic"))
-                       ? NGTCP2_CC_ALGO_CUBIC
-                       : NGTCP2_CC_ALGO_BBR;
+    ctx->cc_algo = NGTCP2_CC_ALGO_BBR;
+    if (inb->hy2_congestion) {
+        if (!strcasecmp(inb->hy2_congestion, "cubic"))
+            ctx->cc_algo = NGTCP2_CC_ALGO_CUBIC;
+        else if (!strcasecmp(inb->hy2_congestion, "reno"))
+            ctx->cc_algo = NGTCP2_CC_ALGO_RENO;
+    }
     ctx->ssl_ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx->ssl_ctx) {
         snprintf(err, errlen, "SSL_CTX_new failed");
@@ -557,9 +561,13 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
-    ctx->cc_algo = (inb->hy2_congestion && !strcasecmp(inb->hy2_congestion, "cubic"))
-                       ? NGTCP2_CC_ALGO_CUBIC
-                       : NGTCP2_CC_ALGO_BBR;
+    ctx->cc_algo = NGTCP2_CC_ALGO_BBR;
+    if (inb->hy2_congestion) {
+        if (!strcasecmp(inb->hy2_congestion, "cubic"))
+            ctx->cc_algo = NGTCP2_CC_ALGO_CUBIC;
+        else if (!strcasecmp(inb->hy2_congestion, "reno"))
+            ctx->cc_algo = NGTCP2_CC_ALGO_RENO;
+    }
     pthread_mutex_init(&ctx->mu, NULL);
     mbedtls_x509_crt_init(&ctx->crt);
     mbedtls_pk_init(&ctx->pk);

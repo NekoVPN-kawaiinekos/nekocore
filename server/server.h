@@ -52,6 +52,7 @@ typedef struct {
     int disabled; /* removed dynamically via API */
     char bind_iface[32];
     char send_through[64];
+    char tcp_cc[16];
     uint32_t fwmark;
     uint64_t uplink;
     uint64_t downlink;
@@ -88,6 +89,7 @@ typedef struct {
     int security; /* NK_SEC_NONE | NK_SEC_TLS | NK_SEC_REALITY */
     int accept_proxy_protocol;
     int smux_require_padding;
+    char *tcp_cc;
 
     /* Dynamic client table (protected by clients_lock for live add/remove) */
     pthread_rwlock_t clients_lock;

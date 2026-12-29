@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <strings.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -93,6 +94,7 @@ struct nk_hy2 {
     size_t conn_window;
     int udp_sockbuf;
     int pair_buf;
+    int cc_algo;
     unsigned max_flows;
     int control[2];
     pthread_t thread;
@@ -361,7 +363,7 @@ static int start(nk_hy2 *c)
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now();
     settings.handshake_timeout = 10 * NGTCP2_SECONDS;
-    settings.cc_algo = NGTCP2_CC_ALGO_BBR;
+    settings.cc_algo = (ngtcp2_cc_algo)c->cc_algo;
     size_t mask_oh = nk_udpmask_overhead(c->mask);
     size_t tx_mtu = QUIC_TX_MTU > mask_oh + 1200 ? QUIC_TX_MTU - mask_oh : 1200;
     size_t rx_mtu = QUIC_MAX_PKT > mask_oh + 1200 ? QUIC_MAX_PKT - mask_oh : 1200;
@@ -914,7 +916,19 @@ static void *worker(void *arg)
     }
 }
 
-nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
+static int parse_hy2_cc(const char *name)
+{
+    if (name && *name) {
+        if (!strcasecmp(name, "cubic"))
+            return NGTCP2_CC_ALGO_CUBIC;
+        if (!strcasecmp(name, "reno"))
+            return NGTCP2_CC_ALGO_RENO;
+    }
+    return NGTCP2_CC_ALGO_BBR;
+}
+
+nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns,
+                   const char *cc_override)
 {
     int low_mem = max_conns > 0 && max_conns <= 16;
     const char *single = getenv("NEKOCORE_UDP_SINGLE");
@@ -924,6 +938,7 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns)
         return NULL;
     c->ob = ob;
     c->ca_file = ca_file;
+    c->cc_algo = parse_hy2_cc((cc_override && *cc_override) ? cc_override : ob->hy2_congestion);
     if (ob->nudp_masks > 0) {
         c->mask = nk_udpmask_new(ob->udp_masks, ob->nudp_masks);
         if (!c->mask) {

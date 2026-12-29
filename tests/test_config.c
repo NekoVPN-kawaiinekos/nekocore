@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #ifdef NK_HY2
 #include "hy2_wire.h"
@@ -588,6 +591,87 @@ int main(void)
         c = nk_config_load_string(bad_port, strlen(bad_port), &err);
         CHECK(c != NULL && c->profiles[0].ninbounds == 0 && nk_config_outbound_count(c, 0) == 0);
         nk_config_free(c);
+    }
+
+    /* Congestion control config parsing and socket helpers */
+    {
+        CHECK(nk_tcp_cc_valid("auto") == 1);
+        CHECK(nk_tcp_cc_valid("bbr") == 1);
+        CHECK(nk_tcp_cc_valid("bbr2") == 1);
+        CHECK(nk_tcp_cc_valid("cubic") == 1);
+        CHECK(nk_tcp_cc_valid("reno") == 1);
+        CHECK(nk_tcp_cc_valid("default") == 1);
+        CHECK(nk_tcp_cc_valid("") == 0);
+        CHECK(nk_tcp_cc_valid(NULL) == 0);
+        CHECK(nk_tcp_cc_valid("bad algo") == 0);
+        CHECK(nk_tcp_cc_valid("this_name_is_too_long_16") == 0);
+
+        const char *cc_json =
+            "{\"outbounds\":[{\"tag\":\"v-cc\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
+            "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]},"
+            "\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\","
+            "\"sockopt\":{\"tcpCongestion\":\"bbr\"}}}]}";
+        nk_config *c = nk_config_load_string(cc_json, strlen(cc_json), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            CHECK(c->profiles[0].outbounds[0].tcp_cc &&
+                  !strcmp(c->profiles[0].outbounds[0].tcp_cc, "bbr"));
+        }
+        nk_config_free(c);
+
+#ifdef NK_HY2
+        const char *hy_cc =
+            "hy2://pass@1.2.3.4:443/?sni=hy.test&congestion=cubic#HyCubic\n";
+        c = nk_config_load_string(hy_cc, strlen(hy_cc), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            CHECK(c->profiles[0].outbounds[0].hy2_congestion &&
+                  !strcmp(c->profiles[0].outbounds[0].hy2_congestion, "cubic"));
+        }
+        nk_config_free(c);
+
+        const char *hy_json_cc =
+            "{\"outbounds\":[{\"tag\":\"hy-cc\",\"protocol\":\"hysteria\","
+            "\"settings\":{\"version\":2,\"address\":\"1.2.3.4\",\"port\":443},"
+            "\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\","
+            "\"hysteriaSettings\":{\"version\":2,\"auth\":\"secret\"},"
+            "\"tlsSettings\":{\"serverName\":\"hy.test\"},"
+            "\"finalmask\":{\"quicParams\":{\"congestion\":\"reno\"}}}}]}";
+        c = nk_config_load_string(hy_json_cc, strlen(hy_json_cc), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            CHECK(c->profiles[0].outbounds[0].hy2_congestion &&
+                  !strcmp(c->profiles[0].outbounds[0].hy2_congestion, "reno"));
+        }
+        nk_config_free(c);
+#endif
+
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(s >= 0);
+        if (s >= 0) {
+            CHECK(nk_set_tcp_congestion(-1, "bad name") == -1);
+            CHECK(nk_set_tcp_congestion(s, "default") == 0);
+            CHECK(nk_set_tcp_congestion(s, "system") == 0);
+            CHECK(nk_set_tcp_congestion(s, "auto") == 0);
+            CHECK(nk_set_tcp_congestion(s, "bad name") == -1);
+            nk_set_tcp_notsent_lowat(s, 32768);
+#if defined(__linux__) && defined(TCP_CONGESTION)
+            if (nk_set_tcp_congestion(s, "reno") == 0) {
+                char got[32] = { 0 };
+                socklen_t gl = sizeof(got);
+                CHECK(getsockopt(s, IPPROTO_TCP, TCP_CONGESTION, got, &gl) == 0 &&
+                      !strcmp(got, "reno"));
+            }
+            if (nk_set_tcp_congestion(s, "cubic") == 0) {
+                char got[32] = { 0 };
+                socklen_t gl = sizeof(got);
+                CHECK(getsockopt(s, IPPROTO_TCP, TCP_CONGESTION, got, &gl) == 0 &&
+                      !strcmp(got, "cubic"));
+            }
+#endif
+            close(s);
+        }
     }
 
     if (failures) {

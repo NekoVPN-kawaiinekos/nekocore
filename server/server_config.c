@@ -194,6 +194,11 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
     const nk_json *sockopt = nk_json_get(ss, "sockopt");
     inb->accept_proxy_protocol = nk_json_bool(nk_json_get(sockopt, "acceptProxyProtocol"), 0);
     {
+        const char *tcc = jstr(sockopt, "tcpCongestion");
+        if (tcc && nk_tcp_cc_valid(tcc))
+            inb->tcp_cc = nk_arena_strdup(a, tcc);
+    }
+    {
         const nk_json *mx = nk_json_get(ji, "multiplex");
         if (mx && mx->type == NK_JSON_OBJECT && nk_json_bool(nk_json_get(mx, "enabled"), 0))
             inb->smux_require_padding = nk_json_bool(nk_json_get(mx, "padding"), 0);
@@ -550,6 +555,9 @@ static void parse_server_outbounds(nk_arena *a, const nk_json *root, nk_srv_cfg 
         int mark = nk_json_int(nk_json_get(so, "mark"), 0);
         if (mark > 0)
             ob->fwmark = (uint32_t)mark;
+        const char *tcc = jstr(so, "tcpCongestion");
+        if (tcc && nk_tcp_cc_valid(tcc))
+            snprintf(ob->tcp_cc, sizeof(ob->tcp_cc), "%s", tcc);
         if (is_vless) {
             if (parse_vless_outbound(a, jo, ob) != 0) {
                 NK_LOGW("skipping invalid vless outbound '%s'", ob->tag);

@@ -275,10 +275,10 @@ static void test_vless_chain_and_balancer_config(void)
         "    \"port\": 7433,"
         "    \"protocol\": \"vless\","
         "    \"settings\": {\"clients\": [{\"id\": \"11111111-2222-3333-4444-555555555555\", \"email\": \"u1\"}]},"
-        "    \"streamSettings\": {\"network\": \"xhttp\", \"security\": \"none\"}"
+        "    \"streamSettings\": {\"network\": \"xhttp\", \"security\": \"none\", \"sockopt\": {\"tcpCongestion\": \"bbr\"}}"
         "  }],"
         "  \"outbounds\": ["
-        "    {\"tag\": \"DIRECT\", \"protocol\": \"freedom\"},"
+        "    {\"tag\": \"DIRECT\", \"protocol\": \"freedom\", \"streamSettings\": {\"sockopt\": {\"tcpCongestion\": \"cubic\"}}},"
         "    {\"tag\": \"BRIDGE_1\", \"protocol\": \"vless\","
         "     \"settings\": {\"vnext\": [{\"address\": \"127.0.0.1\", \"port\": 443, \"users\": [{\"id\": \"11111111-2222-3333-4444-555555555555\"}]}]},"
         "     \"streamSettings\": {\"network\": \"xhttp\", \"security\": \"tls\","
@@ -300,6 +300,8 @@ static void test_vless_chain_and_balancer_config(void)
     memset(&err, 0, sizeof(err));
     nk_srv_cfg *cfg = nk_srv_config_parse(json, sizeof(json) - 1, NULL, NULL, &err);
     assert(cfg != NULL);
+    assert(cfg->inbounds[0].tcp_cc != NULL && strcmp(cfg->inbounds[0].tcp_cc, "bbr") == 0);
+    assert(strcmp(cfg->outbounds[0].tcp_cc, "cubic") == 0);
     assert(cfg->noutbounds == 3);
     assert(cfg->outbounds[1].kind == NK_SRV_OB_VLESS);
     assert(cfg->outbounds[1].vless != NULL);

@@ -1538,12 +1538,16 @@ static nk_smux_session *pool_dial_session(nk_smux_pool *p, char *err, size_t err
             carrier_close(cc);
             return NULL;
         }
+        int wfd = nk_ws_fd(cc->ws);
+        if (wfd >= 0)
+            nk_set_tcp_notsent_lowat(wfd, 65536);
     } else {
         const nk_tls_cfg *tcfg = p->ob->security == NK_SEC_NONE ? NULL : &p->tls;
         if (nk_hconn_open_raw(&cc->hconn, p->ob->addr, p->ob->port, tcfg, err, errlen) != 0) {
             carrier_close(cc);
             return NULL;
         }
+        nk_set_tcp_notsent_lowat(cc->hconn.fd, 65536);
     }
 
     /* Send VLESS request (sp.mux.sing-box.arpa:444) + sing-mux SessionRequest in one write. */

@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -67,6 +68,113 @@ void nk_set_tcp_window_clamp(int fd, int clamp)
 #else
     (void)fd;
     (void)clamp;
+#endif
+}
+
+static pthread_mutex_t tcp_cc_lock = PTHREAD_MUTEX_INITIALIZER;
+static char default_tcp_cc[16] = "auto";
+#if defined(__linux__) && defined(TCP_CONGESTION)
+/* 0 = unprobed, 1 = bbr2, 2 = bbr, 3 = unavailable (keep kernel default) */
+static int auto_tcp_cc_state = 0;
+#endif
+
+int nk_tcp_cc_valid(const char *algo)
+{
+    if (!algo || !*algo)
+        return 0;
+    size_t n = 0;
+    for (; algo[n]; n++) {
+        unsigned char c = (unsigned char)algo[n];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok || n >= 15)
+            return 0;
+    }
+    return n > 0;
+}
+
+void nk_set_default_tcp_cc(const char *algo)
+{
+    pthread_mutex_lock(&tcp_cc_lock);
+    if (!algo || !*algo) {
+        snprintf(default_tcp_cc, sizeof(default_tcp_cc), "auto");
+    } else if (nk_tcp_cc_valid(algo)) {
+        snprintf(default_tcp_cc, sizeof(default_tcp_cc), "%s", algo);
+    }
+    pthread_mutex_unlock(&tcp_cc_lock);
+}
+
+int nk_set_tcp_congestion(int fd, const char *algo)
+{
+    char name[16];
+    if (algo && *algo) {
+        if (!nk_tcp_cc_valid(algo)) {
+            errno = EINVAL;
+            return -1;
+        }
+        snprintf(name, sizeof(name), "%s", algo);
+    } else {
+        pthread_mutex_lock(&tcp_cc_lock);
+        snprintf(name, sizeof(name), "%s", default_tcp_cc);
+        pthread_mutex_unlock(&tcp_cc_lock);
+    }
+
+    if (!strcasecmp(name, "default") || !strcasecmp(name, "system"))
+        return 0;
+
+#if defined(__linux__) && defined(TCP_CONGESTION)
+    if (!strcasecmp(name, "auto")) {
+        int st = __atomic_load_n(&auto_tcp_cc_state, __ATOMIC_ACQUIRE);
+        if (st == 3)
+            return 0;
+        if (st == 1) {
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr2", 4);
+            return 0;
+        }
+        if (st == 2) {
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 3);
+            return 0;
+        }
+        if (setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr2", 4) == 0) {
+            __atomic_store_n(&auto_tcp_cc_state, 1, __ATOMIC_RELEASE);
+            NK_LOGD("tcp cc: auto-selected bbr2");
+            return 0;
+        }
+        if (errno == EBADF || errno == ENOTSOCK)
+            return -1;
+        if (setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 3) == 0) {
+            __atomic_store_n(&auto_tcp_cc_state, 2, __ATOMIC_RELEASE);
+            NK_LOGD("tcp cc: auto-selected bbr");
+            return 0;
+        }
+        if (errno == EBADF || errno == ENOTSOCK)
+            return -1;
+        __atomic_store_n(&auto_tcp_cc_state, 3, __ATOMIC_RELEASE);
+        NK_LOGD("tcp cc: bbr unavailable (%s), keeping system default", strerror(errno));
+        return 0;
+    }
+
+    if (setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, name, (socklen_t)strlen(name)) == 0)
+        return 0;
+    NK_LOGD("tcp cc: setsockopt(%s) failed: %s", name, strerror(errno));
+    return -1;
+#else
+    (void)fd;
+    if (!strcasecmp(name, "auto"))
+        return 0;
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
+void nk_set_tcp_notsent_lowat(int fd, uint32_t bytes)
+{
+#if defined(__linux__) && defined(TCP_NOTSENT_LOWAT)
+    if (bytes > 0)
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &bytes, sizeof(bytes));
+#else
+    (void)fd;
+    (void)bytes;
 #endif
 }
 
@@ -317,6 +425,7 @@ int nk_tcp_listen(const char *host, int port, char *err, size_t errlen)
             continue;
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        (void)nk_set_tcp_congestion(fd, NULL);
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 128) == 0)
             break;
         close(fd);
@@ -605,6 +714,7 @@ static int tcp_connect_addr(const struct sockaddr *addr, socklen_t addrlen, int 
         close(fd);
         return -1;
     }
+    (void)nk_set_tcp_congestion(fd, NULL);
 #if defined(__linux__) && defined(TCP_FASTOPEN_CONNECT)
     /* Only clients guaranteed to write first may defer SYN until send. */
     if (fastopen)
@@ -740,6 +850,7 @@ static int tcp_connect_race(struct addrinfo *list, int timeout_ms, int *last_err
                 launched++;
                 continue;
             }
+            (void)nk_set_tcp_congestion(fd, NULL);
 #if defined(__linux__) && defined(TCP_FASTOPEN_CONNECT)
             if (fastopen)
                 setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &fastopen, sizeof(fastopen));
