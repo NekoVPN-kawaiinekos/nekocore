@@ -847,38 +847,40 @@ static void *tcp_up_main(void *arg)
     uint8_t *ubuf = NULL;
 
     if (nk_router_has_rules(c->router)) {
-        /* Wait briefly (<=100 ms) for first payload bytes so TLS SNI / HTTP Host
-         * can be sniffed for geosite / .srs domain rules on TUN connections. */
         char sniffed[256] = { 0 };
-        pthread_mutex_lock(&s->lock);
-        if (!nk_is_stopped(&s->stop) && s->tx_read == s->tx_write && !s->tx_eof) {
-            struct timespec ts;
+        if (nk_router_needs_sniff(c->router)) {
+            /* Wait briefly (<=100 ms) for first payload bytes so TLS SNI / HTTP Host
+             * can be sniffed for geosite / .srs domain rules on TUN connections. */
+            pthread_mutex_lock(&s->lock);
+            if (!nk_is_stopped(&s->stop) && s->tx_read == s->tx_write && !s->tx_eof) {
+                struct timespec ts;
 #if defined(CLOCK_MONOTONIC)
-            clock_gettime(s->mono_clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+                clock_gettime(s->mono_clock ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
 #else
-            clock_gettime(CLOCK_REALTIME, &ts);
+                clock_gettime(CLOCK_REALTIME, &ts);
 #endif
-            ts.tv_nsec += 100 * 1000 * 1000;
-            if (ts.tv_nsec >= 1000000000) {
-                ts.tv_sec++;
-                ts.tv_nsec -= 1000000000;
+                ts.tv_nsec += 100 * 1000 * 1000;
+                if (ts.tv_nsec >= 1000000000) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000;
+                }
+                pthread_cond_timedwait(&s->tx_cond, &s->lock, &ts);
             }
-            pthread_cond_timedwait(&s->tx_cond, &s->lock, &ts);
+            size_t avail = s->tx_write - s->tx_read;
+            if (avail > 0) {
+                uint8_t peek[2048];
+                size_t pn = avail < sizeof(peek) ? avail : sizeof(peek);
+                size_t head = s->tx_read % s->tx_cap;
+                size_t first = s->tx_cap - head;
+                if (first > pn)
+                    first = pn;
+                memcpy(peek, s->tx_ring + head, first);
+                if (pn > first)
+                    memcpy(peek + first, s->tx_ring, pn - first);
+                nk_sniff_host(peek, pn, sniffed);
+            }
+            pthread_mutex_unlock(&s->lock);
         }
-        size_t avail = s->tx_write - s->tx_read;
-        if (avail > 0) {
-            uint8_t peek[2048];
-            size_t pn = avail < sizeof(peek) ? avail : sizeof(peek);
-            size_t head = s->tx_read % s->tx_cap;
-            size_t first = s->tx_cap - head;
-            if (first > pn)
-                first = pn;
-            memcpy(peek, s->tx_ring + head, first);
-            if (pn > first)
-                memcpy(peek + first, s->tx_ring, pn - first);
-            nk_sniff_host(peek, pn, sniffed);
-        }
-        pthread_mutex_unlock(&s->lock);
 
         const char *tag = (c->tun_tag && *c->tun_tag) ? c->tun_tag : "tun-in";
         int action = nk_router_match(c->router, tag, 0,
@@ -1723,7 +1725,17 @@ static void handle_packet(tun_ctx *c, const uint8_t *pkt, size_t len)
         if (pbuf_take(p, pkt, (u16_t)len) != ERR_OK || c->netif.input(p, &c->netif) != ERR_OK)
             pbuf_free(p);
     } else if (proto == IP_PROTO_UDP && get16(transport + 4) == avail) {
-        udp_flow *f = flow_get(c, &src, &dst, get16(transport), get16(transport + 2));
+        uint16_t sport = get16(transport);
+        uint16_t dport = get16(transport + 2);
+        if (nk_router_has_rules(c->router)) {
+            char dhost[IPADDR_STRLEN_MAX];
+            if (ipaddr_ntoa_r(&dst, dhost, sizeof(dhost))) {
+                const char *tag = (c->tun_tag && *c->tun_tag) ? c->tun_tag : "tun-in";
+                if (nk_router_match(c->router, tag, 1, NULL, dhost, dport) == NK_ROUTE_BLOCK)
+                    return;
+            }
+        }
+        udp_flow *f = flow_get(c, &src, &dst, sport, dport);
         if (f)
             flow_send(c, f, transport + 8, avail - 8);
     }

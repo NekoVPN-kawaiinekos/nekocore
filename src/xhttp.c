@@ -24,6 +24,8 @@ typedef struct {
     int h2;
 } dl_tls_plan;
 
+#define XHTTP_UP_PIPELINE 8
+
 struct nk_xhttp {
     const nk_outbound *ob;
     const nk_outbound *dl_ob;
@@ -35,6 +37,10 @@ struct nk_xhttp {
     char session[64];
     char host[256];
     char dl_host[256];
+    nk_h2mux *mux;
+    nk_h2mux_stream *down_mux;
+    nk_h2mux_stream *up_mux[XHTTP_UP_PIPELINE];
+    size_t up_mux_count;
     nk_hconn up;
     int up_open;
     int up_streaming;
@@ -516,10 +522,12 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->ob = ob;
     x->dl_ob = ob->dl_ob;
     x->tls = *tls;
+    x->tls.h2mux = NULL;
     x->h2 = h2;
     x->up.fd = -1;
     x->down.fd = -1;
     nk_xhttp_resolve(ob, &x->o);
+    x->mux = (h2 && x->o.mode == NK_MODE_PACKET_UP) ? tls->h2mux : NULL;
     format_host_header(x->o.host, x->host, sizeof(x->host));
 
     if (x->dl_ob) {
@@ -554,6 +562,10 @@ void nk_xhttp_abort(nk_xhttp *x)
         return;
     pthread_mutex_lock(&x->abort_lock);
     nk_set_stopped(&x->aborted);
+    if (x->down_mux)
+        nk_h2mux_abort(x->down_mux);
+    for (size_t i = 0; i < x->up_mux_count; i++)
+        nk_h2mux_abort(x->up_mux[i]);
     if (x->down.fd >= 0)
         shutdown(x->down.fd, SHUT_RDWR);
     if (x->up.fd >= 0)
@@ -572,6 +584,13 @@ void nk_xhttp_free(nk_xhttp *x)
         else
             (void)nk_hconn_write(&x->up, "0\r\n\r\n", 5, err, sizeof(err));
     }
+    if (x->down_mux) {
+        nk_h2mux_close(x->down_mux);
+        x->down_mux = NULL;
+    }
+    for (size_t i = 0; i < x->up_mux_count; i++)
+        nk_h2mux_close(x->up_mux[i]);
+    x->up_mux_count = 0;
     nk_hconn_close(&x->up);
     nk_hconn_close(&x->down);
     if (x->abort_lock_init)
@@ -695,25 +714,42 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
         snprintf(err, errlen, "xhttp: aborted");
         return -1;
     }
-    if (nk_hconn_open(&x->down, dob->addr, dob->port, dtls, dh2, err, errlen) < 0)
-        return -1;
-    x->down_open = 1;
-    x->down.label = "down";
-    if (!x->down.head) {
-        x->down.head = (char *)malloc(x->head_cap);
-        if (!x->down.head) {
+
+    int use_mux = (!x->dl_ob && x->mux != NULL);
+    nk_hconn tmp;
+    nk_hconn *hdst = &x->down;
+    if (use_mux) {
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.head = (char *)malloc(8192);
+        if (!tmp.head) {
             snprintf(err, errlen, "out of memory");
             return -1;
         }
-        x->down.head_cap = x->head_cap;
-    }
+        tmp.head_cap = 8192;
+        hdst = &tmp;
+    } else {
+        if (nk_hconn_open(&x->down, dob->addr, dob->port, dtls, dh2, err, errlen) < 0)
+            return -1;
+        x->down_open = 1;
+        x->down.label = "down";
+        if (!x->down.head) {
+            x->down.head = (char *)malloc(x->head_cap);
+            if (!x->down.head) {
+                snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+            x->down.head_cap = x->head_cap;
+        }
 
-    if (x->o.mode == NK_MODE_STREAM_ONE)
-        return open_stream_one(x, err, errlen);
+        if (x->o.mode == NK_MODE_STREAM_ONE)
+            return open_stream_one(x, err, errlen);
+    }
 
     char path[4096];
     if (build_path_opts(do_, x->session, 0, 0, path, sizeof(path)) != 0 ||
         add_query_padding_opts(do_, path, sizeof(path)) != 0) {
+        if (use_mux)
+            free(tmp.head);
         snprintf(err, errlen, "download path too long");
         return -1;
     }
@@ -721,21 +757,43 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
     char cookie_buf[4096];
     cookie_jar cookies = { cookie_buf, 0, sizeof(cookie_buf), 0 };
 
-    head_reset(&x->down);
+    head_reset(hdst);
     NK_LOGD("down> %s %s", do_->down_method, path);
-    head_add(&x->down, "%s %s HTTP/1.1\r\n", do_->down_method, path);
-    add_common_headers_opts(dob, do_, dhost, x->session, 0, &x->down, scheme_for_ob(dob), path, 0,
+    head_add(hdst, "%s %s HTTP/1.1\r\n", do_->down_method, path);
+    add_common_headers_opts(dob, do_, dhost, x->session, 0, hdst, scheme_for_ob(dob), path, 0,
                             &cookies);
     if (cookies.overflow) {
+        if (use_mux)
+            free(tmp.head);
         snprintf(err, errlen, "download request cookies too large");
         return -1;
     }
     if (cookies.len > 0)
-        head_add(&x->down, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
-    head_add(&x->down, "Connection: keep-alive\r\n\r\n");
-    if (x->down.head_overflow) {
+        head_add(hdst, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
+    head_add(hdst, "Connection: keep-alive\r\n\r\n");
+    if (hdst->head_overflow) {
+        if (use_mux)
+            free(tmp.head);
         snprintf(err, errlen, "download request headers too large");
         return -1;
+    }
+    if (use_mux) {
+        nk_h2mux_stream *ds =
+            nk_h2mux_open_head(x->mux, tmp.head, tmp.head_len, 0, 0, err, errlen);
+        free(tmp.head);
+        if (!ds)
+            return -1;
+        pthread_mutex_lock(&x->abort_lock);
+        if (nk_is_stopped(&x->aborted)) {
+            pthread_mutex_unlock(&x->abort_lock);
+            nk_h2mux_close(ds);
+            snprintf(err, errlen, "xhttp: aborted");
+            return -1;
+        }
+        x->down_mux = ds;
+        x->down_open = 1;
+        pthread_mutex_unlock(&x->abort_lock);
+        return 0;
     }
     /* A CDN can buffer the response headers until the first uplink packet.
      * The TUN and UDP loops need to be free to send that packet. */
@@ -744,6 +802,8 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
 
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
 {
+    if (x->down_mux)
+        return nk_h2mux_begin_down(x->down_mux, err, errlen);
     int status = nk_hconn_read_response(&x->down, err, errlen);
     if (status < 0)
         return -1;
@@ -763,6 +823,8 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len)
 {
     if (!x->down_open)
         return -1;
+    if (x->down_mux)
+        return nk_h2mux_read(x->down_mux, buf, len);
     return nk_hconn_read_body(&x->down, buf, len);
 }
 
@@ -857,6 +919,32 @@ fail:
     return -1;
 }
 
+static int reap_up_mux(nk_xhttp *x, int wait_oldest, char *err, size_t errlen)
+{
+    size_t i = 0;
+    while (i < x->up_mux_count) {
+        nk_h2mux_stream *s = x->up_mux[i];
+        int rc = nk_h2mux_poll_done(s, (wait_oldest && i == 0) ? 1 : 0, err, errlen);
+        if (rc == 0) {
+            i++;
+            continue;
+        }
+        pthread_mutex_lock(&x->abort_lock);
+        if (i < x->up_mux_count && x->up_mux[i] == s) {
+            memmove(&x->up_mux[i], &x->up_mux[i + 1],
+                    (x->up_mux_count - i - 1) * sizeof(x->up_mux[0]));
+            x->up_mux_count--;
+        }
+        pthread_mutex_unlock(&x->abort_lock);
+        nk_h2mux_close(s);
+        if (rc < 0)
+            return -1;
+        if (wait_oldest)
+            wait_oldest = 0;
+    }
+    return 0;
+}
+
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen)
 {
     if (nk_is_stopped(&x->aborted)) {
@@ -872,6 +960,13 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         return -1;
     }
     const uint8_t *p = (const uint8_t *)data;
+
+    if (x->mux) {
+        if (reap_up_mux(x, 0, err, errlen) < 0)
+            return -1;
+        if (x->up_mux_count >= XHTTP_UP_PIPELINE && reap_up_mux(x, 1, err, errlen) < 0)
+            return -1;
+    }
 
     if (x->seq > 0 && x->o.min_interval_ms > 0) {
         int wait_ms = nk_range_rand(x->o.min_interval_ms, x->o.min_interval_to);
@@ -893,20 +988,25 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         }
     }
 
-    /* Packet-up requests share a session and sequence across connections.
-     * Check after pacing and before sending to avoid replaying any bytes. */
-    if (x->up_open && !nk_hconn_reusable(&x->up))
-        close_upload(x);
-    if (nk_is_stopped(&x->aborted)) {
+    if (!x->mux) {
+        /* Packet-up requests share a session and sequence across connections.
+         * Check after pacing and before sending to avoid replaying any bytes. */
+        if (x->up_open && !nk_hconn_reusable(&x->up))
+            close_upload(x);
+        if (nk_is_stopped(&x->aborted)) {
+            snprintf(err, errlen, "xhttp: aborted");
+            return -1;
+        }
+        if (!x->up_open) {
+            if (nk_hconn_open(&x->up, x->ob->addr, x->ob->port,
+                              x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err, errlen) < 0)
+                return -1;
+            x->up_open = 1;
+            x->up.label = "up";
+        }
+    } else if (nk_is_stopped(&x->aborted)) {
         snprintf(err, errlen, "xhttp: aborted");
         return -1;
-    }
-    if (!x->up_open) {
-        if (nk_hconn_open(&x->up, x->ob->addr, x->ob->port,
-                          x->ob->security == NK_SEC_NONE ? NULL : &x->tls, x->h2, err, errlen) < 0)
-            return -1;
-        x->up_open = 1;
-        x->up.label = "up";
     }
     /* Only bulk uploads need the full header buffer. */
     size_t cap = x->head_cap;
@@ -1015,6 +1115,38 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
         return -1;
     }
     x->last_post_ms = monotonic_ms();
+
+    if (x->mux) {
+        nk_h2mux_stream *us = nk_h2mux_open_head(x->mux, x->up.head, x->up.head_len,
+                                                 body_len > 0, 1, err, errlen);
+        if (!us)
+            return -1;
+        pthread_mutex_lock(&x->abort_lock);
+        if (nk_is_stopped(&x->aborted)) {
+            pthread_mutex_unlock(&x->abort_lock);
+            nk_h2mux_close(us);
+            snprintf(err, errlen, "xhttp: aborted");
+            return -1;
+        }
+        x->up_mux[x->up_mux_count++] = us;
+        pthread_mutex_unlock(&x->abort_lock);
+        if (body_len > 0 && nk_h2mux_write_end(us, p, len, 1, err, errlen) < 0) {
+            pthread_mutex_lock(&x->abort_lock);
+            for (size_t j = 0; j < x->up_mux_count; j++) {
+                if (x->up_mux[j] == us) {
+                    memmove(&x->up_mux[j], &x->up_mux[j + 1],
+                            (x->up_mux_count - j - 1) * sizeof(x->up_mux[0]));
+                    x->up_mux_count--;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&x->abort_lock);
+            nk_h2mux_close(us);
+            return -1;
+        }
+        x->seq++;
+        return 0;
+    }
 
     if (nk_hconn_send_head(&x->up, (char *)x->up.head, x->up.head_len, body_len > 0, err,
                            errlen) < 0)

@@ -38,6 +38,7 @@
 #define H2MUX_BUCKETS 64
 #define H2MUX_IDLE_MS 45000u
 #define H2MUX_POLL_MS 5000
+#define H2MUX_PING_TIMEOUT_MS 10000u
 #define H2MUX_TX_TIMEOUT_SEC 15
 #define H2MUX_STACK_SIZE (96 * 1024)
 #define H2MUX_MAX_RX_FRAME 16384u
@@ -60,7 +61,9 @@ struct nk_h2mux_stream {
     int headers_done;
     unsigned interim;
     int status;
+    int local_eof;
     int remote_eof;
+    int discard_body;
     int reset;
     int aborted;
     int unlinked;
@@ -95,6 +98,7 @@ struct h2mux_conn {
     uint64_t created_ms;
     uint64_t last_active_ms;
     uint64_t last_ping_ms;
+    uint64_t ping_sent_ms;
     uint64_t max_reusable_ms;
 
     int32_t peer_conn_window;
@@ -277,6 +281,28 @@ static nk_h2mux_stream *find_stream_locked(h2mux_conn *c, uint32_t sid)
         if (s->sid == sid)
             return s;
     return NULL;
+}
+
+/* Caller must hold c->state_lock. Returns 1 when a GOAWAY connection has drained. */
+static int unlink_stream_locked(h2mux_conn *c, nk_h2mux_stream *s)
+{
+    if (s->unlinked)
+        return 0;
+    size_t b = bucket_for(s->sid);
+    nk_h2mux_stream **slot = &c->buckets[b];
+    while (*slot && *slot != s)
+        slot = &(*slot)->next;
+    if (*slot == s)
+        *slot = s->next;
+    s->unlinked = 1;
+    if (c->active_streams > 0)
+        c->active_streams--;
+    if (c->active_streams == 0) {
+        c->last_active_ms = monotonic_ms();
+        if (c->goaway_recv)
+            return 1;
+    }
+    return 0;
 }
 
 static void conn_destroy(h2mux_conn *c)
@@ -501,7 +527,9 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
             return -1;
         uint32_t last_sid = be32(frame) & 0x7FFFFFFF;
         uint32_t errcode = be32(frame + 4);
-        NK_LOGD("h2mux: GOAWAY last_stream=%u error=0x%x", last_sid, errcode);
+        NK_LOGD("h2mux: GOAWAY last_stream=%u error=0x%x (%.*s)", last_sid, errcode,
+                len > 8 ? (int)(len - 8 > 120 ? 120 : len - 8) : 0,
+                len > 8 ? (const char *)(frame + 8) : "");
         int empty = 0;
         pthread_mutex_lock(&c->state_lock);
         c->goaway_recv = 1;
@@ -536,7 +564,8 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
         break;
 
     case H2_FRAME_HEADERS:
-    case H2_FRAME_CONT:
+    case H2_FRAME_CONT: {
+        int drained = 0;
         pthread_mutex_lock(&c->state_lock);
         {
             nk_h2mux_stream *s = find_stream_locked(c, sid);
@@ -554,12 +583,17 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
                     s->remote_eof = 1;
                 if ((flags & H2_FLAG_END_HEADERS) && (!s->status || s->status >= 200))
                     s->headers_done = 1;
+                if (s->discard_body && s->local_eof && s->remote_eof && s->headers_done)
+                    drained = unlink_stream_locked(c, s);
                 if (s->headers_done || s->remote_eof || s->aborted)
                     pthread_cond_signal(&s->rx_cond);
             }
         }
         pthread_mutex_unlock(&c->state_lock);
+        if (drained)
+            return -1;
         break;
+    }
 
     case H2_FRAME_DATA: {
         uint32_t off = 0;
@@ -577,12 +611,26 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
         uint32_t conn_inc = 0;
         uint32_t stream_inc = 0;
         int reset_stream = 0;
+        int drained = 0;
 
         pthread_mutex_lock(&c->state_lock);
         nk_h2mux_stream *s = find_stream_locked(c, sid);
         if (!s || s->aborted || s->reset) {
             /* Stream already closed/aborted: immediately credit stream-0 window. */
             c->recv_conn_unacked += len;
+        } else if (s->discard_body) {
+            if (flags & H2_FLAG_END_STREAM)
+                s->remote_eof = 1;
+            c->recv_conn_unacked += len;
+            s->recv_stream_unacked += len;
+            if (!s->remote_eof && s->recv_stream_unacked >= m->stream_wu_thresh) {
+                stream_inc = s->recv_stream_unacked;
+                s->recv_stream_unacked = 0;
+            }
+            if (s->local_eof && s->remote_eof) {
+                drained = unlink_stream_locked(c, s);
+                pthread_cond_signal(&s->rx_cond);
+            }
         } else {
             if (flags & H2_FLAG_END_STREAM)
                 s->remote_eof = 1;
@@ -622,6 +670,8 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
         }
         if ((conn_inc || stream_inc) && send_window_updates(c, conn_inc, sid, stream_inc) < 0)
             return -1;
+        if (drained)
+            return -1;
         break;
     }
 
@@ -639,37 +689,48 @@ static void *reader_main(void *arg)
     if (!frame)
         goto out;
 
+    uint64_t keepalive_ms = m->ob && m->ob->xmux_keepalive_sec > 0
+                                ? (uint64_t)m->ob->xmux_keepalive_sec * 1000u
+                                : 0u;
     for (;;) {
         if (!(c->tls && nk_tls_pending(c->tls))) {
+            int poll_ms = H2MUX_POLL_MS;
+            if (c->ping_sent_ms)
+                poll_ms = 2000;
+            else if (keepalive_ms && keepalive_ms < (uint64_t)poll_ms)
+                poll_ms = keepalive_ms >= 1000u ? (int)keepalive_ms : 1000;
             struct pollfd pf;
             pf.fd = c->fd;
             pf.events = POLLIN;
             pf.revents = 0;
-            int r = poll(&pf, 1, H2MUX_POLL_MS);
+            int r = poll(&pf, 1, poll_ms);
             if (r < 0) {
                 if (errno == EINTR)
                     continue;
                 break;
             }
             if (r == 0) {
-                /* Check idle reap, completed GOAWAY drain, or xmux PING keepalive. */
+                /* Check idle reap, PING timeout, completed GOAWAY drain, or xmux keepalive. */
                 h2mux_conn *drop_cur = NULL;
                 int should_exit = 0;
                 int send_ping = 0;
                 uint64_t now = monotonic_ms();
-                uint64_t keepalive_ms = m->ob && m->ob->xmux_keepalive_sec > 0
-                                            ? (uint64_t)m->ob->xmux_keepalive_sec * 1000u
-                                            : 0u;
                 pthread_mutex_lock(&m->lock);
                 pthread_mutex_lock(&c->state_lock);
                 if (m->stopped || c->dead) {
+                    should_exit = 1;
+                } else if (c->ping_sent_ms && now - c->ping_sent_ms >= H2MUX_PING_TIMEOUT_MS) {
+                    NK_LOGD("h2mux: keepalive PING timed out");
+                    c->dead = 1;
                     should_exit = 1;
                 } else if (c->active_streams == 0 &&
                            (c->goaway_recv || now - c->last_active_ms >= H2MUX_IDLE_MS)) {
                     c->dead = 1;
                     should_exit = 1;
-                } else if (keepalive_ms && !c->goaway_recv && now - c->last_ping_ms >= keepalive_ms) {
+                } else if (keepalive_ms && !c->goaway_recv && !c->ping_sent_ms &&
+                           now - c->last_ping_ms >= keepalive_ms) {
                     c->last_ping_ms = now;
+                    c->ping_sent_ms = now;
                     send_ping = 1;
                 }
                 if (should_exit && m->current == c) {
@@ -706,6 +767,13 @@ static void *reader_main(void *arg)
             break;
         if (len && raw_read(c, frame, len) < 0)
             break;
+        if (c->ping_sent_ms || keepalive_ms) {
+            uint64_t now = monotonic_ms();
+            pthread_mutex_lock(&c->state_lock);
+            c->ping_sent_ms = 0;
+            c->last_ping_ms = now;
+            pthread_mutex_unlock(&c->state_lock);
+        }
         if (process_frame(c, type, flags, sid, frame, len) < 0)
             break;
         signal_pump(m);
@@ -916,6 +984,17 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
             int usable = !c->dead && !c->goaway_recv && !rotated &&
                          c->active_streams < c->peer_max_streams &&
                          c->next_stream_id < 0x7FFFFFF0u;
+#ifdef POLLRDHUP
+            if (usable && c->fd >= 0) {
+                struct pollfd pfd = { c->fd, POLLRDHUP, 0 };
+                int pr;
+                do {
+                    pr = poll(&pfd, 1, 0);
+                } while (pr < 0 && errno == EINTR);
+                if (pr != 0)
+                    usable = 0;
+            }
+#endif
             if (usable)
                 c->refcnt++;
             pthread_mutex_unlock(&c->state_lock);
@@ -969,7 +1048,8 @@ static h2mux_conn *acquire_conn(nk_h2mux *m, int *reused, char *err, size_t errl
 
 /* Return values: 0 = ok, 1 = conn unusable (retry with fresh conn), -1 = fatal */
 static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t hlen,
-                               nk_h2mux_stream **out, char *err, size_t errlen)
+                               int has_body, int discard_body, nk_h2mux_stream **out, char *err,
+                               size_t errlen)
 {
     nk_h2mux_stream *s = (nk_h2mux_stream *)calloc(1, sizeof(*s));
     if (!s) {
@@ -982,6 +1062,8 @@ static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t
         return -1;
     }
     s->conn = c;
+    s->local_eof = !has_body;
+    s->discard_body = discard_body;
 
     pthread_mutex_lock(&c->write_lock);
     pthread_mutex_lock(&c->state_lock);
@@ -1015,6 +1097,8 @@ static int open_stream_on_conn(h2mux_conn *c, const unsigned char *hpack, size_t
             n = max_frame;
         int last = off + n >= hlen;
         uint8_t flags = last ? H2_FLAG_END_HEADERS : 0;
+        if (first && !has_body)
+            flags |= H2_FLAG_END_STREAM;
         if (send_frame_locked(c, first ? H2_FRAME_HEADERS : H2_FRAME_CONT, flags, sid, hpack + off,
                               (uint32_t)n) < 0) {
             send_ok = 0;
@@ -1124,8 +1208,8 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
     pthread_cond_init(&m->dial_cond, NULL);
     pthread_cond_init(&m->done_cond, NULL);
     const char *opt = getenv("NEKOCORE_H2_LOOP");
-    if (!dial && opt && !strcmp(opt, "1") && max_conns > 0 && max_conns <= 65536 &&
-        pipe(m->notify) == 0) {
+    if (!dial && m->o.mode == NK_MODE_STREAM_ONE && opt && !strcmp(opt, "1") && max_conns > 0 &&
+        max_conns <= 65536 && pipe(m->notify) == 0) {
         m->pump_cap = (unsigned)max_conns + 64; /* listener and TUN streams */
         m->pollset = calloc(m->pump_cap + 1, sizeof(*m->pollset));
         pthread_attr_t attr;
@@ -1146,6 +1230,11 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
 nk_h2mux *nk_h2mux_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns)
 {
     return nk_h2mux_new_custom(ob, tls, max_conns, NULL, NULL);
+}
+
+int nk_h2mux_is_stream_one(const nk_h2mux *m)
+{
+    return m && m->o.mode == NK_MODE_STREAM_ONE;
 }
 
 int nk_h2mux_packet_size(const nk_h2mux *m)
@@ -1194,6 +1283,43 @@ void nk_h2mux_free(nk_h2mux *m)
     free(m);
 }
 
+nk_h2mux_stream *nk_h2mux_open_head(nk_h2mux *m, const char *head, size_t head_len, int has_body,
+                                    int discard_body, char *err, size_t errlen)
+{
+    if (!m) {
+        snprintf(err, errlen, "h2mux: not initialized");
+        return NULL;
+    }
+    unsigned char *hpack = NULL;
+    size_t hpack_cap = 0;
+    int is_tls = m->dial_fn ? 0 : 1;
+    int blen = nk_h2_encode_head(head, head_len, is_tls, &hpack, &hpack_cap, err, errlen);
+    if (blen < 0) {
+        free(hpack);
+        return NULL;
+    }
+
+    nk_h2mux_stream *stream = NULL;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int reused = 0;
+        h2mux_conn *c = acquire_conn(m, &reused, err, errlen);
+        if (!c)
+            break;
+        int rc = open_stream_on_conn(c, hpack, (size_t)blen, has_body, discard_body, &stream, err,
+                                     errlen);
+        if (rc == 0) {
+            conn_unref(c);
+            break;
+        }
+        detach_current(m, c);
+        conn_unref(c);
+        if (rc < 0 || !reused)
+            break;
+    }
+    free(hpack);
+    return stream;
+}
+
 nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen)
 {
     if (!m) {
@@ -1211,34 +1337,41 @@ nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen)
         free(head);
         return NULL;
     }
-    unsigned char *hpack = NULL;
-    size_t hpack_cap = 0;
-    int is_tls = m->dial_fn ? 0 : 1;
-    int blen = nk_h2_encode_head(head, head_len, is_tls, &hpack, &hpack_cap, err, errlen);
+    nk_h2mux_stream *stream = nk_h2mux_open_head(m, head, head_len, 1, 0, err, errlen);
     free(head);
-    if (blen < 0) {
-        free(hpack);
-        return NULL;
-    }
-
-    nk_h2mux_stream *stream = NULL;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        int reused = 0;
-        h2mux_conn *c = acquire_conn(m, &reused, err, errlen);
-        if (!c)
-            break;
-        int rc = open_stream_on_conn(c, hpack, (size_t)blen, &stream, err, errlen);
-        if (rc == 0) {
-            conn_unref(c);
-            break;
-        }
-        detach_current(m, c);
-        conn_unref(c);
-        if (rc < 0 || !reused)
-            break;
-    }
-    free(hpack);
     return stream;
+}
+
+int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen)
+{
+    if (!s)
+        return -1;
+    h2mux_conn *c = s->conn;
+    pthread_mutex_lock(&c->state_lock);
+    if (wait) {
+        while (!s->remote_eof && !s->reset && !s->aborted && !c->dead &&
+               !(s->headers_done && s->status >= 300))
+            pthread_cond_wait(&s->rx_cond, &c->state_lock);
+    }
+    int status = s->status;
+    int eof = s->remote_eof;
+    int reset = s->reset;
+    int aborted = s->aborted;
+    int dead = c->dead;
+    int hdone = s->headers_done;
+    pthread_mutex_unlock(&c->state_lock);
+
+    if (status >= 300 || (status && status < 200)) {
+        snprintf(err, errlen, "upload request: HTTP %d", status);
+        return -1;
+    }
+    if (reset || aborted || (dead && !eof)) {
+        snprintf(err, errlen, "upload request: h2mux stream closed");
+        return -1;
+    }
+    if (eof && (hdone || !status))
+        return 1;
+    return 0;
 }
 
 int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
@@ -1352,12 +1485,32 @@ ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len)
 }
 
 static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int single,
-                          char *err, size_t errlen)
+                          int end_stream, char *err, size_t errlen)
 {
     if (!s)
         return -1;
     h2mux_conn *c = s->conn;
     const unsigned char *p = (const unsigned char *)data;
+    if (!len && end_stream) {
+        pthread_mutex_lock(&c->write_lock);
+        pthread_mutex_lock(&c->state_lock);
+        if (s->aborted || s->reset || c->dead) {
+            pthread_mutex_unlock(&c->state_lock);
+            pthread_mutex_unlock(&c->write_lock);
+            snprintf(err, errlen, "h2mux: stream closed");
+            return -1;
+        }
+        s->local_eof = 1;
+        pthread_mutex_unlock(&c->state_lock);
+        int rc = send_frame_locked(c, H2_FRAME_DATA, H2_FLAG_END_STREAM, s->sid, NULL, 0);
+        pthread_mutex_unlock(&c->write_lock);
+        if (rc < 0) {
+            conn_fail(c);
+            snprintf(err, errlen, "h2mux: send end failed");
+            return -1;
+        }
+        return 0;
+    }
     while (len) {
         pthread_mutex_lock(&c->state_lock);
         struct timespec deadline;
@@ -1417,9 +1570,12 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
             n = (size_t)s->peer_stream_window;
         c->peer_conn_window -= (int32_t)n;
         s->peer_stream_window -= (int32_t)n;
+        uint8_t flags = (end_stream && n == len) ? H2_FLAG_END_STREAM : 0;
+        if (flags & H2_FLAG_END_STREAM)
+            s->local_eof = 1;
         pthread_mutex_unlock(&c->state_lock);
 
-        int rc = send_frame_locked(c, H2_FRAME_DATA, 0, s->sid, p, (uint32_t)n);
+        int rc = send_frame_locked(c, H2_FRAME_DATA, flags, s->sid, p, (uint32_t)n);
         pthread_mutex_unlock(&c->write_lock);
         if (rc < 0) {
             conn_fail(c);
@@ -1436,7 +1592,13 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
 
 int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen)
 {
-    return (int)write_data(s, data, len, 0, err, errlen);
+    return (int)write_data(s, data, len, 0, 0, err, errlen);
+}
+
+int nk_h2mux_write_end(nk_h2mux_stream *s, const void *data, size_t len, int end_stream,
+                       char *err, size_t errlen)
+{
+    return (int)write_data(s, data, len, 0, end_stream, err, errlen);
 }
 
 /* Non-blocking stream cancellation safe to call from the TUN event loop. */
@@ -1466,22 +1628,7 @@ void nk_h2mux_close(nk_h2mux_stream *s)
 
     pthread_mutex_lock(&c->state_lock);
     s->aborted = 1;
-    if (!s->unlinked) {
-        size_t b = bucket_for(sid);
-        nk_h2mux_stream **slot = &c->buckets[b];
-        while (*slot && *slot != s)
-            slot = &(*slot)->next;
-        if (*slot == s)
-            *slot = s->next;
-        s->unlinked = 1;
-        if (c->active_streams > 0)
-            c->active_streams--;
-        if (c->active_streams == 0) {
-            c->last_active_ms = monotonic_ms();
-            if (c->goaway_recv)
-                kick_drain = 1;
-        }
-    }
+    kick_drain = unlink_stream_locked(c, s);
     if (s->rx_len) {
         c->recv_conn_unacked += (uint32_t)s->rx_len;
         s->rx_len = 0;
@@ -1492,10 +1639,12 @@ void nk_h2mux_close(nk_h2mux_stream *s)
             c->recv_conn_unacked = 0;
         }
         if (!s->reset) {
-            if (s->remote_eof)
-                send_end = 1;
-            else
+            if (s->remote_eof) {
+                if (!s->local_eof)
+                    send_end = 1;
+            } else {
                 send_rst = 1;
+            }
         }
     }
     int fd = c->fd;
@@ -1617,7 +1766,7 @@ static int pump_step(nk_h2mux_stream *s, short events)
         if (n <= 0)
             return -1;
         char err[96];
-        ssize_t sent = write_data(s, buf, (size_t)n, 1, err, sizeof(err));
+        ssize_t sent = write_data(s, buf, (size_t)n, 1, 0, err, sizeof(err));
         if (sent < 0)
             return -1;
         if (!sent)

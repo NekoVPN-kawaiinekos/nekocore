@@ -2473,6 +2473,7 @@ struct nk_router {
     size_t nrules;
     nk_mmdb mmdb;
     int has_mmdb;
+    int has_domain_rules;
     int default_action;
 };
 
@@ -2776,6 +2777,8 @@ nk_router *nk_router_build(const nk_profile *prof, const char *asset_dir,
 
             domset_finalize(&cr->doms);
             ipset_finalize(&cr->ips);
+            if (!domset_is_empty(&cr->doms) || cr->nrs_indices > 0)
+                rt->has_domain_rules = 1;
             cr->has_any_cond = (!domset_is_empty(&cr->doms) ||
                                 cr->ips.n4 > 0 || cr->ips.n6 > 0 ||
                                 cr->ip_is_private || cr->nmmdb_codes > 0 ||
@@ -2815,6 +2818,11 @@ void nk_router_free(nk_router *rt)
 int nk_router_has_rules(const nk_router *r)
 {
     return r && (r->nrules > 0 || r->default_action != NK_ROUTE_PROXY);
+}
+
+int nk_router_needs_sniff(const nk_router *r)
+{
+    return r && r->has_domain_rules;
 }
 
 int nk_router_match(const nk_router *rt, const char *inbound_tag, int is_udp,

@@ -19,7 +19,9 @@ struct nk_tls_impl {
     int fd;
     int handshake_done;
     pthread_mutex_t io_lock;
+    pthread_cond_t write_cond;
     int io_lock_init;
+    int write_pending;
     const nk_tcp_frag_spec *frag;
     nk_tcp_frag_state frag_st;
     char cache_key[65]; /* SHA-256 hex digest of (verify, sni, alpn, ca_file) */
@@ -298,6 +300,12 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         snprintf(err, errlen, "tls: mutex init failed");
         return NULL;
     }
+    if (pthread_cond_init(&t->write_cond, NULL) != 0) {
+        pthread_mutex_destroy(&t->io_lock);
+        free(t);
+        snprintf(err, errlen, "tls: cond init failed");
+        return NULL;
+    }
     t->io_lock_init = 1;
     pthread_once(&g_ssl_ctx_once, init_shared_ctx);
     if (!cfg->ca_file || !*cfg->ca_file) {
@@ -433,8 +441,10 @@ fail:
     }
     if (t->owns_ctx && t->ctx)
         SSL_CTX_free(t->ctx);
-    if (t->io_lock_init)
+    if (t->io_lock_init) {
+        pthread_cond_destroy(&t->write_cond);
         pthread_mutex_destroy(&t->io_lock);
+    }
     free(t);
     return NULL;
 }
@@ -448,6 +458,8 @@ ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len)
     int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
     for (;;) {
         pthread_mutex_lock(&t->io_lock);
+        while (t->write_pending)
+            pthread_cond_wait(&t->write_cond, &t->io_lock);
         ERR_clear_error();
         int n = SSL_read(t->ssl, buf, chunk);
         if (n > 0) {
@@ -474,21 +486,53 @@ ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len)
     if (len == 0)
         return 0;
     int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
+    int pending = 0;
     for (;;) {
         pthread_mutex_lock(&t->io_lock);
         ERR_clear_error();
         int n = SSL_write(t->ssl, buf, chunk);
         if (n > 0) {
+            if (pending) {
+                t->write_pending = 0;
+                pthread_cond_broadcast(&t->write_cond);
+            }
             pthread_mutex_unlock(&t->io_lock);
             return n;
         }
         int e = SSL_get_error(t->ssl, n);
-        pthread_mutex_unlock(&t->io_lock);
-        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
-            if (tls_poll_wait(t->fd, e == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN) != 0)
+        if (e == SSL_ERROR_WANT_WRITE) {
+            if (!pending) {
+                t->write_pending = 1;
+                pending = 1;
+            }
+            pthread_mutex_unlock(&t->io_lock);
+            if (tls_poll_wait(t->fd, POLLOUT) != 0) {
+                pthread_mutex_lock(&t->io_lock);
+                t->write_pending = 0;
+                pthread_cond_broadcast(&t->write_cond);
+                pthread_mutex_unlock(&t->io_lock);
                 return -1;
+            }
             continue;
         }
+        if (e == SSL_ERROR_WANT_READ) {
+            pthread_mutex_unlock(&t->io_lock);
+            if (tls_poll_wait(t->fd, POLLIN) != 0) {
+                if (pending) {
+                    pthread_mutex_lock(&t->io_lock);
+                    t->write_pending = 0;
+                    pthread_cond_broadcast(&t->write_cond);
+                    pthread_mutex_unlock(&t->io_lock);
+                }
+                return -1;
+            }
+            continue;
+        }
+        if (pending) {
+            t->write_pending = 0;
+            pthread_cond_broadcast(&t->write_cond);
+        }
+        pthread_mutex_unlock(&t->io_lock);
         return -1;
     }
 }
@@ -523,6 +567,7 @@ void nk_tls_lib_close(nk_tls_impl *t)
     pthread_mutex_unlock(&t->io_lock);
     if (t->owns_ctx && t->ctx)
         SSL_CTX_free(t->ctx);
+    pthread_cond_destroy(&t->write_cond);
     pthread_mutex_destroy(&t->io_lock);
     free(t);
 }

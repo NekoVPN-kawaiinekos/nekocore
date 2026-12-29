@@ -1199,8 +1199,9 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
             return NULL;
         }
     }
-    if (pick->network == NK_NET_XHTTP && xo.mode == NK_MODE_STREAM_ONE &&
-        pick->security != NK_SEC_NONE && !pick->dl_ob) {
+    if (pick->network == NK_NET_XHTTP &&
+        (xo.mode == NK_MODE_STREAM_ONE || xo.mode == NK_MODE_PACKET_UP) &&
+        pick->security != NK_SEC_NONE) {
         tls_plan plan;
         char perr[128];
         if (tls_plan_make(rt, &plan, perr, sizeof(perr)) == 0 && plan.h2)

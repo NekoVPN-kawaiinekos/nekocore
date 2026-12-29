@@ -319,11 +319,74 @@ static void test_window_credit_and_goaway(void)
     pthread_mutex_destroy(&d.lock);
 }
 
+static void test_packet_up_streams(void)
+{
+    mock_dialer d = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    nk_outbound ob = { 0 };
+    ob.addr = "example.com";
+    ob.port = 443;
+    ob.xp_path = "/chunk";
+    ob.xp_mode = "packet-up";
+    ob.security = NK_SEC_TLS;
+
+    nk_h2mux *m = nk_h2mux_new_custom(&ob, NULL, 16, mock_dial, &d);
+    REQUIRE(m != NULL);
+    REQUIRE(!nk_h2mux_is_stream_one(m));
+    REQUIRE(!nk_h2mux_has_pump(m));
+
+    char err[128] = { 0 };
+    const char *get_head = "GET /chunk/sess/0 HTTP/1.1\r\nHost: example.com\r\nX-Data-0: Zm9v\r\n\r\n";
+    nk_h2mux_stream *u0 =
+        nk_h2mux_open_head(m, get_head, strlen(get_head), 0, 1, err, sizeof(err));
+    REQUIRE(u0 != NULL && d.dials == 1);
+
+    const char *post_head =
+        "POST /chunk/sess/1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
+    nk_h2mux_stream *u1 =
+        nk_h2mux_open_head(m, post_head, strlen(post_head), 1, 1, err, sizeof(err));
+    REQUIRE(u1 != NULL && d.dials == 1);
+    REQUIRE(nk_h2mux_write_end(u1, "hello", 5, 1, err, sizeof(err)) == 0);
+
+    int peer = d.peer_fds[0];
+    expect_preface(peer);
+
+    uint8_t type, flags;
+    uint32_t sid;
+    unsigned char buf[256];
+    /* Stream 1 (GET header upload) must carry END_STREAM on HEADERS. */
+    read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+    REQUIRE(type == 1 && sid == 1 && (flags & 0x5) == 0x5);
+    /* Stream 3 (POST body upload) must send HEADERS without END_STREAM, then DATA with END_STREAM. */
+    read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+    REQUIRE(type == 1 && sid == 3 && (flags & 0x5) == 0x4);
+    uint32_t dlen = read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+    REQUIRE(type == 0 && sid == 3 && (flags & 0x1) == 0x1 && dlen == 5 &&
+            memcmp(buf, "hello", 5) == 0);
+
+    /* Reply 200+END_STREAM to u0 and 400+END_STREAM to u1. */
+    REQUIRE(nk_h2mux_poll_done(u0, 0, err, sizeof(err)) == 0);
+    write_frame(peer, 1, 0x5, 1, "\x88", 1);
+    REQUIRE(nk_h2mux_poll_done(u0, 1, err, sizeof(err)) == 1);
+    write_frame(peer, 1, 0x5, 3, "\x8c", 1);
+    REQUIRE(nk_h2mux_poll_done(u1, 1, err, sizeof(err)) < 0);
+    REQUIRE(strstr(err, "HTTP 400") != NULL);
+
+    /* Closing already half+remote closed streams must NOT emit RST_STREAM or DATA(END_STREAM). */
+    nk_h2mux_close(u0);
+    nk_h2mux_close(u1);
+    nk_h2mux_free(m);
+    unsigned char extra[16];
+    REQUIRE(read(peer, extra, sizeof(extra)) == 0);
+    close(peer);
+    pthread_mutex_destroy(&d.lock);
+}
+
 int main(void)
 {
     alarm(15);
     test_multiplex_and_rst();
     test_window_credit_and_goaway();
+    test_packet_up_streams();
     puts("test_h2mux ok");
     return 0;
 }

@@ -72,7 +72,9 @@ struct nk_tls_impl {
     int fd;
     int handshake_done;
     pthread_mutex_t io_lock;
+    pthread_cond_t write_cond;
     int io_lock_init;
+    int write_pending;
     const nk_tcp_frag_spec *frag;
     nk_tcp_frag_state frag_st;
     const char *alpn[8];
@@ -408,6 +410,12 @@ nk_tls_impl *nk_tls_lib_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t
         snprintf(err, errlen, "mbedtls: mutex init failed");
         return NULL;
     }
+    if (pthread_cond_init(&t->write_cond, NULL) != 0) {
+        pthread_mutex_destroy(&t->io_lock);
+        free(t);
+        snprintf(err, errlen, "mbedtls: cond init failed");
+        return NULL;
+    }
     t->io_lock_init = 1;
     t->fd = fd;
     t->frag = cfg->tcp_frag;
@@ -559,8 +567,10 @@ fail:
     mbedtls_ssl_free(&t->ssl);
     mbedtls_ssl_config_free(&t->conf);
     mbedtls_x509_crt_free(&t->ca);
-    if (t->io_lock_init)
+    if (t->io_lock_init) {
+        pthread_cond_destroy(&t->write_cond);
         pthread_mutex_destroy(&t->io_lock);
+    }
     free(t);
     return NULL;
 }
@@ -573,6 +583,8 @@ ssize_t nk_tls_lib_read(nk_tls_impl *t, void *buf, size_t len)
         return 0;
     for (;;) {
         pthread_mutex_lock(&t->io_lock);
+        while (t->write_pending)
+            pthread_cond_wait(&t->write_cond, &t->io_lock);
         int rc = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
 #if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_PROTO_TLS1_3)
         if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
@@ -601,6 +613,7 @@ ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len)
         return -1;
     if (len == 0)
         return 0;
+    int pending = 0;
     for (;;) {
         pthread_mutex_lock(&t->io_lock);
         int rc = mbedtls_ssl_write(&t->ssl, (const unsigned char *)buf, len);
@@ -611,15 +624,40 @@ ssize_t nk_tls_lib_write(nk_tls_impl *t, const void *buf, size_t len)
             continue;
         }
 #endif
-        pthread_mutex_unlock(&t->io_lock);
-        if (rc > 0)
-            return rc;
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            if (tls_poll_wait(t->fd, rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN) != 0)
+        if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (!pending) {
+                t->write_pending = 1;
+                pending = 1;
+            }
+            pthread_mutex_unlock(&t->io_lock);
+            if (tls_poll_wait(t->fd, POLLOUT) != 0) {
+                pthread_mutex_lock(&t->io_lock);
+                t->write_pending = 0;
+                pthread_cond_broadcast(&t->write_cond);
+                pthread_mutex_unlock(&t->io_lock);
                 return -1;
+            }
             continue;
         }
-        return -1;
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ) {
+            pthread_mutex_unlock(&t->io_lock);
+            if (tls_poll_wait(t->fd, POLLIN) != 0) {
+                if (pending) {
+                    pthread_mutex_lock(&t->io_lock);
+                    t->write_pending = 0;
+                    pthread_cond_broadcast(&t->write_cond);
+                    pthread_mutex_unlock(&t->io_lock);
+                }
+                return -1;
+            }
+            continue;
+        }
+        if (pending) {
+            t->write_pending = 0;
+            pthread_cond_broadcast(&t->write_cond);
+        }
+        pthread_mutex_unlock(&t->io_lock);
+        return rc > 0 ? rc : -1;
     }
 }
 
@@ -644,6 +682,7 @@ void nk_tls_lib_close(nk_tls_impl *t)
     pthread_mutex_unlock(&t->io_lock);
     mbedtls_ssl_config_free(&t->conf);
     mbedtls_x509_crt_free(&t->ca);
+    pthread_cond_destroy(&t->write_cond);
     pthread_mutex_destroy(&t->io_lock);
     free(t);
 }

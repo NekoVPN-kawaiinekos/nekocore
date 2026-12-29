@@ -604,21 +604,27 @@ ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len);
 int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t errlen);
 int nk_xhttp_packet_size(const nk_xhttp *x);
 
-/* Multiplexed HTTP/2 stream-one pool (h2mux.c) */
+/* Multiplexed HTTP/2 pool for XHTTP stream-one and packet-up (h2mux.c) */
 typedef int (*nk_h2mux_dial_fn)(void *ctx, int *fd, nk_tls **tls, char *err, size_t errlen);
 nk_h2mux *nk_h2mux_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns);
 nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns,
                               nk_h2mux_dial_fn dial, void *dial_ctx);
+int nk_h2mux_is_stream_one(const nk_h2mux *m);
 int nk_h2mux_has_pump(const nk_h2mux *m);
 int nk_h2mux_socket(nk_h2mux *m, const char *host, int port, char *err, size_t errlen);
 void nk_h2mux_stop(nk_h2mux *m);
 void nk_h2mux_free(nk_h2mux *m);
 int nk_h2mux_packet_size(const nk_h2mux *m);
 nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen);
+nk_h2mux_stream *nk_h2mux_open_head(nk_h2mux *m, const char *head, size_t head_len, int has_body,
+                                    int discard_body, char *err, size_t errlen);
 int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen);
+int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen);
 int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen);
 ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len);
 int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen);
+int nk_h2mux_write_end(nk_h2mux_stream *s, const void *data, size_t len, int end_stream,
+                       char *err, size_t errlen);
 void nk_h2mux_abort(nk_h2mux_stream *s);
 void nk_h2mux_close(nk_h2mux_stream *s);
 
@@ -750,6 +756,7 @@ nk_router *nk_router_build(const nk_profile *prof, const char *asset_dir,
                            char *err, size_t errlen);
 void nk_router_free(nk_router *r);
 int nk_router_has_rules(const nk_router *r);
+int nk_router_needs_sniff(const nk_router *r);
 int nk_router_match(const nk_router *r, const char *inbound_tag, int is_udp,
                     const char *host, const char *ip_str, int port);
 int nk_sniff_host(const uint8_t *data, size_t len, char out[256]);

@@ -34,7 +34,7 @@ nk_link *nk_link_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->dnstt = tls->dnstt;
     x->wg = tls->wg;
     x->dnstt_vless = x->dnstt && ob->uuid && *ob->uuid;
-    x->h2mux = tls->h2mux;
+    x->h2mux = (tls->h2mux && nk_h2mux_is_stream_one(tls->h2mux)) ? tls->h2mux : NULL;
     if (ob->network == NK_NET_TCP) {
         x->raw = calloc(1, sizeof(*x->raw));
         if (!x->raw) {

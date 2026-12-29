@@ -501,11 +501,49 @@ static void test_xray_dat_and_singbox_files(void)
     rmdir(dir);
 }
 
+static void test_router_needs_sniff(void)
+{
+    nk_error err = { 0 };
+    char rerr[128] = { 0 };
+    const char *port_only =
+        "{\"outbounds\":[{\"tag\":\"p\",\"protocol\":\"vless\","
+        "\"settings\":{\"vnext\":[{\"address\":\"203.0.113.10\",\"port\":443,"
+        "\"users\":[{\"id\":\"11111111-1111-4111-8111-111111111111\"}]}]}}],"
+        "\"routing\":{\"rules\":[{\"type\":\"field\",\"network\":\"udp\","
+        "\"port\":\"443\",\"outboundTag\":\"block\"}]}}";
+    nk_config *c = nk_config_load_string(port_only, strlen(port_only), &err);
+    REQUIRE(c != NULL);
+    nk_router *r = nk_router_build(&c->profiles[0], NULL, rerr, sizeof(rerr));
+    REQUIRE(r != NULL);
+    REQUIRE(nk_router_has_rules(r));
+    REQUIRE(!nk_router_needs_sniff(r));
+    REQUIRE(nk_router_match(r, "tun-in", 1, NULL, "1.1.1.1", 443) == NK_ROUTE_BLOCK);
+    REQUIRE(nk_router_match(r, "tun-in", 0, NULL, "1.1.1.1", 443) == NK_ROUTE_PROXY);
+    REQUIRE(nk_router_match(r, "tun-in", 1, NULL, "1.1.1.1", 53) == NK_ROUTE_PROXY);
+    nk_router_free(r);
+    nk_config_free(c);
+
+    const char *with_dom =
+        "{\"outbounds\":[{\"tag\":\"p\",\"protocol\":\"vless\","
+        "\"settings\":{\"vnext\":[{\"address\":\"203.0.113.10\",\"port\":443,"
+        "\"users\":[{\"id\":\"11111111-1111-4111-8111-111111111111\"}]}]}}],"
+        "\"routing\":{\"rules\":[{\"type\":\"field\",\"domain\":[\"domain:example.com\"],"
+        "\"outboundTag\":\"direct\"}]}}";
+    c = nk_config_load_string(with_dom, strlen(with_dom), &err);
+    REQUIRE(c != NULL);
+    r = nk_router_build(&c->profiles[0], NULL, rerr, sizeof(rerr));
+    REQUIRE(r != NULL);
+    REQUIRE(nk_router_needs_sniff(r));
+    nk_router_free(r);
+    nk_config_free(c);
+}
+
 int main(void)
 {
     test_inflate();
     test_sniff();
     test_xray_dat_and_singbox_files();
+    test_router_needs_sniff();
     printf("test_geo ok\n");
     return 0;
 }
