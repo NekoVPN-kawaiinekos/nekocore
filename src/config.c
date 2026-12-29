@@ -1267,11 +1267,14 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     }
     {
         const nk_json *mx = nk_json_get(o, "multiplex");
-        if (!mx || mx->type != NK_JSON_OBJECT)
+        int legacy = !mx || mx->type != NK_JSON_OBJECT;
+        if (legacy)
             mx = nk_json_get(o, "mux");
         if (mx && mx->type == NK_JSON_OBJECT && nk_json_bool(nk_json_get(mx, "enabled"), 0)) {
             const char *mp = jstr(mx, "protocol");
-            if (!mp || !*mp || !strcasecmp(mp, "smux")) {
+            /* Legacy Xray mux is a different wire protocol. Only an explicit
+             * protocol can opt the mux alias into sing-mux. */
+            if ((mp && !strcasecmp(mp, "smux")) || (!legacy && (!mp || !*mp))) {
                 ob->smux_enabled = 1;
                 ob->smux_padding = nk_json_bool(nk_json_get(mx, "padding"), 0);
                 int mc = nk_json_int(nk_json_get(mx, "max_connections"), 0);

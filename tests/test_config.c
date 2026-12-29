@@ -57,8 +57,46 @@ static void check_packet_up(void)
     }
 }
 
+#if defined(__linux__) && defined(TCP_CONGESTION)
+static int runtime_cc(nk_config *cfg, const char *cc, char name[32])
+{
+    nk_error err = {0};
+    nk_run_opts opts = { .tcp_cc = cc };
+    nk_runtime *rt = nk_runtime_new(cfg, &opts, &err);
+    if (!rt)
+        return -1;
+    int fd = nk_tcp_listen("127.0.0.1", 0, err.message, sizeof(err.message));
+    socklen_t len = 32;
+    int rc = fd < 0 ? -1 : getsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, name, &len);
+    if (fd >= 0)
+        close(fd);
+    nk_runtime_free(rt);
+    return rc;
+}
+
+static void check_runtime_cc_reset(void)
+{
+    const char *link = "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:443?type=tcp";
+    nk_error err = {0};
+    nk_config *cfg = nk_config_load_string(link, strlen(link), &err);
+    CHECK(cfg != NULL);
+    if (!cfg)
+        return;
+    char baseline[32] = {0}, changed[32] = {0}, restored[32] = {0};
+    CHECK(runtime_cc(cfg, "auto", baseline) == 0);
+    const char *other = !strcmp(baseline, "reno") ? "cubic" : "reno";
+    CHECK(runtime_cc(cfg, other, changed) == 0);
+    CHECK(runtime_cc(cfg, NULL, restored) == 0);
+    CHECK(!strcmp(baseline, restored));
+    nk_config_free(cfg);
+}
+#endif
+
 int main(void)
 {
+#if defined(__linux__) && defined(TCP_CONGESTION)
+    check_runtime_cc_reset();
+#endif
     check_packet_up();
     const char *json =
         "[{\"remarks\":\"test profile\","

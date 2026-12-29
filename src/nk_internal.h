@@ -713,6 +713,7 @@ int nk_singmux_read_stream_req(nk_smux_stream *st, int *is_udp, int *packet_addr
 int nk_singmux_read_stream_resp(nk_smux_stream *st, char *err, size_t errlen);
 int nk_singmux_write_stream_resp_err(nk_smux_stream *st, const char *msg);
 
+/* On success the session owns io. On failure the caller must close it. */
 nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg);
 int nk_smux_session_dead(nk_smux_session *s);
 uint32_t nk_smux_session_active(nk_smux_session *s);

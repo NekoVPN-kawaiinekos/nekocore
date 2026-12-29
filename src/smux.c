@@ -1020,9 +1020,9 @@ nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg)
     int rc = pthread_create(&th, &attr, smux_reader_main, s);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
-        s->reader_alive = 0;
-        s->refcnt = 1;
-        smux_session_unref(s);
+        /* The caller owns io until a reader has started successfully. */
+        s->io.close = NULL;
+        smux_session_destroy(s);
         return NULL;
     }
     pthread_detach(th);
@@ -1069,8 +1069,17 @@ void nk_smux_session_wait_close(nk_smux_session *s)
     smux_session_unref(s);
 }
 
-nk_smux_stream *nk_smux_session_open(nk_smux_session *s, char *err, size_t errlen)
+/* Caller holds state_lock. A full session can still carry existing streams. */
+static int smux_has_capacity(const nk_smux_session *s)
 {
+    return s->next_sid < 0xFFFFFFF0u &&
+           (!s->max_streams || s->active_streams < s->max_streams);
+}
+
+static nk_smux_stream *smux_session_open(nk_smux_session *s, char *err, size_t errlen, int *busy)
+{
+    if (busy)
+        *busy = 0;
     if (!s) {
         snprintf(err, errlen, "smux: null session");
         return NULL;
@@ -1089,8 +1098,9 @@ nk_smux_stream *nk_smux_session_open(nk_smux_session *s, char *err, size_t errle
 
     smux_tx_acquire(s, SMUX_TX_PRIO_CTRL, 0);
     pthread_mutex_lock(&s->state_lock);
-    if (s->dead || s->next_sid >= 0xFFFFFFF0u ||
-        (s->max_streams && s->active_streams >= s->max_streams)) {
+    if (s->dead || !smux_has_capacity(s)) {
+        if (busy)
+            *busy = !s->dead;
         pthread_mutex_unlock(&s->state_lock);
         smux_tx_release(s);
         pthread_cond_destroy(&st->rx_cond);
@@ -1124,6 +1134,11 @@ nk_smux_stream *nk_smux_session_open(nk_smux_session *s, char *err, size_t errle
         return NULL;
     }
     return st;
+}
+
+nk_smux_stream *nk_smux_session_open(nk_smux_session *s, char *err, size_t errlen)
+{
+    return smux_session_open(s, err, errlen, NULL);
 }
 
 nk_smux_stream *nk_smux_session_accept(nk_smux_session *s, int timeout_ms)
@@ -1609,74 +1624,63 @@ static nk_smux_session *pool_acquire(nk_smux_pool *p, int *reused, char *err, si
             snprintf(err, errlen, "smux: stopped");
             return NULL;
         }
-        int idx = (int)(p->pool_rr++ % (unsigned)p->pool_size);
-        nk_smux_session *s = p->pool[idx];
-        if (s) {
-            pthread_mutex_lock(&s->state_lock);
-            int usable = !s->dead && (!s->max_streams || s->active_streams < s->max_streams) &&
-                         s->next_sid < 0xFFFFFFF0u;
-            if (usable)
-                s->refcnt++;
-            pthread_mutex_unlock(&s->state_lock);
-            if (usable) {
-                pthread_mutex_unlock(&p->lock);
-                *reused = 1;
-                return s;
-            }
-            p->pool[idx] = NULL;
-            pthread_mutex_unlock(&p->lock);
-            nk_smux_session_close(s);
-            continue;
-        }
-        if (p->dialing) {
-            for (int i = 0; i < p->pool_size; i++) {
-                nk_smux_session *alt = p->pool[i];
-                if (!alt)
-                    continue;
-                pthread_mutex_lock(&alt->state_lock);
-                int ok = !alt->dead &&
-                         (!alt->max_streams || alt->active_streams < alt->max_streams);
-                if (ok)
-                    alt->refcnt++;
-                pthread_mutex_unlock(&alt->state_lock);
-                if (ok) {
+        int start = (int)(p->pool_rr++ % (unsigned)p->pool_size);
+        int slot = -1;
+        for (int i = 0; i < p->pool_size; i++) {
+            int idx = (start + i) % p->pool_size;
+            nk_smux_session *s = p->pool[idx];
+            if (s) {
+                pthread_mutex_lock(&s->state_lock);
+                int usable = !s->dead && smux_has_capacity(s);
+                int retire = s->dead || (!usable && !s->active_streams);
+                if (usable)
+                    s->refcnt++;
+                pthread_mutex_unlock(&s->state_lock);
+                if (usable) {
                     pthread_mutex_unlock(&p->lock);
                     *reused = 1;
-                    return alt;
+                    return s;
                 }
+                if (!retire)
+                    continue;
             }
+            if (!p->dialing) {
+                slot = idx;
+                break;
+            }
+        }
+        if (p->dialing) {
             pthread_cond_wait(&p->dial_cond, &p->lock);
             pthread_mutex_unlock(&p->lock);
             continue;
         }
+        if (slot < 0) {
+            pthread_mutex_unlock(&p->lock);
+            snprintf(err, errlen, "smux: stream limit reached");
+            return NULL;
+        }
+
+        /* Only one dial may be in flight, so this slot stays empty until
+         * it finishes. Never replace a live session at its stream limit. */
+        nk_smux_session *retired = p->pool[slot];
+        p->pool[slot] = NULL;
         p->dialing = 1;
         pthread_mutex_unlock(&p->lock);
+        if (retired)
+            nk_smux_session_close(retired);
 
         nk_smux_session *fresh = pool_dial_session(p, err, errlen);
         pthread_mutex_lock(&p->lock);
         p->dialing = 0;
-        nk_smux_session *evict = NULL;
         if (fresh && !p->stopped) {
-            int put = idx;
-            if (p->pool[put]) {
-                for (int i = 0; i < p->pool_size; i++) {
-                    if (!p->pool[i]) {
-                        put = i;
-                        break;
-                    }
-                }
-            }
-            evict = p->pool[put];
             pthread_mutex_lock(&fresh->state_lock);
             fresh->refcnt++;
             pthread_mutex_unlock(&fresh->state_lock);
-            p->pool[put] = fresh;
+            p->pool[slot] = fresh;
         }
         int stopped = p->stopped;
         pthread_cond_broadcast(&p->dial_cond);
         pthread_mutex_unlock(&p->lock);
-        if (evict)
-            nk_smux_session_close(evict);
 
         if (!fresh)
             return NULL;
@@ -1720,12 +1724,19 @@ nk_smux_stream *nk_smux_pool_open(nk_smux_pool *p, const char *host, int port, i
         return NULL;
     }
 
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int retried = 0;
+    for (;;) {
         int reused = 0;
         nk_smux_session *s = pool_acquire(p, &reused, err, errlen);
         if (!s)
             return NULL;
-        nk_smux_stream *st = nk_smux_session_open(s, err, errlen);
+        int busy;
+        nk_smux_stream *st = smux_session_open(s, err, errlen, &busy);
+        if (busy) {
+            /* Another opener took the last slot after pool_acquire. */
+            smux_session_unref(s);
+            continue;
+        }
         if (st) {
             st->from_reused = reused;
             if (nk_smux_stream_write(st, sreq, sreq_len, err, errlen) == 0) {
@@ -1734,12 +1745,16 @@ nk_smux_stream *nk_smux_pool_open(nk_smux_pool *p, const char *host, int port, i
             }
             nk_smux_stream_close(st);
         }
-        pool_detach(p, s);
+        /* Stream-local failures (including allocation failure) must not
+         * shut down sibling streams sharing the carrier. */
+        int dead = nk_smux_session_dead(s);
+        if (dead)
+            pool_detach(p, s);
         smux_session_unref(s);
-        if (!reused)
-            break;
+        if (!dead || !reused || retried)
+            return NULL;
+        retried = 1;
     }
-    return NULL;
 }
 
 int nk_smux_stream_begin_down(nk_smux_stream *st, char *err, size_t errlen)

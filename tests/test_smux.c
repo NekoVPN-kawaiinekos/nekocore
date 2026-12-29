@@ -2,6 +2,7 @@
 #include "nk_internal.h"
 
 #include <errno.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -385,6 +386,68 @@ static void test_smux_nop_keepalive(void)
     nk_smux_session_wait_close(srv);
 }
 
+#ifdef NK_TEST_WRAP_PTHREAD_CREATE
+static int fail_create;
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*fn)(void *), void *arg)
+{
+    return fail_create ? EAGAIN : __real_pthread_create(thread, attr, fn, arg);
+}
+
+static void count_close(void *ctx)
+{
+    (*(int *)ctx)++;
+}
+
+static void test_reader_start_failure(void)
+{
+    int closed = 0;
+    nk_smux_io io = { .ctx = &closed, .close = count_close };
+    fail_create = 1;
+    nk_smux_session *s = nk_smux_session_new(io, NULL);
+    fail_create = 0;
+    CHECK(s == NULL);
+    CHECK(closed == 0);
+    io.close(io.ctx);
+    CHECK(closed == 1);
+}
+#endif
+
+static void test_pool_limit(void)
+{
+    /* SYN and the request are written before a reply is needed. Leave both
+     * loopback connections in the listen backlog while filling the pool. */
+    char err[128];
+    int fd = nk_tcp_listen("127.0.0.1", 0, err, sizeof(err));
+    CHECK(fd >= 0);
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+    nk_outbound ob = { .network = NK_NET_TCP, .security = NK_SEC_NONE,
+                       .uuid = "11111111-2222-3333-4444-555555555555",
+                       .addr = "127.0.0.1", .port = ntohs(addr.sin_port),
+                       .smux_max_conns = 2, .smux_max_streams = 2 };
+    nk_smux_pool *p = nk_smux_pool_new(&ob, NULL, 6, 0);
+    CHECK(p != NULL);
+    nk_smux_stream *active[4];
+    for (int i = 0; i < 4; i++) {
+        active[i] = nk_smux_pool_open(p, "example.org", 80, 0, err, sizeof(err));
+        CHECK(active[i] != NULL);
+    }
+    CHECK(nk_smux_pool_open(p, "example.org", 80, 0, err, sizeof(err)) == NULL);
+    /* The next round-robin slot is full. Reuse space in the other one. */
+    nk_smux_stream_close(active[0]);
+    active[0] = nk_smux_pool_open(p, "example.org", 80, 0, err, sizeof(err));
+    CHECK(active[0] != NULL);
+    for (int i = 0; i < 4; i++) {
+        CHECK(nk_smux_stream_write(active[i], "ping", 4, err, sizeof(err)) == 0);
+        nk_smux_stream_close(active[i]);
+    }
+    nk_smux_pool_free(p);
+    close(fd);
+}
+
 static void test_smux_config_parse(void)
 {
     const char *json =
@@ -406,6 +469,17 @@ static void test_smux_config_parse(void)
     CHECK(ob->smux_max_streams == 24);
     nk_config_free(cfg);
 
+    const char *legacy =
+        "{\"outbounds\":[{\"protocol\":\"vless\","
+        "\"settings\":{\"vnext\":[{\"address\":\"127.0.0.1\",\"port\":443,"
+        "\"users\":[{\"id\":\"11111111-2222-3333-4444-555555555555\"}]}]},"
+        "\"streamSettings\":{\"network\":\"tcp\",\"security\":\"tls\"},"
+        "\"mux\":{\"enabled\":true,\"concurrency\":-1,\"xudpConcurrency\":8}}]}";
+    cfg = nk_config_load_string(legacy, strlen(legacy), &err);
+    CHECK(cfg && cfg->profiles[0].nout == 1);
+    CHECK(!cfg->profiles[0].outbounds[0].smux_enabled);
+    nk_config_free(cfg);
+
     const char *uri =
         "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443"
         "?type=tcp&security=tls&sni=example.com&mux=smux&muxpad=1#smux-link";
@@ -420,6 +494,10 @@ static void test_smux_config_parse(void)
 int main(void)
 {
     nk_log_set_level(NK_LOG_WARN);
+#ifdef NK_TEST_WRAP_PTHREAD_CREATE
+    test_reader_start_failure();
+#endif
+    test_pool_limit();
     test_singmux_session_req();
     test_singmux_padding_layer();
     test_smux_multiplex_and_flow_control();
