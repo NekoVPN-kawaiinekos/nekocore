@@ -106,7 +106,7 @@ struct nk_smux_session {
     pthread_mutex_t state_lock;
     pthread_cond_t tx_cond;
     pthread_cond_t accept_cond;
-    pthread_cond_t done_cond;
+    pthread_t reader;
 
     nk_smux_stream *buckets[SMUX_BUCKETS];
     nk_smux_stream *accept_head;
@@ -117,7 +117,6 @@ struct nk_smux_session {
     uint32_t streams_opened;
     size_t rx_total_bytes;
     int refcnt;
-    int reader_alive;
     int dead;
 
     uint64_t created_ms;
@@ -667,7 +666,6 @@ static void smux_session_destroy(nk_smux_session *s)
     if (s->io.close)
         s->io.close(s->io.ctx);
     free(s->wbuf);
-    pthread_cond_destroy(&s->done_cond);
     pthread_cond_destroy(&s->accept_cond);
     pthread_cond_destroy(&s->tx_cond);
     pthread_mutex_destroy(&s->state_lock);
@@ -973,10 +971,6 @@ out:
         smux_session_unref(s);
     }
 
-    pthread_mutex_lock(&s->state_lock);
-    s->reader_alive = 0;
-    pthread_cond_broadcast(&s->done_cond);
-    pthread_mutex_unlock(&s->state_lock);
     smux_session_unref(s);
     return NULL;
 }
@@ -1004,20 +998,17 @@ nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg)
     s->last_tx_ms = s->created_ms;
     s->last_nop_ms = s->created_ms;
     s->refcnt = 2; /* caller + reader thread */
-    s->reader_alive = 1;
 
     pthread_mutex_init(&s->write_lock, NULL);
     pthread_cond_init(&s->tx_arb_cond, NULL);
     pthread_mutex_init(&s->state_lock, NULL);
     init_mono_cond(&s->tx_cond);
     init_mono_cond(&s->accept_cond);
-    pthread_cond_init(&s->done_cond, NULL);
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, SMUX_STACK_SIZE);
-    pthread_t th;
-    int rc = pthread_create(&th, &attr, smux_reader_main, s);
+    int rc = pthread_create(&s->reader, &attr, smux_reader_main, s);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         /* The caller owns io until a reader has started successfully. */
@@ -1025,7 +1016,6 @@ nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg)
         smux_session_destroy(s);
         return NULL;
     }
-    pthread_detach(th);
     return s;
 }
 
@@ -1054,6 +1044,9 @@ void nk_smux_session_close(nk_smux_session *s)
     if (!s)
         return;
     smux_session_fail(s);
+    /* Retiring a carrier must not block other openers. The reader retains
+     * its own session reference until its final cleanup. */
+    pthread_detach(s->reader);
     smux_session_unref(s);
 }
 
@@ -1062,10 +1055,7 @@ void nk_smux_session_wait_close(nk_smux_session *s)
     if (!s)
         return;
     smux_session_fail(s);
-    pthread_mutex_lock(&s->state_lock);
-    while (s->reader_alive)
-        pthread_cond_wait(&s->done_cond, &s->state_lock);
-    pthread_mutex_unlock(&s->state_lock);
+    pthread_join(s->reader, NULL);
     smux_session_unref(s);
 }
 

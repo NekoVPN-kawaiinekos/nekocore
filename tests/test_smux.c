@@ -414,6 +414,33 @@ static void test_reader_start_failure(void)
 }
 #endif
 
+static pthread_key_t reader_key;
+
+static void on_reader_exit(void *arg)
+{
+    /* A detached reader can report EOF before thread-local cleanup runs. */
+    usleep(20000);
+    __atomic_store_n((int *)arg, 1, __ATOMIC_RELEASE);
+}
+
+static ssize_t reader_eof(void *ctx, void *buf, size_t len)
+{
+    CHECK(pthread_setspecific(reader_key, ctx) == 0);
+    return 0;
+}
+
+static void test_wait_close_joins_reader(void)
+{
+    int exited = 0;
+    CHECK(pthread_key_create(&reader_key, on_reader_exit) == 0);
+    nk_smux_io io = { .ctx = &exited, .read = reader_eof };
+    nk_smux_session *s = nk_smux_session_new(io, NULL);
+    CHECK(s != NULL);
+    nk_smux_session_wait_close(s);
+    CHECK(__atomic_load_n(&exited, __ATOMIC_ACQUIRE) == 1);
+    CHECK(pthread_key_delete(reader_key) == 0);
+}
+
 static void test_pool_limit(void)
 {
     /* SYN and the request are written before a reply is needed. Leave both
@@ -498,6 +525,7 @@ int main(void)
     test_reader_start_failure();
 #endif
     test_pool_limit();
+    test_wait_close_joins_reader();
     test_singmux_session_req();
     test_singmux_padding_layer();
     test_smux_multiplex_and_flow_control();

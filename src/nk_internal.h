@@ -723,6 +723,8 @@ int nk_singmux_write_stream_resp_err(nk_smux_stream *st, const char *msg);
 nk_smux_session *nk_smux_session_new(nk_smux_io io, const nk_smux_cfg *cfg);
 int nk_smux_session_dead(nk_smux_session *s);
 uint32_t nk_smux_session_active(nk_smux_session *s);
+/* The owner calls exactly one close. Wait for the reader when the transport
+ * borrows caller-owned state or when shutting down the pool. */
 void nk_smux_session_close(nk_smux_session *s);
 void nk_smux_session_wait_close(nk_smux_session *s);
 nk_smux_stream *nk_smux_session_open(nk_smux_session *s, char *err, size_t errlen);
