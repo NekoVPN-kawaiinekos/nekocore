@@ -1203,6 +1203,26 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         }
     }
 
+    if (pick->vless_encryption && *pick->vless_encryption) {
+        char verr[256] = { 0 };
+        if (!(rt->venc = nk_venc_client_new(pick->vless_encryption, verr, sizeof(verr)))) {
+            nk_err_set(err, "%s", verr[0] ? verr : "cannot initialize VLESS encryption");
+            nk_runtime_free(rt);
+            return NULL;
+        }
+    }
+    if (opts->test_only) {
+        if (pick->network == NK_NET_WG) {
+            char werr[256] = { 0 };
+            if (nk_wg_validate(pick, werr, sizeof(werr)) != 0) {
+                nk_err_set(err, "%s", werr[0] ? werr : "invalid WireGuard configuration");
+                nk_runtime_free(rt);
+                return NULL;
+            }
+        }
+        return rt;
+    }
+
 #ifdef NK_HY2
     if (pick->network == NK_NET_HY2 &&
         !(rt->hy2 = nk_hy2_new(pick, opts->ca_file, rt->max_conns, opts->quic_cc))) {
@@ -1221,14 +1241,6 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         char werr[256] = { 0 };
         if (!(rt->wg = nk_wg_new(pick, rt->max_conns, werr, sizeof(werr)))) {
             nk_err_set(err, "%s", werr[0] ? werr : "cannot initialize WireGuard");
-            nk_runtime_free(rt);
-            return NULL;
-        }
-    }
-    if (pick->vless_encryption && *pick->vless_encryption) {
-        char verr[256] = { 0 };
-        if (!(rt->venc = nk_venc_client_new(pick->vless_encryption, verr, sizeof(verr)))) {
-            nk_err_set(err, "%s", verr[0] ? verr : "cannot initialize VLESS encryption");
             nk_runtime_free(rt);
             return NULL;
         }

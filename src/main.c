@@ -487,6 +487,7 @@ static int cmd_run(int argc, char **argv)
     opts.tun_mtu = tun_mtu;
     opts.fwmark = fwmark;
     opts.asset_dir = asset_dir;
+    opts.test_only = test_only;
 
     nk_config *cfg;
 #ifdef __linux__

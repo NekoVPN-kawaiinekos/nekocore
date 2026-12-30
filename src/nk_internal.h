@@ -1113,6 +1113,7 @@ int nk_wg_parse_key(const char *str, uint8_t out[32]);
 
 typedef void (*nk_wg_raw_rx_fn)(void *user, const uint8_t *pkt, size_t len);
 
+int nk_wg_validate(const nk_outbound *ob, char *err, size_t errlen);
 nk_wg *nk_wg_new(const nk_outbound *ob, int max_conns, char *err, size_t errlen);
 int nk_wg_open(nk_wg *wg, const char *host, int port, int udp);
 int nk_wg_set_raw_rx(nk_wg *wg, nk_wg_raw_rx_fn cb, void *user);

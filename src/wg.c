@@ -2303,6 +2303,41 @@ static int parse_ip_prefix(const char *s, int *is_v6, uint8_t out[16])
     return -1;
 }
 
+int nk_wg_validate(const nk_outbound *ob, char *err, size_t errlen)
+{
+    if (!ob || !ob->addr || !*ob->addr || ob->port < 1 || ob->port > 65535 ||
+        !ob->wg_privkey || !ob->wg_pubkey) {
+        snprintf(err, errlen, "wireguard: missing endpoint, private_key, or peer public_key");
+        return -1;
+    }
+    uint8_t priv[32], pub[32], psk[32], shared[32];
+    if (nk_wg_parse_key(ob->wg_privkey, priv) != 0) {
+        snprintf(err, errlen, "wireguard: invalid private key");
+        return -1;
+    }
+    priv[0] &= 248;
+    priv[31] = (uint8_t)((priv[31] & 127) | 64);
+    if (nk_wg_parse_key(ob->wg_pubkey, pub) != 0) {
+        nk_memzero(priv, sizeof(priv));
+        snprintf(err, errlen, "wireguard: invalid peer public key");
+        return -1;
+    }
+    if (ob->wg_psk && *ob->wg_psk && nk_wg_parse_key(ob->wg_psk, psk) != 0) {
+        nk_memzero(priv, sizeof(priv));
+        snprintf(err, errlen, "wireguard: invalid preshared key");
+        return -1;
+    }
+    int rc = nk_x25519_shared(shared, priv, pub);
+    nk_memzero(priv, sizeof(priv));
+    nk_memzero(psk, sizeof(psk));
+    nk_memzero(shared, sizeof(shared));
+    if (rc != 0) {
+        snprintf(err, errlen, "wireguard: invalid peer public key (low-order)");
+        return -1;
+    }
+    return 0;
+}
+
 nk_wg *nk_wg_new(const nk_outbound *ob, int max_conns, char *err, size_t errlen)
 {
     if (!ob || !ob->addr || !*ob->addr || ob->port < 1 || ob->port > 65535 ||
