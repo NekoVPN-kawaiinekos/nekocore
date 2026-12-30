@@ -172,6 +172,10 @@ server-test: $(BIN) $(SERVER_BIN) $(SERVER_TEST_BIN)
 	$(SERVER_TEST_BIN)
 	@echo "== tests/server_integration.py"
 	python3 tests/server_integration.py $(BIN) $(SERVER_BIN)
+ifeq ($(QUIC),1)
+	@echo "== tests/hy2_integration.py"
+	python3 tests/hy2_integration.py $(BIN) $(SERVER_BIN)
+endif
 
 install-server: $(SERVER_BIN)
 	install -Dm755 $(SERVER_BIN) $(DESTDIR)$(PREFIX)/bin/nekoserver

@@ -50,7 +50,8 @@ typedef struct {
     uint8_t *rx;
     size_t rx_cap, rx_head, rx_len;
     uint64_t ack, sent, end;
-    int ready, fin;
+    int ready, rx_fin;
+    enum { TX_OPEN, TX_EOF, TX_FIN_SENT } tx_state;
 } tcp_buf;
 
 typedef struct {
@@ -225,7 +226,7 @@ static int receive_stream(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_
             grant(conn, id, (size_t)n);
         }
     }
-    b->fin = fin;
+    b->rx_fin = fin;
     return 0;
 }
 
@@ -250,7 +251,7 @@ static int stream_closed(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t
         return 0;
     f->stream = -1;
     if (f->tcp && f->tcp->ready && f->tcp->rx_len)
-        f->tcp->fin = 1;
+        f->tcp->rx_fin = 1;
     else
         f->dead = 1;
     return 0;
@@ -592,7 +593,7 @@ static int prepare_streams(nk_hy2 *c)
         flow *f = &c->slots[i];
         if (f->udp && !s->udp)
             f->dead = 1;
-        if (!f->dead && f->tcp && f->stream < 0 && !f->tcp->fin) {
+        if (!f->dead && f->tcp && f->stream < 0 && !f->tcp->rx_fin) {
             int rc = ngtcp2_conn_open_bidi_stream(s->conn, &f->stream, f);
             if (rc != 0 && rc != NGTCP2_ERR_STREAM_ID_BLOCKED)
                 return -1;
@@ -656,15 +657,20 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, size_t cap, uint64_t ts
             if (f->udp && f->udp->len)
                 return send_udp(s, f, pkt, cap, ts);
             tcp_buf *b = f->tcp;
-            if (!b || f->stream < 0 || b->sent == b->end ||
-                !ngtcp2_conn_get_max_stream_data_left2(conn, f->stream) ||
-                !ngtcp2_conn_get_max_data_left2(conn))
+            if (!b || f->stream < 0)
+                continue;
+            size_t pending = (size_t)(b->end - b->sent);
+            /* A FIN without data consumes no flow control credit. */
+            if (!pending && b->tx_state != TX_EOF)
+                continue;
+            if (pending && (!ngtcp2_conn_get_max_stream_data_left2(conn, f->stream) ||
+                            !ngtcp2_conn_get_max_data_left2(conn)))
                 continue;
             size_t pos = (size_t)(b->sent % b->tx_cap);
-            size_t len = (size_t)(b->end - b->sent);
-            if (len > b->tx_cap - pos)
-                len = b->tx_cap - pos;
-            n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, cap, &used, 0,
+            size_t len = pending < b->tx_cap - pos ? pending : b->tx_cap - pos;
+            /* Only the last contiguous portion of a wrapped upload can carry FIN. */
+            uint32_t flags = b->tx_state == TX_EOF && len == pending ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0;
+            n = ngtcp2_conn_write_stream(conn, NULL, NULL, pkt, cap, &used, flags,
                                          f->stream, b->tx + pos, len, ts);
             if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED)
                 continue;
@@ -674,6 +680,9 @@ static ngtcp2_ssize next_packet(nk_hy2 *c, uint8_t *pkt, size_t cap, uint64_t ts
             }
             if (used > 0)
                 b->sent += (uint64_t)used;
+            /* A packet containing only control frames leaves used at -1. */
+            if (flags && n > 0 && used == (ngtcp2_ssize)len)
+                b->tx_state = TX_FIN_SENT;
             return n;
         }
     }
@@ -806,10 +815,12 @@ static void service_flow(session *s, flow *f, int events)
             ngtcp2_conn_extend_max_offset(s->conn, drained);
         }
     }
-    if (b && b->fin && !b->rx_len)
+    /* Once both sides finish, let ngtcp2 acknowledge the upload and close
+     * the stream. Releasing it early would reset any bytes still in flight. */
+    if (b && b->rx_fin && !b->rx_len && (b->tx_state == TX_OPEN || f->stream < 0))
         f->dead = 1;
     if (!f->dead && (events & POLLIN)) {
-        if (b && !b->fin) {
+        if (b && !b->rx_fin && b->tx_state == TX_OPEN) {
             while (b->end - b->ack < b->tx_cap) {
                 size_t pos = (size_t)(b->end % b->tx_cap);
                 size_t len = b->tx_cap - (size_t)(b->end - b->ack);
@@ -818,6 +829,10 @@ static void service_flow(session *s, flow *f, int events)
                 ssize_t n = recv(f->req.fd, b->tx + pos, len, 0);
                 if (n > 0) {
                     b->end += (uint64_t)n;
+                } else if (n == 0) {
+                    /* The local writer is done. Flush its data and keep receiving. */
+                    b->tx_state = TX_EOF;
+                    break;
                 } else if (n < 0 && errno == EINTR) {
                     continue;
                 } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -867,7 +882,8 @@ static int tick(nk_hy2 *c)
         flow *f = &c->slots[i];
         p[i + 2].fd = f->req.fd;
         if ((f->udp && !f->udp->len) ||
-            (f->tcp && !f->tcp->fin && f->tcp->end - f->tcp->ack < f->tcp->tx_cap))
+            (f->tcp && !f->tcp->rx_fin && f->tcp->tx_state == TX_OPEN &&
+             f->tcp->end - f->tcp->ack < f->tcp->tx_cap))
             p[i + 2].events |= POLLIN;
         if (f->tcp && f->tcp->ready && f->tcp->rx_len)
             p[i + 2].events |= POLLOUT;

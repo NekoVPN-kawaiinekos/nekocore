@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Hysteria 2 interop with a local sing-box. All sockets use loopback."""
+"""Hysteria 2 interop with a local sing-box or nekoserver. All sockets use loopback."""
 import concurrent.futures
 import errno
 import json
@@ -68,7 +68,30 @@ def reject(proc, port, dest):
         assert proc.poll() is None
 
 
-def run(binary, path):
+def half_close(proc, http, body, drain_first=False):
+    """Wait for the upload FIN at the destination before sending any reply."""
+    with socket.socket() as dest, connect(proc, http) as sock, sock.makefile("rb") as reader:
+        dest.bind((LOCAL, 0))
+        dest.listen(1)
+        dest.settimeout(4)
+        sock.sendall(f"CONNECT {LOCAL}:{dest.getsockname()[1]} HTTP/1.1\r\n\r\n".encode())
+        assert reader.readline().startswith(b"HTTP/1.1 200 ")
+        assert reader.readline() == b"\r\n"
+        sock.sendall(body)
+        if not drain_first:
+            sock.shutdown(socket.SHUT_WR)
+        with dest.accept()[0] as peer, peer.makefile("rb") as upload:
+            peer.settimeout(4)
+            assert upload.read(len(body)) == body
+            if drain_first:
+                # All data has already reached the peer. FIN needs its own frame.
+                sock.shutdown(socket.SHUT_WR)
+            assert upload.read(1) == b""
+            peer.sendall(b"reply:" + body)
+        assert reader.read() == b"reply:" + body
+
+
+def run(binary, path, server_bin=None):
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                     "-keyout", "test.key", "-out", "test.pem"], cwd=path, check=True,
@@ -82,12 +105,21 @@ def run(binary, path):
                 sock.bind(addr)
             port, http, socks = (sock.getsockname()[1] for sock in (a, b, d))
         password = "test+pass:word"
-        server = {"log": {"disabled": True}, "inbounds": [
-            {"type": "hysteria2", "listen": LOCAL, "listen_port": port,
-             "users": [{"name": "local", "password": password}],
-             "tls": {"enabled": True, "certificate_path": "test.pem", "key_path": "test.key"}}]}
+        if server_bin:
+            server = {"inbounds": [
+                {"protocol": "hysteria", "listen": LOCAL, "port": port,
+                 "settings": {"clients": [{"auth": password}]},
+                 "streamSettings": {"security": "tls", "tlsSettings": {
+                     "certificateFile": "test.pem", "keyFile": "test.key"}}}],
+                "outbounds": [{"protocol": "freedom"}]}
+        else:
+            server = {"log": {"disabled": True}, "inbounds": [
+                {"type": "hysteria2", "listen": LOCAL, "listen_port": port,
+                 "users": [{"name": "local", "password": password}],
+                 "tls": {"enabled": True, "certificate_path": "test.pem", "key_path": "test.key"}}]}
         (path / "server.json").write_text(json.dumps(server))
-        with process([os.environ.get("SING_BOX", "sing-box"), "run", "-c", "server.json"], path) as peer:
+        peer_bin = server_bin or os.environ.get("SING_BOX", "sing-box")
+        with process([peer_bin, "run", "-c", "server.json"], path) as peer:
             wait_udp(peer, port)
             for case in ("valid", "password", "hostname", "untrusted"):
                 stream = {"network": "hysteria", "security": "tls",
@@ -100,10 +132,18 @@ def run(binary, path):
                                    "settings": {"address": LOCAL, "port": port, "version": 2}}]}
                 (path / "client.json").write_text(json.dumps(client))
                 args = [binary, "run", "-c", "client.json", "-v"]
+                if server_bin:
+                    args.extend(["--max-conns", "12"])  # Exercise the 32 KiB upload ring.
                 if case != "untrusted":
                     args.extend(["--ca", "test.pem"])
                 with process(args, path) as proc:
                     if case == "valid":
+                        if server_bin:
+                            half_close(proc, http, b"tcp-echo")
+                            half_close(proc, http, b"")
+                            half_close(proc, http, b"already sent", drain_first=True)
+                            half_close(proc, http, os.urandom(96 * 1024 + 17))
+                            print("hy2 TCP half-close ok", flush=True)
                         with concurrent.futures.ThreadPoolExecutor(4) as pool:
                             jobs = [pool.submit(transfer, proc, http, tcp.server_address[1]) for _ in range(3)]
                             jobs.append(pool.submit(udp_transfer, proc, socks, udp.server_address[1]))
@@ -125,4 +165,4 @@ def run(binary, path):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        run(Path(sys.argv[1]).resolve(), Path(tmp))
+        run(Path(sys.argv[1]).resolve(), Path(tmp), Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None)
