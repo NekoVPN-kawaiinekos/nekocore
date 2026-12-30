@@ -955,7 +955,11 @@ static void *tcp_up_main(void *arg)
         }
         size_t avail = s->tx_write - s->tx_read;
         if (avail == 0 && s->tx_eof) {
-            /* Peer half-closed: stop uploading, let download finish. */
+            /* If the VLESS request was still waiting for the first payload,
+             * there is no remote request to finish. Leave already opened
+             * transports and uploads with data free to drain their replies. */
+            if (hlen && !sent_header)
+                nk_set_stopped(&s->stop);
             pthread_mutex_unlock(&s->lock);
             break;
         }

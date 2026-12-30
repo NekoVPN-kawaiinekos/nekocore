@@ -4,6 +4,7 @@ import array
 import base64
 import json
 import queue
+import select
 import socket
 import struct
 import subprocess
@@ -42,6 +43,16 @@ class PacketUp(BaseHTTPRequestHandler):
                 self.server.full_packet = True
             self.accept_upload(body)
             return
+        if getattr(self.server, "empty_get", None):
+            opened, closed = self.server.empty_get
+            self.server.empty_get = None
+            self.send_response(200)
+            self.end_headers()
+            opened.set()
+            self.connection.settimeout(4)
+            assert self.connection.recv(1) == b""
+            closed.set()
+            return
         session = self.path.split("/")[-1]
         uploads = self.server.uploads.setdefault(session, queue.Queue())
         first = uploads.get(timeout=5)
@@ -49,7 +60,7 @@ class PacketUp(BaseHTTPRequestHandler):
         cmd, port, atyp = struct.unpack_from("!BHB", first, 18)
         dst = {1: V4[1], 3: V6[1]}[atyp]
         assert first[22:22 + len(dst)] == dst
-        assert (cmd, port) in ((2, 53), (1, 443), (1, 8080))
+        assert (cmd, port) in ((2, 53), (2, 443), (1, 443), (1, 8080))
         data = first[22 + len(dst):]
         if cmd == 2:
             # One VLESS frame may span multiple packet-up POSTs.
@@ -144,11 +155,21 @@ def receive(client, pair, proto):
     return seg
 
 
-def udp(port, data):
-    return struct.pack("!HHHH", port, 53, 8 + len(data), 0) + data
+def udp(port, data, destination=53):
+    return struct.pack("!HHHH", port, destination, 8 + len(data), 0) + data
 
 
-def check_udp(client):
+def check_udp(client, block_quic):
+    # The per-server block should affect neither DNS below nor TCP/443 above.
+    for pair in (V4, V6):
+        data = bytes(range(240)) * 5
+        client.send(packet(pair, 17, udp(33000, data, 443)))
+        if block_quic:
+            assert not select.select([client], [], [], 0.2)[0], "UDP/443 was forwarded"
+        else:
+            reply = receive(client, pair, 17)
+            assert reply[:4] == struct.pack("!HH", 443, 33000) and reply[8:] == data
+
     # These must not produce flows, replies, or interfere with the next packet.
     bad = udp(33333, b"invalid")
     for ext in ((44, bytes([17, 0, 0, 1]) + bytes(4)), (60, bytes([17, 8]) + bytes(6)),
@@ -191,6 +212,26 @@ def tcp(port, seq, ack, flags, data=b""):
     return struct.pack("!HHIIBBHHH", 32000, port, seq, ack, 0x50, flags, 8192, 0, 0) + data
 
 
+def check_empty_fin(client, server):
+    # Wait until the download exists before closing the empty upload.
+    # No VLESS request was sent, so a response can never arrive.
+    opened, closed = server.empty_get = threading.Event(), threading.Event()
+    client.send(packet(V4, 6, tcp(8443, 101, 0, 2)))
+    synack = receive(client, V4, 6)
+    assert synack[13] == 0x12
+    seq, ack = struct.unpack_from("!II", synack, 4)
+    client.send(packet(V4, 6, tcp(8443, ack, seq + 1, 0x10)))
+    assert opened.wait(3)
+    client.send(packet(V4, 6, tcp(8443, ack, seq + 1, 0x11)))
+    assert closed.wait(2), "empty TCP half-close retained the download"
+    while True:
+        reply = receive(client, V4, 6)
+        assert not reply[13] & 4
+        if reply[13] & 1:
+            client.send(packet(V4, 6, tcp(8443, ack + 1, seq + 2, 0x10)))
+            return
+
+
 def check_tcp(client):
     # Tear down each half-open connection. This exceeds the old 24-port table
     # without exceeding the concurrent backlog.
@@ -211,16 +252,18 @@ def check_tcp(client):
         assert ack == 102
         data = b"tcp-echo"
         client.send(packet(pair, 6, tcp(443, ack, server_seq + 1, 0x10)))
-        client.send(packet(pair, 6, tcp(443, ack, server_seq + 1, 0x18, data)))
+        # A FIN accompanying a real upload must still allow the echo back.
+        fin = int(pair == V4)
+        client.send(packet(pair, 6, tcp(443, ack, server_seq + 1, 0x18 | fin, data)))
         while True:
             seg = receive(client, pair, 6)
             assert seg[13] & 0x10 and not seg[13] & 0x04
-            assert struct.unpack_from("!II", seg, 4) == (server_seq + 1, ack + len(data))
+            assert struct.unpack_from("!II", seg, 4) == (server_seq + 1, ack + len(data) + fin)
             payload = seg[(seg[12] >> 4) * 4:]
             if payload:
                 assert payload == data
                 break
-        client.send(packet(pair, 6, tcp(443, ack + len(data), 0, 4)))
+        client.send(packet(pair, 6, tcp(443, ack + len(data) + fin, 0, 4)))
 
 
 def check_proxies(http, socks):
@@ -274,7 +317,7 @@ def deny_socket(channel, inbound):
                 assert outbound.getsockname()[1] == 0
 
 
-def check(core, profile, missing_fd=False, busy=False, protect=False, low_memory=False):
+def check(core, profile, missing_fd=False, busy=False, protect=False, low_memory=False, server=None):
     with ExitStack() as stack:
         listener = stack.enter_context(socket.socket(socket.AF_UNIX))
         name = "nekocore-" + uuid.uuid4().hex
@@ -310,9 +353,11 @@ def check(core, profile, missing_fd=False, busy=False, protect=False, low_memory
                 channel.close()
                 assert process.wait(3) == 0
                 return
+            if server is not None:
+                check_empty_fin(client, server)
             check_proxies(*profile["inbounds"][1:])
             check_tcp(client)
-            check_udp(client)
+            check_udp(client, "routing" in profile)
             dns = profile["inbounds"][0]
             ipv6 = dns["listen"] == "::1"
             # The root DNS relay has an independent 16-slot table.
@@ -380,7 +425,7 @@ def main(core):
             check(core, profile, missing_fd=True)
             check(core, profile, busy=True)
         check(core, profile, protect=True)
-        check(core, profile)
+        check(core, profile, server=server)
         # A 1290-byte DNS datagram must span packets, each split into
         # numbered base64 headers. The per-field limit is not a POST limit.
         server.full_packet = False
@@ -390,6 +435,8 @@ def main(core):
             xPaddingObfsMode=True, xPaddingBytes="100-100", xPaddingMethod="tokenish")
         # Lite's low-memory mode has six UDP slots. All 22 IPv4/IPv6 flows
         # must receive their first reply without a client retry.
+        profile["routing"] = {"rules": [{"type": "field", "network": "udp", "port": "443",
+                                         "outboundTag": "block"}]}
         check(core, profile, low_memory=True)
         assert server.full_packet
         server.shutdown()
