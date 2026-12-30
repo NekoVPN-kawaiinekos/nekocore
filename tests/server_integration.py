@@ -577,6 +577,59 @@ def main():
                     "streamSettings": stream,
                 }, extra_args=["--ca", cert_path] if security == "tls" else [], server_first=True)
 
+            # 3a. Multi-target VLESS XUDP (cmd=3 Cone NAT) over plain TCP (non-Vision)
+            def _xrx(sock, n):
+                out = bytearray()
+                while len(out) < n:
+                    chunk = sock.recv(n - len(out))
+                    assert chunk, f"xudp short read {len(out)}/{n}"
+                    out.extend(chunk)
+                return bytes(out)
+
+            udp_echo2 = UdpEchoServer()
+            udp_echo2.start()
+            try:
+                uuid_bytes = bytes.fromhex(uuid.replace("-", ""))
+                sid = 0x4242
+                with socket.create_connection(("127.0.0.1", raw_ports["none"]), timeout=5) as xs:
+                    xs.settimeout(5)
+                    # VLESS header: ver=0, uuid(16), addons=0, cmd=3 (MUX/XUDP)
+                    xs.sendall(b"\x00" + uuid_bytes + b"\x00\x03")
+                    # XUDP New (status=1, opt=1, net=2, port1, IPv4 127.0.0.1, 8B GlobalID) + payload1
+                    m1 = struct.pack("!HBBBHB", sid, 1, 1, 2, udp_echo.port, 1) + socket.inet_aton("127.0.0.1") + b"\x11\x22\x33\x44\x55\x66\x77\x88"
+                    p1 = b"xudp-target-one"
+                    xs.sendall(struct.pack("!H", len(m1)) + m1 + struct.pack("!H", len(p1)) + p1)
+                    # Expect VLESS ok {0,0}
+                    assert _xrx(xs, 2) == b"\x00\x00"
+                    # Expect XUDP Keep reply with sid and source 127.0.0.1:udp_echo.port
+                    rmlen = struct.unpack("!H", _xrx(xs, 2))[0]
+                    rmeta = _xrx(xs, rmlen)
+                    rsid, rstat, ropt = struct.unpack("!HBB", rmeta[:4])
+                    assert rsid == sid and rstat == 2 and (ropt & 1) == 1
+                    assert rmeta[4] == 2 and struct.unpack("!H", rmeta[5:7])[0] == udp_echo.port
+                    assert rmeta[7] == 1 and socket.inet_ntoa(rmeta[8:12]) == "127.0.0.1"
+                    rplen = struct.unpack("!H", _xrx(xs, 2))[0]
+                    assert _xrx(xs, rplen) == p1
+                    # Send XUDP KeepAlive (status=4, opt=0) + Keep to SECOND UDP echo port (Cone NAT)
+                    ka = struct.pack("!HBB", sid, 4, 0)
+                    xs.sendall(struct.pack("!H", len(ka)) + ka)
+                    m2 = struct.pack("!HBBBHB", sid, 2, 1, 2, udp_echo2.port, 1) + socket.inet_aton("127.0.0.1")
+                    p2 = b"xudp-target-two-cone"
+                    xs.sendall(struct.pack("!H", len(m2)) + m2 + struct.pack("!H", len(p2)) + p2)
+                    rmlen2 = struct.unpack("!H", _xrx(xs, 2))[0]
+                    rmeta2 = _xrx(xs, rmlen2)
+                    rsid2, rstat2, ropt2 = struct.unpack("!HBB", rmeta2[:4])
+                    assert rsid2 == sid and rstat2 == 2 and (ropt2 & 1) == 1
+                    assert rmeta2[4] == 2 and struct.unpack("!H", rmeta2[5:7])[0] == udp_echo2.port
+                    rplen2 = struct.unpack("!H", _xrx(xs, 2))[0]
+                    assert _xrx(xs, rplen2) == p2
+                    # Send XUDP End (status=3, opt=0)
+                    endf = struct.pack("!HBB", sid, 3, 0)
+                    xs.sendall(struct.pack("!H", len(endf)) + endf)
+                print("  vless-xudp (cmd=3 multi-target Cone NAT + KeepAlive): OK")
+            finally:
+                udp_echo2.stop()
+
             # 3b. XTLS-Vision (TLS 1.3 & REALITY): TCP + server-first banner + XUDP + inner TLS 1.3 direct splice
             import ssl as _ssl
             class Tls13EchoServer(threading.Thread):

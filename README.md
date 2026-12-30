@@ -85,7 +85,7 @@ settings unless it supplies its own. Set `sockopt.tls_fragment` to `"segment"` o
 
 An opt-in, standalone VLESS and Hysteria 2 server lives under `server/` for low-RAM VPS nodes (~1–9 MiB RSS depending on active inbounds, ~940 KB Alpine/musl LTO binary with QUIC). It is never compiled into `nekocore` or `libnekocore.a`, and skips client-only pieces (lwIP, TUN, SOCKS5, WireGuard, DNSTT).
 
-Supports REALITY (`X25519MLKEM768` + fallback), VLESS Encryption (`mlkem768x25519plus` + `0-RTT` ticket cache), standard TLS, plaintext, XTLS-Vision, `sing-mux` (`smux` v2), XHTTP (HTTP/1.1, HTTP/2, and `QUIC=1` HTTP/3 incl. dual-stack `["h3","h2"]`), WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, Brutal CC + pacing, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
+Supports REALITY (`X25519MLKEM768` + fallback), VLESS Encryption (`mlkem768x25519plus` + `0-RTT` ticket cache), standard TLS, plaintext, XTLS-Vision, full multi-target XUDP (Cone NAT across all transports), `sing-mux` (`smux` v2), XHTTP (HTTP/1.1, HTTP/2, and `QUIC=1` HTTP/3 incl. dual-stack `["h3","h2"]`), WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, Brutal CC + pacing, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
 
 ```sh
 make server                                # OpenSSL VLESS server

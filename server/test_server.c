@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "server.h"
+#include <arpa/inet.h>
 
 #include <assert.h>
 #include <stdio.h>
@@ -455,6 +456,79 @@ static void test_xhttp_h3_server_config(void)
     printf("  xhttp/h3 server config parse: OK\n");
 }
 
+static void test_xudp_wire(void)
+{
+    /* VLESS cmd=3 (MUX/XUDP) request header without port/addr */
+    nk_srv_inbound inb;
+    memset(&inb, 0, sizeof(inb));
+    nk_srv_client cl;
+    memset(&cl, 0, sizeof(cl));
+    if (nk_uuid_parse("11111111-2222-3333-4444-555555555555", cl.uuid) != 0)
+        exit(1);
+    cl.email = "xudp@test";
+    inb.clients = &cl;
+    inb.nclients = 1;
+
+    uint8_t vhdr[19];
+    vhdr[0] = 0;
+    memcpy(vhdr + 1, cl.uuid, 16);
+    vhdr[17] = 0;
+    vhdr[18] = 3; /* VLESS_CMD_MUX */
+    nk_srv_vless_req vreq;
+    size_t consumed = 0;
+    char err[128] = { 0 };
+    if (nk_srv_vless_parse_header(&inb, vhdr, sizeof(vhdr), &vreq, &consumed, err, sizeof(err)) != 0 ||
+        consumed != 19 || vreq.cmd != 3)
+        exit(1);
+
+    /* XUDP IPv4 + trailing 8-byte GlobalID */
+    uint8_t a4[] = { 2, 0x00, 0x35, 1, 1, 1, 1, 1, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4 };
+    char host[256] = { 0 };
+    int port = 0;
+    if (nk_srv_xudp_parse_addr(a4, sizeof(a4), host, &port) != 0 ||
+        strcmp(host, "1.1.1.1") != 0 || port != 53)
+        exit(1);
+
+    /* XUDP Domain */
+    uint8_t adom[] = { 2, 0x01, 0xbb, 2, 7, 'e', 'x', '.', 't', 'e', 's', 't' };
+    if (nk_srv_xudp_parse_addr(adom, sizeof(adom), host, &port) != 0 ||
+        strcmp(host, "ex.test") != 0 || port != 443)
+        exit(1);
+
+    /* XUDP reply header encoding: IPv4, IPv4-mapped IPv6, IPv6, NULL */
+    uint8_t out[32];
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+    s4->sin_family = AF_INET;
+    s4->sin_port = htons(5353);
+    inet_pton(AF_INET, "8.8.4.4", &s4->sin_addr);
+    size_t n = nk_srv_xudp_encode_reply_hdr(out, 0x1234, &ss);
+    if (n != 14 || out[0] != 0 || out[1] != 12 || out[2] != 0x12 || out[3] != 0x34 ||
+        out[4] != 2 || out[5] != 1 || out[6] != 2 || out[7] != 0x14 || out[8] != 0xe9 ||
+        out[9] != 1 || out[10] != 8 || out[11] != 8 || out[12] != 4 || out[13] != 4)
+        exit(1);
+
+    /* IPv4-mapped IPv6 should normalize to IPv4 atype=1 */
+    memset(&ss, 0, sizeof(ss));
+    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+    s6->sin6_family = AF_INET6;
+    s6->sin6_port = htons(5353);
+    inet_pton(AF_INET6, "::ffff:8.8.4.4", &s6->sin6_addr);
+    uint8_t out_mapped[32];
+    if (nk_srv_xudp_encode_reply_hdr(out_mapped, 0x1234, &ss) != n ||
+        memcmp(out_mapped, out, n) != 0)
+        exit(1);
+
+    /* NULL src -> minimal 4-byte metadata */
+    n = nk_srv_xudp_encode_reply_hdr(out, 0x0007, NULL);
+    if (n != 6 || out[0] != 0 || out[1] != 4 || out[2] != 0 || out[3] != 7 ||
+        out[4] != 2 || out[5] != 1)
+        exit(1);
+
+    printf("  xudp wire parse & reply encode: OK\n");
+}
+
 int main(void)
 {
     test_ed25519_rfc8032();
@@ -466,6 +540,7 @@ int main(void)
     test_vless_chain_and_balancer_config();
     test_vless_decryption_config();
     test_xhttp_h3_server_config();
+    test_xudp_wire();
     printf("All server unit tests passed!\n");
     return 0;
 }

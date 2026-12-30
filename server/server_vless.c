@@ -92,13 +92,21 @@ int nk_srv_vless_parse_header(nk_srv_inbound *inb, const uint8_t *buf, size_t le
     }
     size_t addon_len = buf[17];
     size_t o = 18 + addon_len;
-    if (o + 1 + 2 + 1 > len) {
+    if (o + 1 > len) {
         snprintf(err, errlen, "vless: truncated request body");
         return -1;
     }
     req->cmd = buf[o++];
+    if (req->cmd == VLESS_CMD_MUX) {
+        *consumed = o;
+        return 0;
+    }
     if (req->cmd != VLESS_CMD_TCP && req->cmd != VLESS_CMD_UDP) {
         snprintf(err, errlen, "vless: unsupported command %d", req->cmd);
+        return -1;
+    }
+    if (o + 2 + 1 > len) {
+        snprintf(err, errlen, "vless: truncated request body");
         return -1;
     }
     req->port = ((int)buf[o] << 8) | buf[o + 1];
@@ -183,8 +191,8 @@ static int read_vless_header_stream(nk_srv_inbound *inb, nk_srv_vstream *vs,
         return -1;
     }
     req->cmd = cmd;
-    if (req->cmd == VLESS_CMD_MUX && req->is_vision) {
-        /* XUDP over Vision carries target address in the first XUDP frame. */
+    if (req->cmd == VLESS_CMD_MUX) {
+        /* XUDP carries target address in the first XUDP frame (works over all transports). */
         return 0;
     }
     if (req->cmd != VLESS_CMD_TCP && req->cmd != VLESS_CMD_UDP) {
@@ -381,6 +389,8 @@ typedef struct {
     int remote_fd;
     int is_udp;
     int is_xudp;
+    int xudp_cone;
+    uint16_t xudp_sid;
     int idle_ms;
     volatile int *stop;
 } relay_down_ctx;
@@ -388,7 +398,7 @@ typedef struct {
 static void *relay_down_thread(void *arg)
 {
     relay_down_ctx *rc = (relay_down_ctx *)arg;
-    uint8_t buf[16384];
+    uint8_t buf[16384 + 40];
     while (!nk_is_stopped((const int *)rc->stop)) {
         struct pollfd p = { rc->remote_fd, POLLIN, 0 };
         int pr = poll(&p, 1, rc->idle_ms > 0 ? rc->idle_ms : 60000);
@@ -397,16 +407,35 @@ static void *relay_down_thread(void *arg)
         if (pr <= 0)
             break;
         if (rc->is_xudp) {
-            ssize_t n = recv(rc->remote_fd, buf + 8, sizeof(buf) - 8, 0);
-            if (n <= 0)
+            struct sockaddr_storage src;
+            socklen_t srclen = sizeof(src);
+            ssize_t n;
+            if (rc->xudp_cone) {
+                memset(&src, 0, sizeof(src));
+                n = recvfrom(rc->remote_fd, buf + 36, 16384, 0,
+                             (struct sockaddr *)&src, &srclen);
+            } else {
+                n = recv(rc->remote_fd, buf + 36, 16384, 0);
+            }
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                    continue;
                 break;
-            /* XUDP Keep frame: [mlen=4][sid=0][status=2 Keep][opt=1 Data][plen][data] */
-            buf[0] = 0; buf[1] = 4;
-            buf[2] = 0; buf[3] = 0;
-            buf[4] = 2; buf[5] = 1;
-            buf[6] = (uint8_t)((size_t)n >> 8);
-            buf[7] = (uint8_t)((size_t)n & 0xff);
-            if (rc->vs->write(rc->vs->ctx, buf, (size_t)n + 8) != 0)
+            }
+            if (n == 0) {
+                if (rc->xudp_cone)
+                    continue;
+                break;
+            }
+            uint8_t hdr[32];
+            size_t hlen = nk_srv_xudp_encode_reply_hdr(hdr, rc->xudp_sid,
+                                                       rc->xudp_cone ? &src : NULL);
+            size_t total_hdr = hlen + 2;
+            uint8_t *frame = buf + 36 - total_hdr;
+            memcpy(frame, hdr, hlen);
+            frame[hlen] = (uint8_t)((size_t)n >> 8);
+            frame[hlen + 1] = (uint8_t)((size_t)n & 0xff);
+            if (rc->vs->write(rc->vs->ctx, frame, total_hdr + (size_t)n) != 0)
                 break;
             nk_srv_stats_add_traffic(rc->cfg->stats, rc->inb, rc->ob, rc->email, 0, (uint64_t)n);
         } else if (rc->is_udp) {
@@ -528,7 +557,195 @@ int nk_srv_check_resolved_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, int is_udp
            NK_ROUTE_BLOCK;
 }
 
-static int srv_read_xudp_first(nk_srv_vstream *vs, char host[256], int *port,
+int nk_srv_xudp_parse_addr(const uint8_t *buf, size_t len, char host[256], int *port)
+{
+    /* [net=2 UDP][port 2B][atype 1B][addr][optional trailing GlobalID] */
+    if (!buf || len < 4 || buf[0] != 2)
+        return -1;
+    *port = ((int)buf[1] << 8) | buf[2];
+    uint8_t atype = buf[3];
+    size_t o = 4;
+    if (atype == 1) {
+        if (o + 4 > len)
+            return -1;
+        inet_ntop(AF_INET, buf + o, host, 256);
+    } else if (atype == 2) {
+        if (o + 1 > len)
+            return -1;
+        size_t dl = buf[o++];
+        if (!dl || o + dl > len || dl >= 256)
+            return -1;
+        memcpy(host, buf + o, dl);
+        host[dl] = '\0';
+    } else if (atype == 3) {
+        if (o + 16 > len)
+            return -1;
+        inet_ntop(AF_INET6, buf + o, host, 256);
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+size_t nk_srv_xudp_encode_reply_hdr(uint8_t out[32], uint16_t sid,
+                                    const struct sockaddr_storage *src)
+{
+    /* [mlen 2B][sid 2B][status=2 Keep][opt=1 Data]([net=2][port 2B][atype][addr]) */
+    size_t o = 2;
+    out[o++] = (uint8_t)(sid >> 8);
+    out[o++] = (uint8_t)(sid & 0xff);
+    out[o++] = 2; /* Keep */
+    out[o++] = 1; /* Data */
+    if (src) {
+        if (src->ss_family == AF_INET) {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *)src;
+            uint16_t p = ntohs(s4->sin_port);
+            out[o++] = 2; /* UDP */
+            out[o++] = (uint8_t)(p >> 8);
+            out[o++] = (uint8_t)(p & 0xff);
+            out[o++] = 1; /* IPv4 */
+            memcpy(out + o, &s4->sin_addr, 4);
+            o += 4;
+        } else if (src->ss_family == AF_INET6) {
+            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)src;
+            uint16_t p = ntohs(s6->sin6_port);
+            out[o++] = 2; /* UDP */
+            out[o++] = (uint8_t)(p >> 8);
+            out[o++] = (uint8_t)(p & 0xff);
+            if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+                out[o++] = 1; /* IPv4 */
+                memcpy(out + o, s6->sin6_addr.s6_addr + 12, 4);
+                o += 4;
+            } else {
+                out[o++] = 3; /* IPv6 */
+                memcpy(out + o, &s6->sin6_addr, 16);
+                o += 16;
+            }
+        }
+    }
+    size_t mlen = o - 2;
+    out[0] = (uint8_t)(mlen >> 8);
+    out[1] = (uint8_t)(mlen & 0xff);
+    return o;
+}
+
+static int xudp_resolve_dst(int sock_family, const char *host, int port,
+                            struct sockaddr_storage *dst, socklen_t *dstlen)
+{
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = (sock_family == AF_INET) ? AF_INET : AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, port_s, &hints, &res) != 0 || !res)
+        return -1;
+    int ok = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (sock_family == AF_INET6 && ai->ai_family == AF_INET) {
+            struct sockaddr_in6 v6;
+            memset(&v6, 0, sizeof(v6));
+            v6.sin6_family = AF_INET6;
+            v6.sin6_port = ((struct sockaddr_in *)ai->ai_addr)->sin_port;
+            v6.sin6_addr.s6_addr[10] = 0xff;
+            v6.sin6_addr.s6_addr[11] = 0xff;
+            memcpy(v6.sin6_addr.s6_addr + 12, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, 4);
+            memcpy(dst, &v6, sizeof(v6));
+            *dstlen = sizeof(v6);
+            ok = 0;
+            break;
+        }
+        if (ai->ai_family == sock_family || sock_family == AF_UNSPEC) {
+            memcpy(dst, ai->ai_addr, ai->ai_addrlen);
+            *dstlen = (socklen_t)ai->ai_addrlen;
+            ok = 0;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+static int xudp_check_dst_block(nk_srv_cfg *cfg, nk_srv_inbound *inb, const char *host, int port,
+                                const struct sockaddr_storage *dst)
+{
+    if (!cfg->router || !nk_router_has_rules(cfg->router))
+        return 0;
+    char resolved[INET6_ADDRSTRLEN] = { 0 };
+    if (dst->ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)dst)->sin_addr, resolved,
+                  sizeof(resolved));
+    } else if (dst->ss_family == AF_INET6) {
+        const struct in6_addr *a6 = &((const struct sockaddr_in6 *)dst)->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+            struct in_addr a4;
+            memcpy(&a4, a6->s6_addr + 12, 4);
+            inet_ntop(AF_INET, &a4, resolved, sizeof(resolved));
+        } else {
+            inet_ntop(AF_INET6, a6, resolved, sizeof(resolved));
+        }
+    }
+    return nk_router_match(cfg->router, inb ? inb->tag : NULL, 1, host,
+                           resolved[0] ? resolved : NULL, port) == NK_ROUTE_BLOCK;
+}
+
+static int xudp_open_cone_udp(const nk_srv_outbound *ob, int *sock_family_out)
+{
+    int fam = AF_INET6;
+    if (ob && ob->send_through[0]) {
+        struct in_addr a4;
+        if (inet_pton(AF_INET, ob->send_through, &a4) == 1)
+            fam = AF_INET;
+    }
+    int s = socket(fam, SOCK_DGRAM, 0);
+    if (s < 0 && fam == AF_INET6) {
+        fam = AF_INET;
+        s = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    if (s < 0)
+        return -1;
+    if (fam == AF_INET6) {
+        int zero = 0;
+        if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0) {
+            close(s);
+            fam = AF_INET;
+            s = socket(AF_INET, SOCK_DGRAM, 0);
+            if (s < 0)
+                return -1;
+        }
+    }
+#ifdef SO_BINDTODEVICE
+    if (ob && ob->bind_iface[0]) {
+        (void)setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, ob->bind_iface,
+                         (socklen_t)(strlen(ob->bind_iface) + 1));
+    }
+#endif
+#ifdef SO_MARK
+    if (ob && ob->fwmark != 0) {
+        uint32_t m = ob->fwmark;
+        (void)setsockopt(s, SOL_SOCKET, SO_MARK, &m, sizeof(m));
+    }
+#endif
+    if (ob && ob->send_through[0]) {
+        if (fam == AF_INET) {
+            struct sockaddr_in b4;
+            memset(&b4, 0, sizeof(b4));
+            b4.sin_family = AF_INET;
+            if (inet_pton(AF_INET, ob->send_through, &b4.sin_addr) == 1)
+                (void)bind(s, (struct sockaddr *)&b4, sizeof(b4));
+        } else {
+            struct sockaddr_in6 b6;
+            memset(&b6, 0, sizeof(b6));
+            b6.sin6_family = AF_INET6;
+            if (inet_pton(AF_INET6, ob->send_through, &b6.sin6_addr) == 1)
+                (void)bind(s, (struct sockaddr *)&b6, sizeof(b6));
+        }
+    }
+    *sock_family_out = fam;
+    return s;
+}
+
+static int srv_read_xudp_first(nk_srv_vstream *vs, uint16_t *sid_out, char host[256], int *port,
                                uint8_t *payload, size_t cap, size_t *plen_out)
 {
     uint8_t mlb[2];
@@ -540,31 +757,12 @@ static int srv_read_xudp_first(nk_srv_vstream *vs, char host[256], int *port,
     uint8_t meta[512];
     if (vs_read_exact(vs, meta, mlen) != 0)
         return -1;
-    /* meta: [sid 2B][status=1 New][opt][net=2 UDP][port 2B][atype][addr]... */
-    if (meta[2] != 1 || meta[4] != 2)
+    /* meta: [sid 2B][status=1 New][opt][net=2 UDP][port 2B][atype][addr][opt GlobalID 8B] */
+    if (meta[2] != 1)
         return -1;
-    *port = ((int)meta[5] << 8) | meta[6];
-    uint8_t atype = meta[7];
-    size_t o = 8;
-    if (atype == 1) {
-        if (o + 4 > mlen)
-            return -1;
-        inet_ntop(AF_INET, meta + o, host, 256);
-    } else if (atype == 2) {
-        if (o + 1 > mlen)
-            return -1;
-        size_t dl = meta[o++];
-        if (!dl || o + dl > mlen || dl >= 256)
-            return -1;
-        memcpy(host, meta + o, dl);
-        host[dl] = '\0';
-    } else if (atype == 3) {
-        if (o + 16 > mlen)
-            return -1;
-        inet_ntop(AF_INET6, meta + o, host, 256);
-    } else {
+    *sid_out = ((uint16_t)meta[0] << 8) | meta[1];
+    if (nk_srv_xudp_parse_addr(meta + 4, mlen - 4, host, port) != 0)
         return -1;
-    }
     *plen_out = 0;
     if (meta[3] & 1) {
         uint8_t plb[2];
@@ -1069,14 +1267,20 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
         io_vs = &vis_vs;
     }
 
-    int is_xudp = (req.cmd == VLESS_CMD_MUX && use_vision);
+    int is_xudp = (req.cmd == VLESS_CMD_MUX);
     int is_udp = (req.cmd == VLESS_CMD_UDP) || is_xudp;
+    uint16_t xudp_sid = 0;
+    int xudp_cone = 0;
+    int xudp_fam = AF_INET;
+    struct sockaddr_storage xudp_default_dst;
+    socklen_t xudp_default_dstlen = 0;
+    memset(&xudp_default_dst, 0, sizeof(xudp_default_dst));
     uint8_t first_dgram[16384];
     size_t first_dgram_len = 0;
 
     if (is_xudp) {
-        if (srv_read_xudp_first(io_vs, req.host, &req.port, first_dgram, sizeof(first_dgram),
-                                &first_dgram_len) != 0) {
+        if (srv_read_xudp_first(io_vs, &xudp_sid, req.host, &req.port, first_dgram,
+                                sizeof(first_dgram), &first_dgram_len) != 0) {
             if (use_vision)
                 nk_vision_destroy(&vctx.st);
             return;
@@ -1085,8 +1289,33 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
 
     int blocked = 0;
     nk_srv_outbound *ob = NULL;
-    int remote_fd = nk_srv_route_and_dial(cfg, inb, is_udp, req.host, req.port, 10000,
+    int remote_fd = -1;
+    if (is_xudp) {
+        ob = nk_srv_route_outbound(cfg, inb, 1, req.host, req.port, &blocked);
+        if (!blocked && (!ob || ob->kind == NK_SRV_OB_FREEDOM)) {
+            remote_fd = xudp_open_cone_udp(ob, &xudp_fam);
+            if (remote_fd < 0) {
+                snprintf(err, sizeof(err), "xudp: socket failed");
+            } else if (xudp_resolve_dst(xudp_fam, req.host, req.port, &xudp_default_dst,
+                                        &xudp_default_dstlen) != 0) {
+                snprintf(err, sizeof(err), "xudp: resolve %s:%d failed", req.host, req.port);
+                close(remote_fd);
+                remote_fd = -1;
+            } else if (xudp_check_dst_block(cfg, inb, req.host, req.port, &xudp_default_dst)) {
+                blocked = 1;
+                close(remote_fd);
+                remote_fd = -1;
+            } else {
+                xudp_cone = 1;
+            }
+        } else if (!blocked) {
+            remote_fd = nk_srv_route_and_dial(cfg, inb, 1, req.host, req.port, 10000,
+                                              &ob, &blocked, err, sizeof(err));
+        }
+    } else {
+        remote_fd = nk_srv_route_and_dial(cfg, inb, is_udp, req.host, req.port, 10000,
                                           &ob, &blocked, err, sizeof(err));
+    }
     if (blocked) {
         NK_LOGD("[%s] blocked %s %s:%d (user=%s)", inb->tag ? inb->tag : "in",
                 is_udp ? "udp" : "tcp", req.host, req.port, req.email[0] ? req.email : "-");
@@ -1103,7 +1332,7 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     }
 
     /* Post-resolve routing check (catches domain -> private IP SSRF) */
-    if (nk_srv_check_resolved_block(cfg, inb, is_udp, req.host, req.port, remote_fd)) {
+    if (!xudp_cone && nk_srv_check_resolved_block(cfg, inb, is_udp, req.host, req.port, remote_fd)) {
         NK_LOGD("[%s] blocked resolved %s:%d", inb->tag ? inb->tag : "in", req.host, req.port);
         close(remote_fd);
         if (use_vision)
@@ -1121,7 +1350,11 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     }
 
     if (is_xudp && first_dgram_len > 0) {
-        if (send(remote_fd, first_dgram, first_dgram_len, NK_MSG_NOSIGNAL) < 0) {
+        ssize_t sn = xudp_cone
+                         ? sendto(remote_fd, first_dgram, first_dgram_len, NK_MSG_NOSIGNAL,
+                                  (struct sockaddr *)&xudp_default_dst, xudp_default_dstlen)
+                         : send(remote_fd, first_dgram, first_dgram_len, NK_MSG_NOSIGNAL);
+        if (sn < 0) {
             close(remote_fd);
             if (use_vision)
                 nk_vision_destroy(&vctx.st);
@@ -1131,8 +1364,8 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     }
 
     NK_LOGD("[%s] %s%s -> %s:%d via %s (user=%s ip=%s)", inb->tag ? inb->tag : "in",
-            is_udp ? "udp" : "tcp", use_vision ? "+vision" : "", req.host, req.port,
-            ob ? ob->tag : "direct", req.email[0] ? req.email : "-",
+            is_xudp ? "xudp" : (is_udp ? "udp" : "tcp"), use_vision ? "+vision" : "", req.host,
+            req.port, ob ? ob->tag : "direct", req.email[0] ? req.email : "-",
             vs->client_ip[0] ? vs->client_ip : "-");
 
     nk_srv_active_conn conn_node;
@@ -1148,6 +1381,8 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     dctx.remote_fd = remote_fd;
     dctx.is_udp = is_udp;
     dctx.is_xudp = is_xudp;
+    dctx.xudp_cone = xudp_cone;
+    dctx.xudp_sid = xudp_sid;
     dctx.idle_ms = cfg->idle_timeout_ms > 0 ? cfg->idle_timeout_ms : 60000;
     dctx.stop = stop;
 
@@ -1177,22 +1412,47 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
             uint8_t meta[512];
             if (vs_read_exact(io_vs, meta, mlen) != 0)
                 break;
-            if (meta[2] == 3)
+            uint8_t status = meta[2];
+            uint8_t opt = meta[3];
+            if (status == 3)
                 break;
-            if (!(meta[3] & 1))
+            size_t dlen = 0;
+            if (opt & 1) {
+                uint8_t plb[2];
+                if (vs_read_exact(io_vs, plb, 2) != 0)
+                    break;
+                dlen = ((size_t)plb[0] << 8) | plb[1];
+                if (dlen > sizeof(buf))
+                    break;
+                if (dlen && vs_read_exact(io_vs, buf, dlen) != 0)
+                    break;
+            }
+            if (status == 4 || dlen == 0)
                 continue;
-            uint8_t plb[2];
-            if (vs_read_exact(io_vs, plb, 2) != 0)
-                break;
-            size_t dlen = ((size_t)plb[0] << 8) | plb[1];
-            if (dlen == 0)
-                continue;
-            if (dlen > sizeof(buf))
-                break;
-            if (vs_read_exact(io_vs, buf, dlen) != 0)
-                break;
-            if (send(remote_fd, buf, dlen, NK_MSG_NOSIGNAL) < 0)
-                break;
+            if (xudp_cone) {
+                struct sockaddr_storage pkt_dst = xudp_default_dst;
+                socklen_t pkt_dstlen = xudp_default_dstlen;
+                if (mlen > 4 && meta[4] == 2) {
+                    char phost[256];
+                    int pport = 0;
+                    if (nk_srv_xudp_parse_addr(meta + 4, mlen - 4, phost, &pport) != 0)
+                        continue;
+                    int pblk = 0;
+                    (void)nk_srv_route_outbound(cfg, inb, 1, phost, pport, &pblk);
+                    if (pblk)
+                        continue;
+                    if (xudp_resolve_dst(xudp_fam, phost, pport, &pkt_dst, &pkt_dstlen) != 0)
+                        continue;
+                    if (xudp_check_dst_block(cfg, inb, phost, pport, &pkt_dst))
+                        continue;
+                }
+                if (sendto(remote_fd, buf, dlen, NK_MSG_NOSIGNAL,
+                           (struct sockaddr *)&pkt_dst, pkt_dstlen) < 0)
+                    continue;
+            } else {
+                if (send(remote_fd, buf, dlen, NK_MSG_NOSIGNAL) < 0)
+                    break;
+            }
             nk_srv_stats_add_traffic(cfg->stats, inb, ob, req.email, (uint64_t)dlen, 0);
         }
     } else if (is_udp) {

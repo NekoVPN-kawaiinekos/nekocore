@@ -348,6 +348,9 @@ int nk_srv_vless_auth_uuid(nk_srv_inbound *inb, const uint8_t uuid[16],
                            char email_out[128]);
 int nk_srv_vless_parse_header(nk_srv_inbound *inb, const uint8_t *buf, size_t len,
                               nk_srv_vless_req *req, size_t *consumed, char *err, size_t errlen);
+int nk_srv_xudp_parse_addr(const uint8_t *buf, size_t len, char host[256], int *port);
+size_t nk_srv_xudp_encode_reply_hdr(uint8_t out[32], uint16_t sid,
+                                    const struct sockaddr_storage *src);
 void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop);
 
