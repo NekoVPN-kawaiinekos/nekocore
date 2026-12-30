@@ -123,6 +123,8 @@ $(OUT)/test_%: tests/test_%.c $(LIB) include/nk.h src/nk_internal.h
 	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LINK_LIBS) -o $@
 
 ifeq ($(shell uname -s),Linux)
+$(OUT)/test_h2mux: private override CFLAGS += -DNK_TEST_WRAP_PTHREAD_JOIN
+$(OUT)/test_h2mux: private override LDFLAGS += -Wl,--wrap=pthread_join
 $(OUT)/test_smux: private override CFLAGS += -DNK_TEST_WRAP_PTHREAD_CREATE
 $(OUT)/test_smux: private override LDFLAGS += -Wl,--wrap=pthread_create
 endif

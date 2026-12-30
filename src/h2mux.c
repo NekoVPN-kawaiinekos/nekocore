@@ -177,6 +177,8 @@ struct nk_h2mux {
     int stopped;
     int live_conns;
     int live_readers;
+    int have_last_reader;
+    pthread_t last_reader;
     int notify[2], notified;
     pthread_t pump;
     struct pollfd *pollset;
@@ -979,11 +981,24 @@ out:
     conn_unref(drop_cur);
     conn_unref(c);
 
+    /* Retire normally without keeping idle stacks. During shutdown each
+     * reader joins its predecessor, so free() only needs one handle even
+     * when draining connections outnumber the pool slots. */
     pthread_mutex_lock(&m->lock);
+    int join_previous = m->have_last_reader;
+    pthread_t previous = m->last_reader;
+    if (m->stopped) {
+        m->last_reader = pthread_self();
+        m->have_last_reader = 1;
+    } else {
+        pthread_detach(pthread_self());
+    }
     m->live_readers--;
     if (!m->live_conns && !m->live_readers)
         pthread_cond_broadcast(&m->done_cond);
     pthread_mutex_unlock(&m->lock);
+    if (join_previous)
+        pthread_join(previous, NULL);
     return NULL;
 }
 
@@ -1147,7 +1162,6 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         conn_unref(c);
         return NULL;
     }
-    pthread_detach(th);
     return c;
 }
 
@@ -1494,6 +1508,8 @@ void nk_h2mux_free(nk_h2mux *m)
     while (m->live_conns > 0 || m->live_readers > 0 || m->dialing)
         pthread_cond_wait(&m->done_cond, &m->lock);
     pthread_mutex_unlock(&m->lock);
+    if (m->have_last_reader)
+        pthread_join(m->last_reader, NULL);
     if (m->pollset) {
         close(m->notify[0]);
         close(m->notify[1]);

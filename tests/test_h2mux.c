@@ -493,6 +493,48 @@ static void test_download_recovery(void)
     pthread_mutex_destroy(&d.lock);
 }
 
+#ifdef NK_TEST_WRAP_PTHREAD_JOIN
+static unsigned joins;
+int __real_pthread_join(pthread_t thread, void **result);
+int __wrap_pthread_join(pthread_t thread, void **result)
+{
+    int rc = __real_pthread_join(thread, result);
+    if (!rc)
+        __atomic_add_fetch(&joins, 1, __ATOMIC_RELAXED);
+    return rc;
+}
+#endif
+
+static void test_stop_joins_readers(void)
+{
+    mock_dialer d = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    nk_outbound ob = make_ob();
+    ob.xmux_max_conns = 3;
+    nk_h2mux *m = nk_h2mux_new_custom(&ob, NULL, 6, mock_dial, &d);
+    REQUIRE(m);
+    nk_h2mux_stream *streams[3];
+    char err[128];
+    for (int i = 0; i < 3; i++) {
+        streams[i] = nk_h2mux_open(m, err, sizeof(err));
+        REQUIRE(streams[i] && d.dials == i + 1);
+        expect_preface(d.peer_fds[i]);
+    }
+    /* No pump or client workers here. Every join belongs to a reader. */
+#ifdef NK_TEST_WRAP_PTHREAD_JOIN
+    __atomic_store_n(&joins, 0, __ATOMIC_RELAXED);
+#endif
+    nk_h2mux_stop(m);
+    for (int i = 0; i < 3; i++)
+        nk_h2mux_close(streams[i]);
+    nk_h2mux_free(m);
+#ifdef NK_TEST_WRAP_PTHREAD_JOIN
+    REQUIRE(__atomic_load_n(&joins, __ATOMIC_RELAXED) == 3);
+#endif
+    for (int i = 0; i < 3; i++)
+        close(d.peer_fds[i]);
+    pthread_mutex_destroy(&d.lock);
+}
+
 int main(void)
 {
     alarm(15);
@@ -501,6 +543,7 @@ int main(void)
     test_packet_up_streams();
     test_split_upload_response();
     test_download_recovery();
+    test_stop_joins_readers();
     puts("test_h2mux ok");
     return 0;
 }
