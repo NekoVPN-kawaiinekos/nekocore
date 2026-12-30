@@ -49,6 +49,14 @@ Fetch and inspect a subscription:
 ./build/mbedtls-hy2/nekocore run -c sub.json -p 0 -l 127.0.0.1:10808
 ```
 
+## Android network selection
+
+On Android 6 or later, a launcher can pass `Long.toHexString(network.getNetworkHandle())`
+in the child environment as `NEKOCORE_ANDROID_NETWORK`. The NDK executable uses
+`android_setprocnetwork` at startup for DNS and sockets. An unavailable binding
+logs a warning and leaves Android's default routing in effect. Launch a new child
+when the selected network changes. Omit the variable for normal platform routing.
+
 ## VLESS transport compatibility
 
 Use `network: "tcp"` or `"raw"` in Xray JSON, or `type=tcp` or `type=raw` in a share link.

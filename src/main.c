@@ -7,6 +7,9 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#if defined(__ANDROID__) && !defined(NK_ANDROID_MUSL)
+#include <dlfcn.h>
+#endif
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -645,6 +648,36 @@ static int cmd_probe(const char *arg)
     return rc;
 }
 
+#if defined(__ANDROID__) && !defined(NK_ANDROID_MUSL)
+/* ProcessBuilder starts a new executable, so a binding on the Java process
+ * would not follow it. Bind only this child, before DNS or socket creation.
+ * The same binary also runs on API 19-22, before the NDK added this API. */
+static void bind_android_network(void)
+{
+    const char *value = getenv("NEKOCORE_ANDROID_NETWORK");
+    if (!value || !*value)
+        return;
+    size_t n = strlen(value);
+    if (n > 16 || strspn(value, "0123456789abcdefABCDEF") != n) {
+        fprintf(stderr, "nekocore: invalid Android network handle\n");
+        return;
+    }
+    uint64_t handle = strtoull(value, NULL, 16);
+    if (!handle)
+        return;
+    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    int (*bind_network)(uint64_t) = NULL;
+    if (lib)
+        bind_network = (int (*)(uint64_t))dlsym(lib, "android_setprocnetwork");
+    if (!bind_network)
+        fprintf(stderr, "nekocore: Android network binding unavailable\n");
+    else if (bind_network(handle) != 0)
+        fprintf(stderr, "nekocore: Android network binding failed: %s\n", strerror(errno));
+    if (lib)
+        dlclose(lib);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -652,6 +685,10 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *cmd = argv[1];
+#if defined(__ANDROID__) && !defined(NK_ANDROID_MUSL)
+    if (!strcmp(cmd, "run") || !strcmp(cmd, "probe") || !strcmp(cmd, "sub") || !strcmp(cmd, "api"))
+        bind_android_network();
+#endif
     if (!strcmp(cmd, "run"))
         return cmd_run(argc - 2, argv + 2);
     if (!strcmp(cmd, "probe") && argc == 3)

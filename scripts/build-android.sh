@@ -181,7 +181,7 @@ make -C "$HERE" -j"$JOBS" "$goal" QUIC="$quic" TLS=mbedtls LTO=0 BUILD="$NK_BUIL
     TLS_CFLAGS="-I$SRC/include" \
     TLS_LIBS="-lmbedtls -lmbedx509 -lmbedcrypto" \
     CFLAGS="$FLAGS $THREAD_FLAGS" \
-    LDFLAGS="$LINK_FLAGS -L$SRC/library"
+    LDFLAGS="$LINK_FLAGS -L$SRC/library -ldl"
 
 cp "$NK_BUILD/mbedtls$suffix/$binary" "$TARGET.tmp.$$"
 "$STRIP" "$TARGET.tmp.$$"
