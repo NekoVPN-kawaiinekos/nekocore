@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifdef NK_HY2
 #include "hy2_wire.h"
+#include <inttypes.h>
 #include <nghttp3/nghttp3.h>
 #include <strings.h>
 
@@ -75,12 +76,14 @@ static void fill_ascii_pad(uint8_t *dst, size_t len)
     }
 }
 
-size_t hy2_auth_request(uint8_t buf[HY2_AUTH_CAP], const char *auth)
+size_t hy2_auth_request(uint8_t buf[HY2_AUTH_CAP], const char *auth, uint64_t rx_bps)
 {
     if (!auth || !*auth || strlen(auth) > 1024 || nk_has_ctl(auth))
         return 0;
     size_t plen = (size_t)nk_range_rand(64, 256);
     char pad[257];
+    char rx_str[32];
+    snprintf(rx_str, sizeof(rx_str), "%" PRIu64, rx_bps);
     fill_ascii_pad((uint8_t *)pad, plen);
     pad[plen] = 0;
     buf[0] = 1; /* HEADERS */
@@ -91,7 +94,7 @@ size_t hy2_auth_request(uint8_t buf[HY2_AUTH_CAP], const char *auth)
     n += literal(buf + n, ":authority", "hysteria");
     n += literal(buf + n, ":path", "/auth");
     n += literal(buf + n, "hysteria-auth", auth);
-    n += literal(buf + n, "hysteria-cc-rx", "0");
+    n += literal(buf + n, "hysteria-cc-rx", rx_str);
     n += literal(buf + n, "hysteria-padding", pad);
     put_int(buf + 1, n - 3);
     return n;
@@ -103,8 +106,25 @@ static int equal(nghttp3_rcbuf *s, const char *value)
     return v.len == strlen(value) && !strncasecmp((const char *)v.base, value, v.len);
 }
 
+static int parse_u64_buf(const uint8_t *p, size_t len, uint64_t *out)
+{
+    if (!len || len > 20)
+        return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        uint64_t d = (uint64_t)(p[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL)
+            return 0;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return 1;
+}
+
 /* Return 0 for an incomplete frame, 1 for accepted and -1 for rejection. */
-int hy2_auth_reply(const uint8_t *buf, size_t len, int *udp)
+int hy2_auth_reply(const uint8_t *buf, size_t len, int *udp, uint64_t *remote_rx, int *remote_auto)
 {
     uint64_t type, size;
     size_t off = 0;
@@ -118,6 +138,10 @@ int hy2_auth_reply(const uint8_t *buf, size_t len, int *udp)
     nghttp3_qpack_stream_context *s = NULL;
     int rc = -1, status = 0;
     *udp = 0;
+    if (remote_rx)
+        *remote_rx = 0;
+    if (remote_auto)
+        *remote_auto = 0;
     if (nghttp3_qpack_decoder_new(&dec, 0, 0, nghttp3_mem_default()) ||
         nghttp3_qpack_stream_context_new(&s, 0, nghttp3_mem_default()))
         goto out;
@@ -133,8 +157,25 @@ int hy2_auth_reply(const uint8_t *buf, size_t len, int *udp)
         if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
             if (equal(nv.name, ":status"))
                 status = !status && equal(nv.value, "233") ? 1 : -1;
-            if (equal(nv.name, "hysteria-udp"))
+            else if (equal(nv.name, "hysteria-udp"))
                 *udp = equal(nv.value, "true") || equal(nv.value, "1");
+            else if (equal(nv.name, "hysteria-cc-rx")) {
+                if (equal(nv.value, "auto")) {
+                    if (remote_auto)
+                        *remote_auto = 1;
+                    if (remote_rx)
+                        *remote_rx = 0;
+                } else {
+                    nghttp3_vec v = nghttp3_rcbuf_get_buf(nv.value);
+                    uint64_t rx = 0;
+                    if (parse_u64_buf(v.base, v.len, &rx)) {
+                        if (remote_rx)
+                            *remote_rx = rx;
+                        if (remote_auto)
+                            *remote_auto = 0;
+                    }
+                }
+            }
             nghttp3_rcbuf_decref(nv.name);
             nghttp3_rcbuf_decref(nv.value);
         }

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
+#include "hy2_brutal.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -385,9 +386,8 @@ static int cmd_run(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--quic-cc") && i + 1 < argc) {
             quic_cc = argv[++i];
-            if (strcasecmp(quic_cc, "bbr") && strcasecmp(quic_cc, "bbr2") &&
-                strcasecmp(quic_cc, "cubic") && strcasecmp(quic_cc, "reno")) {
-                fprintf(stderr, "nekocore: invalid --quic-cc (expected bbr, cubic, or reno)\n");
+            if (!nk_quic_cc_valid(quic_cc)) {
+                fprintf(stderr, "nekocore: invalid --quic-cc (expected bbr, cubic, reno, brutal, or force-brutal)\n");
                 return 1;
             }
         }

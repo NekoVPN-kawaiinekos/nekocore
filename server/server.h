@@ -126,6 +126,10 @@ typedef struct {
 
     /* Hysteria 2 settings */
     char *hy2_congestion;
+    uint64_t hy2_up_bps;
+    uint64_t hy2_down_bps;
+    int hy2_brutal_no_loss_comp;
+    int hy2_ignore_client_bw;
     nk_udp_mask_spec *udp_masks;
     size_t nudp_masks;
 

@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
+#include "hy2_brutal.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <strings.h>
 
 /* ------------------------------------------------------------------ */
@@ -1088,6 +1090,41 @@ static int parse_hop_interval_json(const nk_json *v)
     return -1;
 }
 
+static int parse_hy2_bw_json(const nk_json *v, int is_mbps_num, uint64_t *out)
+{
+    if (!v || v->type == NK_JSON_NULL)
+        return 0;
+    if (v->type == NK_JSON_STRING)
+        return nk_hy2_parse_bandwidth(nk_json_string(v, NULL), out);
+    if (v->type == NK_JSON_NUMBER) {
+        double n = v->u.number;
+        if (!isfinite(n) || n < 0.0)
+            return -1;
+        if (n == 0.0) {
+            *out = 0;
+            return 0;
+        }
+        double bytes_f = is_mbps_num ? (n * 1e6) / 8.0 : n / 8.0;
+        if (!isfinite(bytes_f) || bytes_f < (double)NK_HY2_BRUTAL_MIN_BPS ||
+            bytes_f > (double)NK_HY2_BRUTAL_MAX_BPS)
+            return -1;
+        *out = (uint64_t)bytes_f;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_hy2_mbps_str(const char *s, uint64_t *out)
+{
+    if (!s || !*s)
+        return 0;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%s mbps", s);
+    if (n <= 0 || (size_t)n >= sizeof(buf))
+        return -1;
+    return nk_hy2_parse_bandwidth(buf, out);
+}
+
 static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
 {
     const nk_json *settings = nk_json_get(o, "settings");
@@ -1183,8 +1220,56 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
     {
         const nk_json *qp = nk_json_get(nk_json_get(ss, "finalmask"), "quicParams");
         const char *qcc = jstr(qp, "congestion");
-        if (qcc && nk_tcp_cc_valid(qcc))
+        if (qcc && *qcc) {
+            if (!nk_quic_cc_valid(qcc))
+                return -1;
             ob->hy2_congestion = nk_arena_strdup(a, qcc);
+        }
+        if (parse_hy2_bw_json(nk_json_get(qp, "brutalUp"), 0, &ob->hy2_up_bps) != 0)
+            return -1;
+        if (parse_hy2_bw_json(nk_json_get(qp, "brutalDown"), 0, &ob->hy2_down_bps) != 0)
+            return -1;
+        if (nk_json_bool(nk_json_get(qp, "brutalDisableLossCompensation"), 0))
+            ob->hy2_brutal_no_loss_comp = 1;
+        if (!ob->hy2_up_bps) {
+            const nk_json *v = nk_json_get(hs, "up");
+            if (!v)
+                v = nk_json_get(settings, "up");
+            if (v && parse_hy2_bw_json(v, 0, &ob->hy2_up_bps) != 0)
+                return -1;
+        }
+        if (!ob->hy2_up_bps) {
+            const nk_json *v = nk_json_get(hs, "up_mbps");
+            if (!v)
+                v = nk_json_get(hs, "upMbps");
+            if (!v)
+                v = nk_json_get(settings, "up_mbps");
+            if (!v)
+                v = nk_json_get(settings, "upMbps");
+            if (v && parse_hy2_bw_json(v, 1, &ob->hy2_up_bps) != 0)
+                return -1;
+        }
+        if (!ob->hy2_down_bps) {
+            const nk_json *v = nk_json_get(hs, "down");
+            if (!v)
+                v = nk_json_get(settings, "down");
+            if (v && parse_hy2_bw_json(v, 0, &ob->hy2_down_bps) != 0)
+                return -1;
+        }
+        if (!ob->hy2_down_bps) {
+            const nk_json *v = nk_json_get(hs, "down_mbps");
+            if (!v)
+                v = nk_json_get(hs, "downMbps");
+            if (!v)
+                v = nk_json_get(settings, "down_mbps");
+            if (!v)
+                v = nk_json_get(settings, "downMbps");
+            if (v && parse_hy2_bw_json(v, 1, &ob->hy2_down_bps) != 0)
+                return -1;
+        }
+        if (ob->hy2_congestion && !strcasecmp(ob->hy2_congestion, "force-brutal") &&
+            ob->hy2_up_bps == 0)
+            return -1;
     }
     {
         const nk_json *so = nk_json_get(ss, "sockopt");
@@ -1646,8 +1731,34 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         ob->auth = nk_uri_userinfo(a, u.userinfo);
         ob->sni = query_get(a, u.query, "sni");
         char *qcc = query_get(a, u.query, "congestion");
-        if (qcc && nk_tcp_cc_valid(qcc))
+        if (qcc && *qcc) {
+            if (!nk_quic_cc_valid(qcc))
+                return -1;
             ob->hy2_congestion = qcc;
+        }
+        const char *up_q = query_get(a, u.query, "up");
+        if (up_q && *up_q && nk_hy2_parse_bandwidth(up_q, &ob->hy2_up_bps) != 0)
+            return -1;
+        if (!ob->hy2_up_bps) {
+            const char *um = query_get(a, u.query, "upmbps");
+            if (!um)
+                um = query_get(a, u.query, "up_mbps");
+            if (um && *um && parse_hy2_mbps_str(um, &ob->hy2_up_bps) != 0)
+                return -1;
+        }
+        const char *dn_q = query_get(a, u.query, "down");
+        if (dn_q && *dn_q && nk_hy2_parse_bandwidth(dn_q, &ob->hy2_down_bps) != 0)
+            return -1;
+        if (!ob->hy2_down_bps) {
+            const char *dm = query_get(a, u.query, "downmbps");
+            if (!dm)
+                dm = query_get(a, u.query, "down_mbps");
+            if (dm && *dm && parse_hy2_mbps_str(dm, &ob->hy2_down_bps) != 0)
+                return -1;
+        }
+        if (ob->hy2_congestion && !strcasecmp(ob->hy2_congestion, "force-brutal") &&
+            ob->hy2_up_bps == 0)
+            return -1;
         char *mport = query_get(a, u.query, "mport");
         if (mport && *mport) {
             if (parse_port_ranges_str(ob, a, mport) != 0)

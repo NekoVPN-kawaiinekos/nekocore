@@ -509,6 +509,9 @@ struct nk_outbound {
     int tcp_window_clamp; /* streamSettings.sockopt.tcpWindowClamp */
     char *tcp_cc; /* streamSettings.sockopt.tcpCongestion */
     char *hy2_congestion; /* streamSettings.finalmask.quicParams.congestion */
+    uint64_t hy2_up_bps; /* Hysteria 2 Brutal upload bandwidth in bytes/sec */
+    uint64_t hy2_down_bps; /* Hysteria 2 Brutal download bandwidth in bytes/sec */
+    int hy2_brutal_no_loss_comp; /* brutalDisableLossCompensation */
     nk_port_range *hy2_ports; /* Hysteria 2 port hopping ranges (mport / ports) */
     size_t nhy2_ports;
     int hy2_hop_interval_s; /* seconds between port hops (0 = default 30s) */

@@ -163,26 +163,45 @@ int main(void)
     char password[1026];
     memset(password, 'a', sizeof(password));
     password[1025] = 0;
-    CHECK(!hy2_auth_request(request, password));
+    CHECK(!hy2_auth_request(request, password, 0));
     password[1024] = 0;
-    size_t written = hy2_auth_request(request, password);
+    size_t written = hy2_auth_request(request, password, 12500000ULL);
     CHECK(written > 1024 && written < sizeof(request));
     uint8_t reply[] = {1, 15, 0, 0, 0x27, 0, ':','s','t','a','t','u','s', 3, '2','3','3'};
-    int udp;
+    int udp, remote_auto = 0;
+    uint64_t remote_rx = 0;
     for (size_t i = 0; i < sizeof(reply); ++i)
-        CHECK(!hy2_auth_reply(reply, i, &udp));
-    CHECK(hy2_auth_reply(reply, sizeof(reply), &udp) == 1 && !udp);
+        CHECK(!hy2_auth_reply(reply, i, &udp, &remote_rx, &remote_auto));
+    CHECK(hy2_auth_reply(reply, sizeof(reply), &udp, &remote_rx, &remote_auto) == 1 && !udp &&
+          remote_rx == 0 && !remote_auto);
     reply[16] = '4';
-    CHECK(hy2_auth_reply(reply, sizeof(reply), &udp) < 0);
+    CHECK(hy2_auth_reply(reply, sizeof(reply), &udp, &remote_rx, &remote_auto) < 0);
+    /* Verify hysteria-cc-rx decimal and "auto" reply parsing */
+    uint8_t reply_rx[] = {
+        1, 39, 0, 0,
+        0x27, 0, ':','s','t','a','t','u','s', 3, '2','3','3',
+        0x37, 7, 'h','y','s','t','e','r','i','a','-','c','c','-','r','x', 7, '2','5','0','0','0','0','0'
+    };
+    CHECK(hy2_auth_reply(reply_rx, sizeof(reply_rx), &udp, &remote_rx, &remote_auto) == 1 &&
+          remote_rx == 2500000ULL && !remote_auto);
+    uint8_t reply_auto[] = {
+        1, 36, 0, 0,
+        0x27, 0, ':','s','t','a','t','u','s', 3, '2','3','3',
+        0x37, 7, 'h','y','s','t','e','r','i','a','-','c','c','-','r','x', 4, 'a','u','t','o'
+    };
+    CHECK(hy2_auth_reply(reply_auto, sizeof(reply_auto), &udp, &remote_rx, &remote_auto) == 1 &&
+          remote_rx == 0 && remote_auto == 1);
 #endif
     const char *hy2 =
-        "hy2://p+ass%3Aword@[::1]:8443/?sni=host.test#Test\n"
-        "hysteria2://test@localhost\n"
+        "hy2://p+ass%3Aword@[::1]:8443/?sni=host.test&up=50mbps&down=100mbps&congestion=brutal#Test\n"
+        "hysteria2://test@localhost?upmbps=20&downmbps=40&congestion=force-brutal\n"
         "hy2://bad%00pass@localhost\n"
         "hy2://bad@localhost:443,444\n"
         "hy2://bad@localhost?obfs=salamander\n"
         "hy2://bad@localhost?pinSHA256=invalid\n"
-        "hy2://bad@localhost?insecure=1\n";
+        "hy2://bad@localhost?insecure=1\n"
+        "hy2://bad@localhost?congestion=force-brutal\n"
+        "hy2://bad@localhost?up=100kbps\n";
     lcfg = nk_config_load_string(hy2, strlen(hy2), &err);
     CHECK(lcfg != NULL);
     if (lcfg) {
@@ -193,13 +212,41 @@ int main(void)
             CHECK(out->network == NK_NET_HY2 && out->security == NK_SEC_TLS);
             CHECK(!strcmp(out->auth, "p+ass:word") && !strcmp(out->sni, "host.test"));
             CHECK(!strcmp(out->addr, "::1") && out->port == 8443);
+            CHECK(out->hy2_up_bps == 6250000ULL && out->hy2_down_bps == 12500000ULL);
+            CHECK(out->hy2_congestion && !strcmp(out->hy2_congestion, "brutal"));
             CHECK(out[1].port == 443);
+            CHECK(out[1].hy2_up_bps == 2500000ULL && out[1].hy2_down_bps == 5000000ULL);
+            CHECK(out[1].hy2_congestion && !strcmp(out[1].hy2_congestion, "force-brutal"));
         }
 #else
         CHECK(nk_config_outbound_count(lcfg, 0) == 0);
 #endif
         nk_config_free(lcfg);
     }
+
+    const char *hy2_json =
+        "{\"outbounds\":[{\"tag\":\"hy2-brutal\",\"protocol\":\"hysteria\","
+        "\"settings\":{\"address\":\"1.2.3.4\",\"port\":443,\"version\":2},"
+        "\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\","
+        "\"hysteriaSettings\":{\"version\":2,\"auth\":\"secret\"},"
+        "\"finalmask\":{\"quicParams\":{\"congestion\":\"brutal\",\"brutalUp\":\"40 mbps\","
+        "\"brutalDown\":\"80 mbps\",\"brutalDisableLossCompensation\":true}},"
+        "\"tlsSettings\":{\"serverName\":\"hy2.example.com\"}}}]}";
+    lcfg = nk_config_load_string(hy2_json, strlen(hy2_json), &err);
+#ifdef NK_HY2
+    CHECK(lcfg != NULL);
+    if (lcfg) {
+        CHECK(nk_config_outbound_count(lcfg, 0) == 1);
+        nk_outbound *out = lcfg->profiles[0].outbounds;
+        CHECK(out->hy2_up_bps == 5000000ULL && out->hy2_down_bps == 10000000ULL);
+        CHECK(out->hy2_brutal_no_loss_comp == 1);
+        CHECK(out->hy2_congestion && !strcmp(out->hy2_congestion, "brutal"));
+        nk_config_free(lcfg);
+    }
+#else
+    if (lcfg)
+        nk_config_free(lcfg);
+#endif
 
     char host[256];
     int port;

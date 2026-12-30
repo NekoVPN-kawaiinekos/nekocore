@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "server.h"
+#include "hy2_brutal.h"
 
 #include <errno.h>
+#include <math.h>
 #include <strings.h>
 
 /* Parses Xray-compatible server JSON (inbounds, outbounds, routing) into nk_srv_cfg. */
@@ -15,6 +17,30 @@ static char *jstr_dup(nk_arena *a, const nk_json *obj, const char *key)
 {
     const char *s = jstr(obj, key);
     return s && *s ? nk_arena_strdup(a, s) : NULL;
+}
+
+static int parse_srv_hy2_bw_json(const nk_json *v, int is_mbps_num, uint64_t *out)
+{
+    if (!v || v->type == NK_JSON_NULL)
+        return 0;
+    if (v->type == NK_JSON_STRING)
+        return nk_hy2_parse_bandwidth(nk_json_string(v, NULL), out);
+    if (v->type == NK_JSON_NUMBER) {
+        double n = v->u.number;
+        if (!isfinite(n) || n < 0.0)
+            return -1;
+        if (n == 0.0) {
+            *out = 0;
+            return 0;
+        }
+        double bytes_f = is_mbps_num ? (n * 1e6) / 8.0 : n / 8.0;
+        if (!isfinite(bytes_f) || bytes_f < (double)NK_HY2_BRUTAL_MIN_BPS ||
+            bytes_f > (double)NK_HY2_BRUTAL_MAX_BPS)
+            return -1;
+        *out = (uint64_t)bytes_f;
+        return 0;
+    }
+    return -1;
 }
 
 static int parse_hex_shortid(const char *h, nk_srv_shortid *out)
@@ -300,7 +326,83 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
             return -1;
         }
         const nk_json *qp = nk_json_get(fm, "quicParams");
-        inb->hy2_congestion = jstr_dup(a, qp, "congestion");
+        const char *qcc = jstr(qp, "congestion");
+        if (qcc && *qcc) {
+            if (!nk_quic_cc_valid(qcc)) {
+                nk_err_set(err, "inbound '%s': invalid quicParams.congestion '%s'",
+                           inb->tag, qcc);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+            inb->hy2_congestion = nk_arena_strdup(a, qcc);
+        }
+        if (parse_srv_hy2_bw_json(nk_json_get(qp, "brutalUp"), 0, &inb->hy2_up_bps) != 0 ||
+            parse_srv_hy2_bw_json(nk_json_get(qp, "brutalDown"), 0, &inb->hy2_down_bps) != 0) {
+            nk_err_set(err, "inbound '%s': invalid quicParams brutalUp/brutalDown", inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
+        if (nk_json_bool(nk_json_get(qp, "brutalDisableLossCompensation"), 0))
+            inb->hy2_brutal_no_loss_comp = 1;
+        if (!inb->hy2_up_bps) {
+            const nk_json *v = nk_json_get(hs, "up");
+            if (!v)
+                v = nk_json_get(settings, "up");
+            if (v && parse_srv_hy2_bw_json(v, 0, &inb->hy2_up_bps) != 0) {
+                nk_err_set(err, "inbound '%s': invalid hysteria up bandwidth", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+        }
+        if (!inb->hy2_up_bps) {
+            const nk_json *v = nk_json_get(hs, "up_mbps");
+            if (!v)
+                v = nk_json_get(hs, "upMbps");
+            if (!v)
+                v = nk_json_get(settings, "up_mbps");
+            if (!v)
+                v = nk_json_get(settings, "upMbps");
+            if (v && parse_srv_hy2_bw_json(v, 1, &inb->hy2_up_bps) != 0) {
+                nk_err_set(err, "inbound '%s': invalid hysteria up_mbps", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+        }
+        if (!inb->hy2_down_bps) {
+            const nk_json *v = nk_json_get(hs, "down");
+            if (!v)
+                v = nk_json_get(settings, "down");
+            if (v && parse_srv_hy2_bw_json(v, 0, &inb->hy2_down_bps) != 0) {
+                nk_err_set(err, "inbound '%s': invalid hysteria down bandwidth", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+        }
+        if (!inb->hy2_down_bps) {
+            const nk_json *v = nk_json_get(hs, "down_mbps");
+            if (!v)
+                v = nk_json_get(hs, "downMbps");
+            if (!v)
+                v = nk_json_get(settings, "down_mbps");
+            if (!v)
+                v = nk_json_get(settings, "downMbps");
+            if (v && parse_srv_hy2_bw_json(v, 1, &inb->hy2_down_bps) != 0) {
+                nk_err_set(err, "inbound '%s': invalid hysteria down_mbps", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+        }
+        if (nk_json_bool(nk_json_get(hs, "ignoreClientBandwidth"), 0) ||
+            nk_json_bool(nk_json_get(hs, "ignore_client_bandwidth"), 0) ||
+            nk_json_bool(nk_json_get(settings, "ignoreClientBandwidth"), 0) ||
+            nk_json_bool(nk_json_get(settings, "ignore_client_bandwidth"), 0))
+            inb->hy2_ignore_client_bw = 1;
+        if (inb->hy2_congestion && !strcasecmp(inb->hy2_congestion, "force-brutal") &&
+            inb->hy2_up_bps == 0) {
+            nk_err_set(err, "inbound '%s': force-brutal requires brutalUp / up_mbps", inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
         inb->security = NK_SEC_TLS;
         return 0;
     }

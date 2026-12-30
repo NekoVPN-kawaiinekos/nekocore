@@ -2,6 +2,7 @@
 #ifdef NK_HY2
 /* A single owner for all ngtcp2 state. Listener and TUN workers pass one
  * end of a socket pair to this thread and keep their usual blocking API. */
+#include "hy2_brutal.h"
 #include "hy2_tls.h"
 #include "hy2_wire.h"
 #include <picotls/mbedtls.h>
@@ -89,11 +90,13 @@ typedef struct {
     unsigned cursor;
     int more_io;
     int gro;
+    int brutal_active;
 } session;
 
 struct nk_hy2 {
     const nk_outbound *ob;
     const char *ca_file;
+    const char *cc_name;
     nk_udpmask *mask;
     size_t rx_window;
     size_t tx_window;
@@ -185,7 +188,9 @@ static int receive_stream(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_
         if (len)
             memcpy(s->response + s->resp_len, data, len);
         s->resp_len += len;
-        int rc = hy2_auth_reply(s->response, s->resp_len, &s->udp);
+        uint64_t remote_rx = 0;
+        int remote_auto = 0;
+        int rc = hy2_auth_reply(s->response, s->resp_len, &s->udp, &remote_rx, &remote_auto);
         if (rc < 0 || (!rc && fin)) {
             NK_LOGW("hy2: authentication rejected");
             return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -193,6 +198,15 @@ static int receive_stream(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_
         if (rc > 0) {
             s->udp &= ngtcp2_conn_get_remote_transport_params2(conn)->max_datagram_frame_size
                       >= DGRAM_SIZE + 3;
+            uint64_t brutal_tx = nk_hy2_negotiate_brutal_tx(
+                c->cc_name, c->ob->hy2_up_bps, remote_rx, remote_auto, 0, 0);
+            if (brutal_tx > 0 &&
+                nk_hy2_brutal_attach(conn, brutal_tx, c->ob->hy2_brutal_no_loss_comp) == 0) {
+                s->brutal_active = 1;
+                NK_LOGI("hy2: brutal CC active tx=%llu B/s (peer_rx=%llu B/s%s)",
+                        (unsigned long long)brutal_tx, (unsigned long long)remote_rx,
+                        c->ob->hy2_brutal_no_loss_comp ? ", no-loss-comp" : "");
+            }
             s->state = READY;
             NK_LOGD("hy2: authenticated, UDP %s", s->udp ? "enabled" : "disabled");
         }
@@ -702,7 +716,7 @@ static int prepare_streams(nk_hy2 *c)
             ngtcp2_conn_open_uni_stream(s->conn, &control, NULL) || control != 2 ||
             ngtcp2_conn_open_bidi_stream(s->conn, &auth, NULL) || auth != 0)
             return -1;
-        s->req_len = hy2_auth_request(s->request, c->ob->auth);
+        s->req_len = hy2_auth_request(s->request, c->ob->auth, c->ob->hy2_down_bps);
         if (!s->req_len)
             return -1;
         s->state = AUTH;
@@ -872,6 +886,8 @@ static int transmit(nk_hy2 *c)
     size_t limit = QUIC_MAX_PKT > mask_oh ? QUIC_MAX_PKT - mask_oh : QUIC_TX_MTU;
     if (max_pkt > limit || !max_pkt)
         max_pkt = QUIC_TX_MTU > mask_oh + 1200 ? QUIC_TX_MTU - mask_oh : 1200;
+    size_t quantum = ngtcp2_conn_get_send_quantum2(c->s.conn);
+    size_t burst_bytes = 0;
     struct iovec vec[BATCH_MAX];
     unsigned count = 0, sent = 0;
     for (; sent < c->budget; ++sent) {
@@ -884,6 +900,7 @@ static int transmit(nk_hy2 *c)
         }
         if (!n)
             break;
+        burst_bytes += (size_t)n;
         if (c->mask) {
             n = nk_udpmask_encode(c->mask, pkt, (size_t)n, wire, WIRE_SIZE);
             if (n <= 0)
@@ -895,12 +912,16 @@ static int transmit(nk_hy2 *c)
                 return -1;
             count = 0;
         }
+        if (c->s.brutal_active && burst_bytes >= quantum) {
+            ++sent;
+            break;
+        }
     }
     if (count && flush_packets(c, vec, count))
         return -1;
-    if (sent == c->budget)
-        c->s.more_io = 1;
     ngtcp2_conn_update_pkt_tx_time(c->s.conn, ts);
+    if (sent == c->budget && ngtcp2_conn_get_expiry2(c->s.conn) <= ts)
+        c->s.more_io = 1;
     return 0;
 }
 
@@ -990,8 +1011,10 @@ static int tick(nk_hy2 *c)
     p[2].fd = s->prev_fd;
     p[2].events = s->prev_fd >= 0 ? POLLIN : 0;
     int wait = -1;
+    uint64_t wait_ns = UINT64_MAX;
     if (s->more_io) {
         wait = 0;
+        wait_ns = 0;
         s->more_io = 0;
     } else if (s->conn) {
         uint64_t ts = now(), due = ngtcp2_conn_get_expiry2(s->conn);
@@ -1001,8 +1024,19 @@ static int tick(nk_hy2 *c)
             due = s->next_hop_ns;
         if (s->prev_fd >= 0 && s->prev_fd_deadline && s->prev_fd_deadline < due)
             due = s->prev_fd_deadline;
-        wait = due <= ts ? 0 : due - ts > NGTCP2_SECONDS ? 1000 :
-               (int)((due - ts + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS);
+        if (due <= ts) {
+            wait = 0;
+            wait_ns = 0;
+        } else {
+            uint64_t diff = due - ts;
+            if (diff > NGTCP2_SECONDS) {
+                wait = 1000;
+                wait_ns = NGTCP2_SECONDS;
+            } else {
+                wait_ns = diff;
+                wait = (int)((diff + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS);
+            }
+        }
     }
     for (unsigned i = 0; i < c->max_flows; ++i) {
         flow *f = &c->slots[i];
@@ -1014,7 +1048,21 @@ static int tick(nk_hy2 *c)
         if (f->tcp && f->tcp->ready && f->tcp->rx_len)
             p[i + 3].events |= POLLOUT;
     }
-    if (poll(p, c->max_flows + 3, wait) < 0)
+    int pr;
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
+    if (s->brutal_active && wait_ns > 0 && wait_ns < 5ULL * NGTCP2_MILLISECONDS) {
+        struct timespec pts = {
+            .tv_sec = (time_t)(wait_ns / NGTCP2_SECONDS),
+            .tv_nsec = (long)(wait_ns % NGTCP2_SECONDS),
+        };
+        pr = ppoll(p, c->max_flows + 3, &pts, NULL);
+    } else
+#endif
+    {
+        (void)wait_ns;
+        pr = poll(p, c->max_flows + 3, wait);
+    }
+    if (pr < 0)
         return errno == EINTR ? 0 : -1;
     if (p[0].revents) {
         request req;
@@ -1097,7 +1145,8 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns,
         return NULL;
     c->ob = ob;
     c->ca_file = ca_file;
-    c->cc_algo = parse_hy2_cc((cc_override && *cc_override) ? cc_override : ob->hy2_congestion);
+    c->cc_name = (cc_override && *cc_override) ? cc_override : ob->hy2_congestion;
+    c->cc_algo = parse_hy2_cc(c->cc_name);
     if (ob->nudp_masks > 0) {
         c->mask = nk_udpmask_new(ob->udp_masks, ob->nudp_masks);
         if (!c->mask) {

@@ -245,8 +245,8 @@ static void test_hy2_auth_and_config(void)
         "    \"streamSettings\": {"
         "      \"network\": \"hysteria\","
         "      \"security\": \"tls\","
-        "      \"hysteriaSettings\": {\"version\": 2, \"obfs\": {\"type\": \"salamander\", \"salamander\": {\"password\": \"sal-secret\"}}},"
-        "      \"finalmask\": {\"quicParams\": {\"congestion\": \"bbr\"}, \"udp\": [{\"type\": \"header-dtls\"}, {\"type\": \"noise\"}]},"
+        "      \"hysteriaSettings\": {\"version\": 2, \"ignoreClientBandwidth\": true, \"obfs\": {\"type\": \"salamander\", \"salamander\": {\"password\": \"sal-secret\"}}},"
+        "      \"finalmask\": {\"quicParams\": {\"congestion\": \"brutal\", \"brutalUp\": \"80 mbps\", \"brutalDown\": \"40 mbps\", \"brutalDisableLossCompensation\": true}, \"udp\": [{\"type\": \"header-dtls\"}, {\"type\": \"noise\"}]},"
         "      \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"c.pem\", \"keyFile\": \"k.pem\"}]}"
         "    }"
         "  }]"
@@ -258,6 +258,11 @@ static void test_hy2_auth_and_config(void)
     assert(cfg->ninbounds == 1);
     assert(cfg->inbounds[0].protocol == NK_SRV_PROTO_HY2);
     assert(cfg->inbounds[0].port == 443);
+    assert(cfg->inbounds[0].hy2_congestion != NULL && strcmp(cfg->inbounds[0].hy2_congestion, "brutal") == 0);
+    assert(cfg->inbounds[0].hy2_up_bps == 10000000ULL);
+    assert(cfg->inbounds[0].hy2_down_bps == 5000000ULL);
+    assert(cfg->inbounds[0].hy2_brutal_no_loss_comp == 1);
+    assert(cfg->inbounds[0].hy2_ignore_client_bw == 1);
     assert(cfg->inbounds[0].nudp_masks == 3);
     assert(cfg->inbounds[0].udp_masks[0].type == NK_UDP_MASK_SALAMANDER);
     assert(strcmp(cfg->inbounds[0].udp_masks[0].password, "sal-secret") == 0);
@@ -266,6 +271,16 @@ static void test_hy2_auth_and_config(void)
     assert(nk_srv_hy2_auth(&cfg->inbounds[0], "p1", email) == 1);
     assert(strcmp(email, "u1") == 0);
     nk_srv_config_free(cfg);
+
+    /* force-brutal without brutalUp must be rejected */
+    static const char hy2_bad_json[] =
+        "{\"inbounds\": [{\"tag\": \"bad\", \"listen\": \"0.0.0.0\", \"port\": 443, \"protocol\": \"hysteria\","
+        "\"settings\": {\"version\": 2, \"clients\": [{\"auth\": \"p1\"}]},"
+        "\"streamSettings\": {\"network\": \"hysteria\", \"security\": \"tls\","
+        "\"finalmask\": {\"quicParams\": {\"congestion\": \"force-brutal\"}},"
+        "\"tlsSettings\": {\"certificateFile\": \"c.pem\", \"keyFile\": \"k.pem\"}}}]}";
+    nk_srv_cfg *bad_cfg = nk_srv_config_parse(hy2_bad_json, sizeof(hy2_bad_json) - 1, NULL, NULL, &err);
+    assert(bad_cfg == NULL);
 #endif
 
     printf("  hysteria2 auth + config parse: OK\n");

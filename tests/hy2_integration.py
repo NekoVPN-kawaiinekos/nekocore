@@ -165,6 +165,7 @@ def run(binary, path, server_bin=None):
 
         if server_bin:
             run_salamander_and_hopping(binary, path, server_bin, tcp, udp)
+            run_brutal_pacing(binary, path, server_bin, tcp, udp)
 
 
 class MultiPortUdpRelay:
@@ -300,6 +301,91 @@ def run_salamander_and_hopping(binary, path, server_bin, tcp, udp):
             print("hy2 salamander wrong-password rejected ok", flush=True)
         finally:
             relay.close()
+
+
+def paced_echo(proc, http, dest_port, nbytes):
+    payload = os.urandom(nbytes)
+    t0 = time.monotonic()
+    with connect(proc, http) as sock:
+        sock.settimeout(15)
+        sock.sendall(f"CONNECT {LOCAL}:{dest_port} HTTP/1.1\r\n\r\n".encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(256)
+            assert chunk
+            buf += chunk
+        assert buf.startswith(b"HTTP/1.1 200 ")
+        extra = buf.split(b"\r\n\r\n", 1)[1]
+        def writer():
+            sock.sendall(payload)
+            sock.shutdown(socket.SHUT_WR)
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        got = bytearray(extra)
+        while len(got) < len(payload):
+            chunk = sock.recv(16384)
+            if not chunk:
+                break
+            got.extend(chunk)
+        t.join(timeout=10)
+        assert bytes(got) == payload, f"echo mismatch: {len(got)} vs {len(payload)}"
+    return time.monotonic() - t0
+
+
+def run_brutal_pacing(binary, path, server_bin, tcp, udp):
+    addr = (LOCAL, 0)
+    with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket() as b, socket.socket() as d:
+        for sock in (a, b, d):
+            sock.bind(addr)
+        port, http, socks = (sock.getsockname()[1] for sock in (a, b, d))
+    password = "brutal+test:pw"
+    # Cap both directions to 4 Mbps (500 KB/s) on the server via Hysteria-CC-RX
+    # negotiation while client asks for 20 Mbps; negotiated rate must be 4 Mbps.
+    server = {"inbounds": [
+        {"protocol": "hysteria", "listen": LOCAL, "port": port,
+         "settings": {"clients": [{"auth": password}]},
+         "streamSettings": {
+             "network": "hysteria", "security": "tls",
+             "finalmask": {"quicParams": {
+                 "congestion": "brutal",
+                 "brutalUp": "4 mbps",
+                 "brutalDown": "4 mbps",
+             }},
+             "tlsSettings": {"certificateFile": "test.pem", "keyFile": "test.key"}}}],
+        "outbounds": [{"protocol": "freedom"}]}
+    (path / "server-brutal.json").write_text(json.dumps(server))
+
+    with process([server_bin, "run", "-c", "server-brutal.json", "-v"], path) as peer:
+        wait_udp(peer, port)
+        client = {
+            "inbounds": [
+                {"listen": LOCAL, "port": http, "protocol": "http"},
+                {"listen": LOCAL, "port": socks, "protocol": "socks", "settings": {"udp": True}}],
+            "outbounds": [{"protocol": "hysteria",
+                           "settings": {"address": LOCAL, "port": port, "version": 2},
+                           "streamSettings": {
+                               "network": "hysteria", "security": "tls",
+                               "hysteriaSettings": {"version": 2, "auth": password},
+                               "finalmask": {"quicParams": {
+                                   "congestion": "brutal",
+                                   "brutalUp": "20 mbps",
+                                   "brutalDown": "20 mbps",
+                               }},
+                               "tlsSettings": {"serverName": "localhost"}}}]}
+        (path / "client-brutal.json").write_text(json.dumps(client))
+        with process([binary, "run", "-c", "client-brutal.json", "--ca", "test.pem", "-v"], path) as proc:
+            udp_transfer(proc, socks, udp.server_address[1])
+            # 750 KB echoed at 500 KB/s (4 Mbps) should take ~1.5s (definitely >= 1.0s and < 6.0s).
+            dt = paced_echo(proc, http, tcp.server_address[1], 750 * 1024)
+            rate_mbps = (750 * 1024 * 8.0) / (dt * 1e6)
+            assert dt >= 0.95, f"brutal pacing did not throttle: 750KB took only {dt:.3f}s ({rate_mbps:.1f} Mbps)"
+            assert dt <= 6.0, f"brutal pacing stalled: 750KB took {dt:.3f}s ({rate_mbps:.1f} Mbps)"
+            print(f"hy2 brutal pacing ok (750 KiB echo in {dt:.2f}s, ~{rate_mbps:.2f} Mbps vs 4 Mbps cap)", flush=True)
+
+        # Client --quic-cc bbr override must bypass Brutal pacing and run at full loopback speed.
+        with process([binary, "run", "-c", "client-brutal.json", "--ca", "test.pem", "--quic-cc", "bbr"], path) as proc:
+            transfer(proc, http, tcp.server_address[1])
+            print("hy2 --quic-cc bbr fallback ok", flush=True)
 
 
 if __name__ == "__main__":

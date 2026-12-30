@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "server.h"
+#include "hy2_brutal.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -208,7 +210,7 @@ static void fill_ascii_pad(uint8_t *dst, size_t len)
     }
 }
 
-static size_t build_h3_auth_ok(uint8_t *buf, size_t cap)
+static size_t build_h3_auth_ok(uint8_t *buf, size_t cap, uint64_t rx_bps, int send_auto)
 {
     if (cap < 512)
         return 0;
@@ -217,13 +219,19 @@ static size_t build_h3_auth_ok(uint8_t *buf, size_t cap)
     fill_ascii_pad((uint8_t *)pad, plen);
     pad[plen] = '\0';
 
+    char rx_str[32];
+    if (send_auto)
+        snprintf(rx_str, sizeof(rx_str), "auto");
+    else
+        snprintf(rx_str, sizeof(rx_str), "%" PRIu64, rx_bps);
+
     uint8_t block[512];
     block[0] = 0; /* Required Insert Count */
     block[1] = 0; /* Delta Base */
     size_t blen = 2;
     blen += qpack_literal(block + blen, ":status", "233");
     blen += qpack_literal(block + blen, "hysteria-udp", "true");
-    blen += qpack_literal(block + blen, "hysteria-cc-rx", "auto");
+    blen += qpack_literal(block + blen, "hysteria-cc-rx", rx_str);
     blen += qpack_literal(block + blen, "hysteria-padding", pad);
 
     size_t o = 0;
@@ -257,10 +265,30 @@ static int rcbuf_eq(nghttp3_rcbuf *s, const char *val)
     return v.len == strlen(val) && !strncasecmp((const char *)v.base, val, v.len);
 }
 
+static int parse_u64_hdr(const uint8_t *p, size_t len, uint64_t *out)
+{
+    if (!len || len > 20)
+        return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        uint64_t d = (uint64_t)(p[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL)
+            return 0;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return 1;
+}
+
 /* Returns 0 if incomplete, 1 if complete valid POST /auth (auth copied), -1 if non-auth/bad. */
-static int parse_h3_auth_req(const uint8_t *buf, size_t len, char *auth_out, size_t auth_cap)
+static int parse_h3_auth_req(const uint8_t *buf, size_t len, char *auth_out, size_t auth_cap,
+                             uint64_t *remote_rx_out)
 {
     auth_out[0] = '\0';
+    if (remote_rx_out)
+        *remote_rx_out = 0;
     size_t off = 0;
     uint64_t ftype = 0, flen = 0;
     if (!get_varint(buf, len, &off, &ftype) || !get_varint(buf, len, &off, &flen))
@@ -299,6 +327,11 @@ static int parse_h3_auth_req(const uint8_t *buf, size_t len, char *auth_out, siz
                     auth_out[v.len] = '\0';
                     got_auth = 1;
                 }
+            } else if (rcbuf_eq(nv.name, "hysteria-cc-rx") && remote_rx_out) {
+                nghttp3_vec v = nghttp3_rcbuf_get_buf(nv.value);
+                uint64_t rx = 0;
+                if (parse_u64_hdr(v.base, v.len, &rx))
+                    *remote_rx_out = rx;
             }
             nghttp3_rcbuf_decref(nv.name);
             nghttp3_rcbuf_decref(nv.value);
@@ -758,6 +791,7 @@ struct hy2_conn {
     char client_ip[48];
 
     int authed;
+    int brutal_active;
     char email[128];
     int dropped;
     int registered;
@@ -1535,7 +1569,8 @@ static int cb_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
         }
 
         char auth_val[1024];
-        int rc = parse_h3_auth_req(st->hdr_buf, st->hdr_len, auth_val, sizeof(auth_val));
+        uint64_t remote_rx = 0;
+        int rc = parse_h3_auth_req(st->hdr_buf, st->hdr_len, auth_val, sizeof(auth_val), &remote_rx);
         if (rc == 0 && !fin)
             return 0;
 
@@ -1555,7 +1590,20 @@ static int cb_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
                 c->active_node.drop_flag = &c->dropped;
                 c->registered = 1;
             }
-            rlen = build_h3_auth_ok(resp, sizeof(resp));
+            uint64_t brutal_tx = nk_hy2_negotiate_brutal_tx(
+                c->srv->inb->hy2_congestion, c->srv->inb->hy2_up_bps,
+                remote_rx, 0, 1, c->srv->inb->hy2_ignore_client_bw);
+            if (brutal_tx > 0 &&
+                nk_hy2_brutal_attach(conn, brutal_tx, c->srv->inb->hy2_brutal_no_loss_comp) == 0) {
+                c->brutal_active = 1;
+                NK_LOGD("[%s] hy2 brutal CC active tx=%llu B/s (client_rx=%llu B/s%s) user=%s",
+                        c->srv->inb->tag, (unsigned long long)brutal_tx,
+                        (unsigned long long)remote_rx,
+                        c->srv->inb->hy2_brutal_no_loss_comp ? ", no-loss-comp" : "",
+                        c->email[0] ? c->email : "-");
+            }
+            rlen = build_h3_auth_ok(resp, sizeof(resp), c->srv->inb->hy2_down_bps,
+                                    c->srv->inb->hy2_ignore_client_bw);
             NK_LOGD("[%s] hy2 authed user=%s ip=%s", c->srv->inb->tag,
                     c->email[0] ? c->email : "-", c->client_ip);
         } else {
@@ -2094,7 +2142,11 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
         } while (0)
 #endif
 
+    size_t quantum = ngtcp2_conn_get_send_quantum2(c->conn);
+    size_t burst_bytes = 0;
     for (int budget = 0; budget < 64 && !c->dead; budget++) {
+        if (c->brutal_active && burst_bytes >= quantum)
+            break;
 #ifdef HY2_HAS_MMSG
         uint8_t *pkt = srv->mask ? qpkt : tx_bufs[tx_n];
 #else
@@ -2113,6 +2165,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
             if (wdatalen > 0)
                 c->ctrl_sent += (size_t)wdatalen;
             if (nwrite > 0) {
+                burst_bytes += (size_t)nwrite;
                 HY2_TX_QUEUE(nwrite, ps.path);
                 continue;
             }
@@ -2139,6 +2192,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
                 c->dq_count--;
             }
             if (nwrite > 0) {
+                burst_bytes += (size_t)nwrite;
                 HY2_TX_QUEUE(nwrite, ps.path);
                 wrote_any = 1;
                 break;
@@ -2196,6 +2250,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
                 st->tx_fin && st->tx_sent == st->tx_end)
                 st->tx_fin_sent = 1;
             if (nwrite > 0) {
+                burst_bytes += (size_t)nwrite;
                 HY2_TX_QUEUE(nwrite, ps.path);
                 wrote_any = 1;
                 break;
@@ -2219,6 +2274,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
         ngtcp2_path_storage_zero(&ps);
         nwrite = ngtcp2_conn_write_pkt(c->conn, &ps.path, &pi, pkt, max_pkt, ts);
         if (nwrite > 0) {
+            burst_bytes += (size_t)nwrite;
             HY2_TX_QUEUE(nwrite, ps.path);
             continue;
         }
@@ -2228,6 +2284,8 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
     }
 
     HY2_TX_FLUSH();
+    if (!c->dead)
+        ngtcp2_conn_update_pkt_tx_time(c->conn, ts);
 #undef HY2_TX_FLUSH
 #undef HY2_TX_QUEUE
 }
@@ -2406,6 +2464,7 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
     while (!nk_is_stopped((const int *)stop)) {
         uint64_t ts = now_ns();
         uint64_t next_exp = UINT64_MAX;
+        int any_brutal = 0;
 
         size_t nfds = 0;
         pfds[nfds].fd = srv.udp_fd;
@@ -2428,6 +2487,8 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
             uint64_t exp = ngtcp2_conn_get_expiry(c->conn);
             if (exp < next_exp)
                 next_exp = exp;
+            if (c->brutal_active)
+                any_brutal = 1;
 
             for (hy2_stream *st = c->streams; st; st = st->next) {
                 if (st->dead || st->remote_fd < 0 || st->state != HY2_ST_RELAY)
@@ -2492,17 +2553,35 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
         }
 
         int timeout_ms = 250;
+        uint64_t wait_ns = 250ULL * NGTCP2_MILLISECONDS;
         if (next_exp != UINT64_MAX) {
             if (next_exp <= ts) {
                 timeout_ms = 0;
+                wait_ns = 0;
             } else {
-                uint64_t diff_ms = (next_exp - ts) / 1000000ULL;
-                if (diff_ms < (uint64_t)timeout_ms)
-                    timeout_ms = (int)diff_ms + 1;
+                uint64_t diff_ns = next_exp - ts;
+                if (diff_ns < wait_ns) {
+                    wait_ns = diff_ns;
+                    timeout_ms = (int)((diff_ns + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS);
+                }
             }
         }
 
-        int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
+        int pr;
+#ifdef HY2_HAS_MMSG
+        if (any_brutal && wait_ns > 0 && wait_ns < 5ULL * NGTCP2_MILLISECONDS) {
+            struct timespec pts = {
+                .tv_sec = (time_t)(wait_ns / NGTCP2_SECONDS),
+                .tv_nsec = (long)(wait_ns % NGTCP2_SECONDS),
+            };
+            pr = ppoll(pfds, (nfds_t)nfds, &pts, NULL);
+        } else
+#endif
+        {
+            (void)any_brutal;
+            (void)wait_ns;
+            pr = poll(pfds, (nfds_t)nfds, timeout_ms);
+        }
         if (pr < 0 && errno == EINTR)
             continue;
         ts = now_ns();

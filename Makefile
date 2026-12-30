@@ -147,7 +147,8 @@ install: $(BIN)
 COMMON_SRC := src/arena.c src/log.c src/util.c src/json.c src/net.c src/crypto.c \
               src/x25519.c src/mlkem.c src/inflate.c src/geo.c third_party/mlkem/mlkem_native.c \
               src/tls.c $(TLS_SRC) src/http.c src/h2.c src/h2mux.c src/smux.c src/xhttp.c \
-              src/ws.c src/grpc.c src/vless.c src/vless_enc.c src/vision.c src/finalmask.c
+              src/ws.c src/grpc.c src/vless.c src/vless_enc.c src/vision.c src/finalmask.c \
+              src/hy2_brutal.c
 COMMON_OBJ := $(patsubst %.c,$(OUT)/%.o,$(COMMON_SRC))
 
 SERVER_SRC := $(filter-out server/main.c server/test_%.c,$(wildcard server/*.c))
@@ -218,6 +219,7 @@ reality-test: $(BIN)
 
 ifeq ($(QUIC),1)
 QUIC_CFLAGS := $(filter-out -std=c99 -Werror,$(CFLAGS))
+$(OUT)/src/hy2_brutal.o: private override CFLAGS := $(filter-out -std=c99,$(CFLAGS)) -std=gnu11 -isystem $(Q)/ngtcp2/lib
 $(OBJ) $(OUT)/main.o $(SERVER_OBJ) $(OUT)/server/main.o $(OUT)/test_server.o: | $(Q)/.ready
 $(Q)/.ready: scripts/prepare-quic.sh
 	sh $< $(Q)
