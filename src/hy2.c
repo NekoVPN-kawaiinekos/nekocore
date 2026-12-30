@@ -91,6 +91,9 @@ typedef struct {
     int more_io;
     int gro;
     int brutal_active;
+    int early_data;
+    int early_data_rejected;
+    int handshake_done;
 } session;
 
 struct nk_hy2 {
@@ -98,6 +101,7 @@ struct nk_hy2 {
     const char *ca_file;
     const char *cc_name;
     nk_udpmask *mask;
+    nk_quic_0rtt zero_rtt;
     size_t rx_window;
     size_t tx_window;
     size_t conn_window;
@@ -437,6 +441,57 @@ static void hop_port(nk_hy2 *c, uint64_t ts)
     NK_LOGD("hy2: hopped UDP port -> %u", (unsigned)next_port);
 }
 
+static uint64_t hy2_idle_timeout_ns(void)
+{
+    const char *v = getenv("NEKOCORE_QUIC_IDLE_MS");
+    if (v && *v) {
+        long ms = strtol(v, NULL, 10);
+        if (ms >= 500 && ms <= 60000)
+            return (uint64_t)ms * NGTCP2_MILLISECONDS;
+    }
+    return 45ULL * NGTCP2_SECONDS;
+}
+
+static int hy2_early_data_rejected(ngtcp2_conn *conn, void *user_data)
+{
+    (void)conn;
+    nk_hy2 *c = user_data;
+    session *s = &c->s;
+    if (!s->early_data)
+        return 0;
+    NK_LOGD("hy2: 0-RTT rejected by server, falling back to 1-RTT");
+    s->early_data = 0;
+    s->early_data_rejected = 1;
+    s->state = HANDSHAKE;
+    s->ctrl_sent = 0;
+    s->req_sent = 0;
+    s->resp_len = 0;
+    nk_quic_0rtt_clear(&c->zero_rtt);
+    return 0;
+}
+
+static int hy2_handshake_completed(ngtcp2_conn *conn, void *user_data)
+{
+    nk_hy2 *c = user_data;
+    session *s = &c->s;
+    const char *alpn = ptls_get_negotiated_protocol(s->tls.session.ptls);
+    if (!alpn || strcmp(alpn, "h3") != 0)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (s->early_data) {
+        if (hy2_tls_early_data_accepted(&s->tls)) {
+            NK_LOGD("hy2: 0-RTT accepted by server");
+        } else if (ngtcp2_conn_tls_early_data_rejected(conn) != 0) {
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+    s->handshake_done = 1;
+    ngtcp2_ssize tplen = ngtcp2_conn_encode_0rtt_transport_params2(
+        conn, c->zero_rtt.tp, sizeof(c->zero_rtt.tp));
+    if (tplen > 0)
+        c->zero_rtt.tp_len = (size_t)tplen;
+    return 0;
+}
+
 static int start(nk_hy2 *c)
 {
     session *s = &c->s;
@@ -481,6 +536,8 @@ static int start(nk_hy2 *c)
         .version_negotiation = ngtcp2_crypto_version_negotiation_cb,
         .get_new_connection_id2 = new_id,
         .get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb,
+        .handshake_completed = hy2_handshake_completed,
+        .tls_early_data_rejected = hy2_early_data_rejected,
         .recv_stream_data = receive_stream,
         .acked_stream_data_offset = acknowledged,
         .stream_close = stream_closed,
@@ -508,12 +565,32 @@ static int start(nk_hy2 *c)
     params.initial_max_data = c->conn_window;
     params.max_udp_payload_size = rx_mtu;
     params.max_datagram_frame_size = 16384;
-    params.max_idle_timeout = 45 * NGTCP2_SECONDS;
+    params.max_idle_timeout = hy2_idle_timeout_ns();
     if (ngtcp2_conn_client_new(&s->conn, &dcid, &scid, &s->path, NGTCP2_PROTO_VER_V1,
                                &callbacks, &settings, &params, NULL, c))
         return -1;
-    return hy2_tls_start(&s->tls, s->conn, ob->sni && *ob->sni ? ob->sni : ob->addr,
-                         c->ca_file);
+    if (hy2_tls_start_0rtt(&s->tls, s->conn, ob->sni && *ob->sni ? ob->sni : ob->addr,
+                           c->ca_file, 1, &c->zero_rtt, &s->early_data))
+        return -1;
+    if (s->early_data) {
+        if (ngtcp2_conn_decode_and_set_0rtt_transport_params(
+                s->conn, c->zero_rtt.tp, c->zero_rtt.tp_len) == 0) {
+            int64_t control = -1, auth = -1;
+            size_t rlen = hy2_auth_request(s->request, c->ob->auth, c->ob->hy2_down_bps);
+            if (rlen > 0 &&
+                ngtcp2_conn_open_uni_stream(s->conn, &control, NULL) == 0 && control == 2 &&
+                ngtcp2_conn_open_bidi_stream(s->conn, &auth, NULL) == 0 && auth == 0) {
+                s->req_len = rlen;
+                s->state = AUTH;
+                NK_LOGD("hy2: attempting QUIC 0-RTT");
+            } else {
+                s->early_data = 0;
+            }
+        } else {
+            s->early_data = 0;
+        }
+    }
+    return 0;
 }
 
 static void release_flow(session *s, flow *f)
@@ -1203,6 +1280,7 @@ void nk_hy2_free(nk_hy2 *c)
     close(c->control[0]);
     close(c->control[1]);
     nk_udpmask_free(c->mask);
+    nk_quic_0rtt_clear(&c->zero_rtt);
     free(c);
 }
 

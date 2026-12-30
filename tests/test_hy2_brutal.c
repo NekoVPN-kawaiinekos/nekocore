@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "hy2_brutal.h"
 #include "h3mux.h"
+#include "quic_0rtt.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int failed = 0;
 
@@ -167,12 +169,38 @@ static void test_negotiation(void)
     CHECK(nk_hy2_negotiate_brutal_tx("bbr", 8000000ULL, 4000000ULL, 0, 1, 0) == 0);
 }
 
+static void test_quic_0rtt_cache(void)
+{
+    nk_quic_0rtt z;
+    memset(&z, 0, sizeof(z));
+    CHECK(!nk_quic_0rtt_ready(&z));
+    CHECK(!nk_quic_0rtt_ready(NULL));
+
+    /* Needs ticket + transport params + allow_early_data */
+    memcpy(z.ticket, "tkt", 3);
+    z.ticket_len = 3;
+    CHECK(!nk_quic_0rtt_ready(&z));
+
+    memcpy(z.tp, "tp", 2);
+    z.tp_len = 2;
+    CHECK(!nk_quic_0rtt_ready(&z));
+
+    z.allow_early_data = 1;
+    CHECK(nk_quic_0rtt_ready(&z));
+
+    nk_quic_0rtt_clear(&z);
+    CHECK(!nk_quic_0rtt_ready(&z));
+    CHECK(z.ticket_len == 0 && z.tp_len == 0 && z.allow_early_data == 0);
+    CHECK(z.ticket[0] == 0 && z.tp[0] == 0);
+}
+
 int main(void)
 {
     test_bandwidth_parser();
     test_quic_cc_valid();
     test_brutal_math_and_window();
     test_negotiation();
+    test_quic_0rtt_cache();
 
     if (failed) {
         fprintf(stderr, "test_hy2_brutal: %d checks failed\n", failed);

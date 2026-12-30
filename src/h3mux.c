@@ -40,6 +40,7 @@ int nk_alpn_has_h3(const char *alpn)
 #ifdef NK_HY2
 
 #include "hy2_brutal.h"
+#include "quic_0rtt.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -97,6 +98,7 @@ struct nk_h3mux_stream {
     int has_body;
     int discard_body;
     int submitted;
+    int sent_0rtt;
     int used_reused_conn;
 
     /* Response state */
@@ -137,6 +139,10 @@ struct h3_conn {
     ngtcp2_conn *qconn;
     nghttp3_conn *h3conn;
     int h3_ready;
+    int handshake_done;
+    int early_data;
+    int early_data_rejected;
+    int resetting_0rtt;
     int brutal_active;
     int gro;
     int dead;
@@ -160,6 +166,7 @@ struct nk_h3mux {
     char sni_buf[256];
     char ca_buf[512];
     nk_udpmask *mask;
+    nk_quic_0rtt zero_rtt;
     const char *cc_name;
     int cc_algo;
 
@@ -186,6 +193,17 @@ static uint64_t h3_now_ns(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * NGTCP2_SECONDS + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t h3_idle_timeout_ns(void)
+{
+    const char *v = getenv("NEKOCORE_QUIC_IDLE_MS");
+    if (v && *v) {
+        long ms = strtol(v, NULL, 10);
+        if (ms >= 500 && ms <= 60000)
+            return (uint64_t)ms * NGTCP2_MILLISECONDS;
+    }
+    return H3_IDLE_TIMEOUT;
 }
 
 static void h3_wake(nk_h3mux *m)
@@ -386,9 +404,14 @@ static int submit_h3_request(h3_conn *c, nk_h3mux_stream *s)
     s->conn = c;
     s->used_reused_conn = c->reused;
     c->reused = 1;
-    free(s->req_head);
-    s->req_head = NULL;
-    s->req_head_len = 0;
+    if (c->handshake_done) {
+        s->sent_0rtt = 0;
+        free(s->req_head);
+        s->req_head = NULL;
+        s->req_head_len = 0;
+    } else {
+        s->sent_0rtt = 1;
+    }
     return 1;
 }
 
@@ -447,7 +470,7 @@ static int h3_cb_acked_stream_data(nghttp3_conn *conn, int64_t stream_id, uint64
     (void)stream_id;
     h3_conn *c = (h3_conn *)conn_user_data;
     nk_h3mux_stream *s = (nk_h3mux_stream *)stream_user_data;
-    if (!s)
+    if (!s || c->resetting_0rtt)
         return 0;
     pthread_mutex_lock(&c->mux->mu);
     s->tx_ack += datalen;
@@ -466,7 +489,7 @@ static int h3_cb_recv_header(nghttp3_conn *conn, int64_t stream_id, int32_t toke
     (void)flags;
     h3_conn *c = (h3_conn *)conn_user_data;
     nk_h3mux_stream *s = (nk_h3mux_stream *)stream_user_data;
-    if (!s)
+    if (!s || c->resetting_0rtt)
         return 0;
     if (token == NGHTTP3_QPACK_TOKEN__STATUS) {
         nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
@@ -487,7 +510,7 @@ static int h3_cb_end_headers(nghttp3_conn *conn, int64_t stream_id, int fin,
     (void)stream_id;
     h3_conn *c = (h3_conn *)conn_user_data;
     nk_h3mux_stream *s = (nk_h3mux_stream *)stream_user_data;
-    if (!s)
+    if (!s || c->resetting_0rtt)
         return 0;
     pthread_mutex_lock(&c->mux->mu);
     if (s->status >= 100 && s->status < 200) {
@@ -557,7 +580,7 @@ static int h3_cb_end_stream(nghttp3_conn *conn, int64_t stream_id, void *conn_us
     (void)stream_id;
     h3_conn *c = (h3_conn *)conn_user_data;
     nk_h3mux_stream *s = (nk_h3mux_stream *)stream_user_data;
-    if (!s)
+    if (!s || c->resetting_0rtt)
         return 0;
     pthread_mutex_lock(&c->mux->mu);
     s->rx_eof = 1;
@@ -573,7 +596,7 @@ static int h3_cb_stream_close(nghttp3_conn *conn, int64_t stream_id, uint64_t ap
     (void)stream_id;
     h3_conn *c = (h3_conn *)conn_user_data;
     nk_h3mux_stream *s = (nk_h3mux_stream *)stream_user_data;
-    if (!s)
+    if (!s || c->resetting_0rtt)
         return 0;
     pthread_mutex_lock(&c->mux->mu);
     if (app_error_code != 0 && app_error_code != NGHTTP3_H3_NO_ERROR)
@@ -630,7 +653,28 @@ static void h3_init_ossl_once(void)
 
 static ngtcp2_conn *ossl_get_conn(ngtcp2_crypto_conn_ref *ref)
 {
-    return (ngtcp2_conn *)ref->user_data;
+    h3_conn *c = (h3_conn *)ref->user_data;
+    return c ? c->qconn : NULL;
+}
+
+static int h3_ossl_new_session_cb(SSL *ssl, SSL_SESSION *session)
+{
+    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)SSL_get_app_data(ssl);
+    h3_conn *c = ref ? (h3_conn *)ref->user_data : NULL;
+    if (!c || !session)
+        return 0;
+    int der_len = i2d_SSL_SESSION(session, NULL);
+    if (der_len > 0 && (size_t)der_len <= NK_QUIC_0RTT_TICKET_MAX) {
+        unsigned char *p = c->mux->zero_rtt.ticket;
+        int n = i2d_SSL_SESSION(session, &p);
+        if (n > 0) {
+            c->mux->zero_rtt.ticket_len = (size_t)n;
+            c->mux->zero_rtt.allow_early_data = SSL_SESSION_get_max_early_data(session) > 0 ? 1 : 0;
+            NK_LOGD("h3: saved TLS 1.3 session ticket (%dB, early_data=%d)", n,
+                    c->mux->zero_rtt.allow_early_data);
+        }
+    }
+    return 0;
 }
 #endif
 
@@ -688,21 +732,60 @@ static int q_setup_h3(h3_conn *c)
         return -1;
     }
 
-    uint64_t brutal_tx = nk_hy2_negotiate_brutal_tx(
-        c->mux->cc_name, c->mux->ob->hy2_up_bps, 0, 0, 0, 0);
-    if (brutal_tx > 0 &&
-        nk_hy2_brutal_attach(c->qconn, brutal_tx, c->mux->ob->hy2_brutal_no_loss_comp) == 0) {
-        c->brutal_active = 1;
-        NK_LOGI("h3: brutal CC active tx=%llu B/s", (unsigned long long)brutal_tx);
+    if (!c->brutal_active) {
+        uint64_t brutal_tx = nk_hy2_negotiate_brutal_tx(
+            c->mux->cc_name, c->mux->ob->hy2_up_bps, 0, 0, 0, 0);
+        if (brutal_tx > 0 &&
+            nk_hy2_brutal_attach(c->qconn, brutal_tx, c->mux->ob->hy2_brutal_no_loss_comp) == 0) {
+            c->brutal_active = 1;
+            NK_LOGI("h3: brutal CC active tx=%llu B/s", (unsigned long long)brutal_tx);
+        }
     }
 
     c->h3_ready = 1;
     return 0;
 }
 
-static int q_cb_handshake_completed(ngtcp2_conn *conn, void *user_data)
+static void h3_reset_0rtt_state(h3_conn *c)
+{
+    c->early_data = 0;
+    c->early_data_rejected = 1;
+    c->h3_ready = 0;
+    nk_quic_0rtt_clear(&c->mux->zero_rtt);
+    if (c->h3conn) {
+        c->resetting_0rtt = 1;
+        nghttp3_conn_del(c->h3conn);
+        c->h3conn = NULL;
+        c->resetting_0rtt = 0;
+    }
+    pthread_mutex_lock(&c->mux->mu);
+    for (nk_h3mux_stream *s = c->mux->streams; s; s = s->next) {
+        if (s->conn == c && s->sent_0rtt && !s->h3_closed) {
+            s->submitted = 0;
+            s->sent_0rtt = 0;
+            s->sid = -1;
+            s->tx_sent = 0;
+            s->tx_ack = 0;
+            s->tx_resume = 0;
+            s->conn = NULL;
+        }
+    }
+    pthread_mutex_unlock(&c->mux->mu);
+}
+
+static int q_cb_early_data_rejected(ngtcp2_conn *conn, void *user_data)
 {
     (void)conn;
+    h3_conn *c = (h3_conn *)user_data;
+    if (!c->early_data)
+        return 0;
+    NK_LOGD("h3: 0-RTT rejected by server, retrying on 1-RTT");
+    h3_reset_0rtt_state(c);
+    return 0;
+}
+
+static int q_cb_handshake_completed(ngtcp2_conn *conn, void *user_data)
+{
     h3_conn *c = (h3_conn *)user_data;
 #ifdef NK_TLS_OPENSSL
     const unsigned char *alpn = NULL;
@@ -712,17 +795,44 @@ static int q_cb_handshake_completed(ngtcp2_conn *conn, void *user_data)
         snprintf(c->fail_err, sizeof(c->fail_err), "h3: server did not negotiate ALPN h3");
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    int ed_accepted = SSL_get_early_data_status(c->ssl) == SSL_EARLY_DATA_ACCEPTED;
 #else
     const char *alpn = ptls_get_negotiated_protocol(c->tls.session.ptls);
     if (!alpn || strcmp(alpn, "h3") != 0) {
         snprintf(c->fail_err, sizeof(c->fail_err), "h3: server did not negotiate ALPN h3");
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    int ed_accepted = hy2_tls_early_data_accepted(&c->tls);
 #endif
+    if (c->early_data) {
+        if (ed_accepted) {
+            NK_LOGD("h3: 0-RTT accepted by server");
+        } else {
+            if (ngtcp2_conn_tls_early_data_rejected(conn) != 0)
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            if (!c->early_data_rejected)
+                h3_reset_0rtt_state(c);
+        }
+    }
+    c->handshake_done = 1;
+    pthread_mutex_lock(&c->mux->mu);
+    for (nk_h3mux_stream *s = c->mux->streams; s; s = s->next) {
+        if (s->conn == c && s->sent_0rtt) {
+            s->sent_0rtt = 0;
+            free(s->req_head);
+            s->req_head = NULL;
+            s->req_head_len = 0;
+        }
+    }
+    pthread_mutex_unlock(&c->mux->mu);
     if (q_setup_h3(c) != 0) {
         snprintf(c->fail_err, sizeof(c->fail_err), "h3: HTTP/3 session setup failed");
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    ngtcp2_ssize tplen = ngtcp2_conn_encode_0rtt_transport_params2(
+        conn, c->mux->zero_rtt.tp, sizeof(c->mux->zero_rtt.tp));
+    if (tplen > 0)
+        c->mux->zero_rtt.tp_len = (size_t)tplen;
     NK_LOGD("h3: QUIC/HTTP3 connected to %s:%d", c->mux->ob->addr, c->mux->ob->port);
     return 0;
 }
@@ -936,6 +1046,7 @@ static h3_conn *h3_conn_open(nk_h3mux *m, char *err, size_t errlen)
     callbacks.get_new_connection_id2 = q_cb_new_cid;
     callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
     callbacks.handshake_completed = q_cb_handshake_completed;
+    callbacks.tls_early_data_rejected = q_cb_early_data_rejected;
     callbacks.recv_stream_data = q_cb_recv_stream_data;
     callbacks.acked_stream_data_offset = q_cb_acked_stream_data;
     callbacks.stream_close = q_cb_stream_close;
@@ -970,7 +1081,7 @@ static h3_conn *h3_conn_open(nk_h3mux *m, char *err, size_t errlen)
     params.initial_max_stream_data_bidi_local = m->rx_window;
     params.initial_max_data = m->conn_window;
     params.max_udp_payload_size = rx_mtu;
-    params.max_idle_timeout = H3_IDLE_TIMEOUT;
+    params.max_idle_timeout = h3_idle_timeout_ns();
 
     int rc = ngtcp2_conn_client_new(&c->qconn, &dcid, &scid, &c->path, NGTCP2_PROTO_VER_V1,
                                     &callbacks, &settings, &params, NULL, c);
@@ -1009,6 +1120,8 @@ static h3_conn *h3_conn_open(nk_h3mux *m, char *err, size_t errlen)
     } else {
         SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
     }
+    SSL_CTX_set_session_cache_mode(c->ssl_ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+    SSL_CTX_sess_set_new_cb(c->ssl_ctx, h3_ossl_new_session_cb);
     c->ssl = SSL_new(c->ssl_ctx);
     if (!c->ssl || ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0 ||
         ngtcp2_crypto_ossl_ctx_new(&c->ossl_ctx, c->ssl) != 0) {
@@ -1024,18 +1137,42 @@ static h3_conn *h3_conn_open(nk_h3mux *m, char *err, size_t errlen)
     }
     static const uint8_t alpn_h3[] = { 2, 'h', '3' };
     (void)SSL_set_alpn_protos(c->ssl, alpn_h3, sizeof(alpn_h3));
+    if (m->zero_rtt.ticket_len > 0 && m->zero_rtt.ticket_len <= NK_QUIC_0RTT_TICKET_MAX) {
+        const unsigned char *p = m->zero_rtt.ticket;
+        SSL_SESSION *sess = d2i_SSL_SESSION(NULL, &p, (long)m->zero_rtt.ticket_len);
+        if (sess) {
+            if (SSL_set_session(c->ssl, sess) == 1 && nk_quic_0rtt_ready(&m->zero_rtt) &&
+                SSL_SESSION_get_max_early_data(sess) > 0) {
+                SSL_set_quic_tls_early_data_enabled(c->ssl, 1);
+                c->early_data = 1;
+            }
+            SSL_SESSION_free(sess);
+        }
+    }
     c->conn_ref.get_conn = ossl_get_conn;
-    c->conn_ref.user_data = c->qconn;
+    c->conn_ref.user_data = c;
     SSL_set_app_data(c->ssl, &c->conn_ref);
     ngtcp2_conn_set_tls_native_handle(c->qconn, c->ossl_ctx);
 #else
-    if (hy2_tls_start_ex(&c->tls, c->qconn, sni, m->ca_buf[0] ? m->ca_buf : NULL,
-                         m->tls.verify) != 0) {
+    if (hy2_tls_start_0rtt(&c->tls, c->qconn, sni, m->ca_buf[0] ? m->ca_buf : NULL,
+                           m->tls.verify, &m->zero_rtt, &c->early_data) != 0) {
         snprintf(err, errlen, "h3: TLS context setup failed");
         h3_conn_destroy(c);
         return NULL;
     }
 #endif
+    if (c->early_data) {
+        if (ngtcp2_conn_decode_and_set_0rtt_transport_params(
+                c->qconn, m->zero_rtt.tp, m->zero_rtt.tp_len) == 0 &&
+            q_setup_h3(c) == 0) {
+            NK_LOGD("h3: attempting QUIC 0-RTT to %s:%d", m->ob->addr, m->ob->port);
+        } else {
+            c->early_data = 0;
+#ifdef NK_TLS_OPENSSL
+            SSL_set_quic_tls_early_data_enabled(c->ssl, 0);
+#endif
+        }
+    }
     return c;
 }
 
@@ -1342,6 +1479,62 @@ static void reap_closed_streams(nk_h3mux *m)
     }
 }
 
+static void h3_service_streams(nk_h3mux *m, h3_conn *c)
+{
+    if (!c || c->dead || !c->h3_ready || !c->h3conn)
+        return;
+    pthread_mutex_lock(&m->mu);
+    for (nk_h3mux_stream *s = m->streams; s && !c->dead; s = s->next) {
+        if (s->h3_closed)
+            continue;
+        if (s->abort_req || s->caller_closed) {
+            if (s->submitted && s->sid >= 0) {
+                int64_t sid = s->sid;
+                uint64_t aerr = (s->headers_done && s->rx_eof)
+                                    ? NGHTTP3_H3_NO_ERROR
+                                    : NGHTTP3_H3_REQUEST_CANCELLED;
+                pthread_mutex_unlock(&m->mu);
+                (void)nghttp3_conn_set_stream_user_data(c->h3conn, sid, NULL);
+                ngtcp2_conn_shutdown_stream(c->qconn, 0, sid, aerr);
+                (void)nghttp3_conn_close_stream(c->h3conn, sid, aerr);
+                pthread_mutex_lock(&m->mu);
+            }
+            s->h3_closed = 1;
+            stream_set_err_locked(s, "h3 stream aborted");
+            pthread_cond_broadcast(&m->cv);
+            continue;
+        }
+        if (!s->submitted) {
+            pthread_mutex_unlock(&m->mu);
+            int rc = submit_h3_request(c, s);
+            pthread_mutex_lock(&m->mu);
+            if (rc < 0) {
+                stream_set_err_locked(s, "h3 submit request failed");
+                s->h3_closed = 1;
+                pthread_cond_broadcast(&m->cv);
+            }
+            continue;
+        }
+        if (s->tx_resume && s->sid >= 0) {
+            s->tx_resume = 0;
+            int64_t sid = s->sid;
+            pthread_mutex_unlock(&m->mu);
+            (void)nghttp3_conn_resume_stream(c->h3conn, sid);
+            pthread_mutex_lock(&m->mu);
+        }
+        if (s->rx_consumed_pending > 0 && s->sid >= 0) {
+            size_t n = s->rx_consumed_pending;
+            s->rx_consumed_pending = 0;
+            int64_t sid = s->sid;
+            pthread_mutex_unlock(&m->mu);
+            ngtcp2_conn_extend_max_stream_offset(c->qconn, sid, n);
+            ngtcp2_conn_extend_max_offset(c->qconn, n);
+            pthread_mutex_lock(&m->mu);
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
 static void *h3_worker(void *arg)
 {
     nk_h3mux *m = (nk_h3mux *)arg;
@@ -1371,7 +1564,10 @@ static void *h3_worker(void *arg)
                 fail_conn_streams(m, NULL, derr);
                 continue;
             }
-            /* Kick off Initial packet immediately */
+            /* Submit queued streams immediately when 0-RTT is enabled so Initial + 0-RTT coalesce */
+            if (m->active->h3_ready && m->active->h3conn)
+                h3_service_streams(m, m->active);
+            /* Kick off Initial (+ 0-RTT) flight immediately */
             h3_write_packets(m->active, h3_now_ns());
         }
 
@@ -1392,7 +1588,7 @@ static void *h3_worker(void *arg)
 
             uint64_t ts = h3_now_ns();
             uint64_t due = ngtcp2_conn_get_expiry2(c->qconn);
-            if (!c->h3_ready && c->handshake_deadline < due)
+            if (!c->handshake_done && c->handshake_deadline < due)
                 due = c->handshake_deadline;
             if (due <= ts) {
                 timeout_ms = 0;
@@ -1448,7 +1644,7 @@ static void *h3_worker(void *arg)
                 h3_read_packets(c, ts);
         }
 
-        if (!c->dead && !c->h3_ready && ts >= c->handshake_deadline) {
+        if (!c->dead && !c->handshake_done && ts >= c->handshake_deadline) {
             snprintf(c->fail_err, sizeof(c->fail_err), "h3: handshake timed out");
             c->dead = 1;
         }
@@ -1462,58 +1658,7 @@ static void *h3_worker(void *arg)
         }
 
         /* Service pending stream submits, TX resumes, RX flow control grants, and aborts */
-        if (!c->dead && c->h3_ready && c->h3conn) {
-            pthread_mutex_lock(&m->mu);
-            for (nk_h3mux_stream *s = m->streams; s && !c->dead; s = s->next) {
-                if (s->h3_closed)
-                    continue;
-                if (s->abort_req || s->caller_closed) {
-                    if (s->submitted && s->sid >= 0) {
-                        int64_t sid = s->sid;
-                        uint64_t aerr = (s->headers_done && s->rx_eof)
-                                            ? NGHTTP3_H3_NO_ERROR
-                                            : NGHTTP3_H3_REQUEST_CANCELLED;
-                        pthread_mutex_unlock(&m->mu);
-                        (void)nghttp3_conn_set_stream_user_data(c->h3conn, sid, NULL);
-                        ngtcp2_conn_shutdown_stream(c->qconn, 0, sid, aerr);
-                        (void)nghttp3_conn_close_stream(c->h3conn, sid, aerr);
-                        pthread_mutex_lock(&m->mu);
-                    }
-                    s->h3_closed = 1;
-                    stream_set_err_locked(s, "h3 stream aborted");
-                    pthread_cond_broadcast(&m->cv);
-                    continue;
-                }
-                if (!s->submitted) {
-                    pthread_mutex_unlock(&m->mu);
-                    int rc = submit_h3_request(c, s);
-                    pthread_mutex_lock(&m->mu);
-                    if (rc < 0) {
-                        stream_set_err_locked(s, "h3 submit request failed");
-                        s->h3_closed = 1;
-                        pthread_cond_broadcast(&m->cv);
-                    }
-                    continue;
-                }
-                if (s->tx_resume && s->sid >= 0) {
-                    s->tx_resume = 0;
-                    int64_t sid = s->sid;
-                    pthread_mutex_unlock(&m->mu);
-                    (void)nghttp3_conn_resume_stream(c->h3conn, sid);
-                    pthread_mutex_lock(&m->mu);
-                }
-                if (s->rx_consumed_pending > 0 && s->sid >= 0) {
-                    size_t n = s->rx_consumed_pending;
-                    s->rx_consumed_pending = 0;
-                    int64_t sid = s->sid;
-                    pthread_mutex_unlock(&m->mu);
-                    ngtcp2_conn_extend_max_stream_offset(c->qconn, sid, n);
-                    ngtcp2_conn_extend_max_offset(c->qconn, n);
-                    pthread_mutex_lock(&m->mu);
-                }
-            }
-            pthread_mutex_unlock(&m->mu);
-        }
+        h3_service_streams(m, c);
 
         if (!c->dead)
             h3_write_packets(c, ts);
@@ -1649,6 +1794,7 @@ void nk_h3mux_free(nk_h3mux *m)
     if (m->wake[1] >= 0)
         close(m->wake[1]);
     nk_udpmask_free(m->mask);
+    nk_quic_0rtt_clear(&m->zero_rtt);
     free(m);
 }
 

@@ -318,6 +318,107 @@ def run(binary, server_bin, path):
                     transfer(proc, http_p, tcp_port)
             print("  h3+h2 dual-stack same-port inbound: OK", flush=True)
 
+        # 5. QUIC 0-RTT resumption + server-restart rejection recovery over XHTTP/3
+        p_0rtt = free_port(socket.SOCK_DGRAM)
+        http_p = free_port()
+        socks_p = free_port()
+        srv_0rtt_cfg = {
+            "inbounds": [{
+                "tag": "xhttp-h3-0rtt",
+                "listen": LOCAL, "port": p_0rtt, "protocol": "vless",
+                "settings": {"clients": [{"id": uuid, "email": "0rtt@test"}]},
+                "streamSettings": {
+                    "network": "xhttp", "security": "tls",
+                    "xhttpSettings": {"path": "/z3"},
+                    "tlsSettings": {
+                        "alpn": ["h3"],
+                        "certificates": [{"certificateFile": "test.pem", "keyFile": "test.key"}],
+                    },
+                },
+            }],
+            "outbounds": [{"protocol": "freedom"}],
+        }
+        cli_0rtt_cfg = {
+            "inbounds": [
+                {"listen": LOCAL, "port": http_p, "protocol": "http"},
+                {"listen": LOCAL, "port": socks_p, "protocol": "socks", "settings": {"udp": True}},
+            ],
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": LOCAL, "port": p_0rtt,
+                                        "users": [{"id": uuid}]}]},
+                "streamSettings": {
+                    "network": "xhttp", "security": "tls",
+                    "xhttpSettings": {"path": "/z3", "mode": "stream-one"},
+                    "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]},
+                },
+            }],
+        }
+        (path / "srv-0rtt.json").write_text(json.dumps(srv_0rtt_cfg))
+        (path / "cli-0rtt.json").write_text(json.dumps(cli_0rtt_cfg))
+
+        cli_log = path / "h3-0rtt-cli.log"
+        srv1_log = path / "h3-0rtt-srv1.log"
+        srv2_log = path / "h3-0rtt-srv2.log"
+        env = dict(os.environ, NEKOCORE_QUIC_IDLE_MS="800")
+
+        with open(cli_log, "wb") as clf, open(srv1_log, "wb") as s1f:
+            srv1 = subprocess.Popen([server_bin, "run", "-c", "srv-0rtt.json", "-v"],
+                                    cwd=path, stderr=s1f, stdout=subprocess.DEVNULL)
+            cli = subprocess.Popen([binary, "run", "-c", "cli-0rtt.json", "--ca", "test.pem", "-v"],
+                                   cwd=path, env=env, stderr=clf, stdout=subprocess.DEVNULL)
+            srv2 = None
+            try:
+                wait_udp(srv1, p_0rtt)
+                # Phase 1: Initial 1-RTT handshake -> ticket + 0-RTT TP cached
+                transfer(cli, http_p, tcp_port)
+                udp_transfer(cli, socks_p, udp_port)
+
+                # Phase 2: Idle timeout -> reconnect must use & accept 0-RTT
+                time.sleep(1.3)
+                transfer(cli, http_p, tcp_port)
+                udp_transfer(cli, socks_p, udp_port)
+
+                # Phase 3: Restart server (fresh ticket key) -> 0-RTT rejected,
+                # client must cleanly rebuild H3 & retry on 1-RTT without failing the transfer!
+                srv1.terminate()
+                srv1.wait(timeout=5)
+                time.sleep(1.3)
+                with open(srv2_log, "wb") as s2f:
+                    srv2 = subprocess.Popen([server_bin, "run", "-c", "srv-0rtt.json", "-v"],
+                                            cwd=path, stderr=s2f, stdout=subprocess.DEVNULL)
+                    wait_udp(srv2, p_0rtt)
+                    transfer(cli, http_p, tcp_port)
+                    udp_transfer(cli, socks_p, udp_port)
+
+                    # Phase 4: Next idle reconnect to srv2 must succeed with 0-RTT again
+                    time.sleep(1.3)
+                    transfer(cli, http_p, tcp_port)
+                    srv2.terminate()
+                    srv2.wait(timeout=5)
+                    srv2 = None
+            finally:
+                cli.terminate()
+                try:
+                    cli.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cli.kill()
+                if srv1.poll() is None:
+                    srv1.terminate()
+                    srv1.wait(timeout=5)
+                if srv2 is not None and srv2.poll() is None:
+                    srv2.terminate()
+                    srv2.wait(timeout=5)
+
+        clog = cli_log.read_text(errors="replace")
+        s1log = srv1_log.read_text(errors="replace")
+        s2log = srv2_log.read_text(errors="replace")
+        assert clog.count("h3: 0-RTT accepted by server") >= 2, f"expected >=2 h3 0-RTT accepts:\n{clog}"
+        assert "h3: 0-RTT rejected by server" in clog, f"expected h3 0-RTT rejection fallback:\n{clog}"
+        assert "h3 0-RTT accepted" in s1log, f"expected srv1 h3 0-RTT rx:\n{s1log}"
+        assert "h3 0-RTT accepted" in s2log, f"expected srv2 h3 0-RTT rx:\n{s2log}"
+        print("  h3 0-RTT resumption + server-restart rejection fallback: OK", flush=True)
+
     print("All XHTTP over HTTP/3 integration tests passed!", flush=True)
 
 

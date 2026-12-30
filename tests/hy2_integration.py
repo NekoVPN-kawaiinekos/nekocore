@@ -166,6 +166,7 @@ def run(binary, path, server_bin=None):
         if server_bin:
             run_salamander_and_hopping(binary, path, server_bin, tcp, udp)
             run_brutal_pacing(binary, path, server_bin, tcp, udp)
+            run_0rtt_resumption(binary, path, server_bin, tcp, udp)
 
 
 class MultiPortUdpRelay:
@@ -386,6 +387,96 @@ def run_brutal_pacing(binary, path, server_bin, tcp, udp):
         with process([binary, "run", "-c", "client-brutal.json", "--ca", "test.pem", "--quic-cc", "bbr"], path) as proc:
             transfer(proc, http, tcp.server_address[1])
             print("hy2 --quic-cc bbr fallback ok", flush=True)
+
+
+def run_0rtt_resumption(binary, path, server_bin, tcp, udp):
+    addr = (LOCAL, 0)
+    with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket() as b, socket.socket() as d:
+        for sock in (a, b, d):
+            sock.bind(addr)
+        port, http, socks = (sock.getsockname()[1] for sock in (a, b, d))
+    password = "0rtt+test:pw"
+    server = {"inbounds": [
+        {"protocol": "hysteria", "listen": LOCAL, "port": port,
+         "settings": {"clients": [{"auth": password}]},
+         "streamSettings": {
+             "network": "hysteria", "security": "tls",
+             "tlsSettings": {"certificateFile": "test.pem", "keyFile": "test.key"}}}],
+        "outbounds": [{"protocol": "freedom"}]}
+    (path / "server-0rtt.json").write_text(json.dumps(server))
+    client = {
+        "inbounds": [
+            {"listen": LOCAL, "port": http, "protocol": "http"},
+            {"listen": LOCAL, "port": socks, "protocol": "socks", "settings": {"udp": True}}],
+        "outbounds": [{"protocol": "hysteria",
+                       "settings": {"address": LOCAL, "port": port, "version": 2},
+                       "streamSettings": {
+                           "network": "hysteria", "security": "tls",
+                           "hysteriaSettings": {"version": 2, "auth": password},
+                           "tlsSettings": {"serverName": "localhost"}}}]}
+    (path / "client-0rtt.json").write_text(json.dumps(client))
+
+    cli_log = path / "hy2-0rtt-cli.log"
+    srv1_log = path / "hy2-0rtt-srv1.log"
+    srv2_log = path / "hy2-0rtt-srv2.log"
+    env = dict(os.environ, NEKOCORE_QUIC_IDLE_MS="800")
+
+    with open(cli_log, "wb") as clf, open(srv1_log, "wb") as s1f:
+        srv1 = subprocess.Popen([server_bin, "run", "-c", "server-0rtt.json", "-v"],
+                                cwd=path, stderr=s1f, stdout=subprocess.DEVNULL)
+        cli = subprocess.Popen([binary, "run", "-c", "client-0rtt.json", "--ca", "test.pem", "-v"],
+                               cwd=path, env=env, stderr=clf, stdout=subprocess.DEVNULL)
+        srv2 = None
+        try:
+            wait_udp(srv1, port)
+            # Phase 1: Initial 1-RTT handshake -> server issues TLS 1.3 ticket
+            transfer(cli, http, tcp.server_address[1])
+            udp_transfer(cli, socks, udp.server_address[1])
+
+            # Phase 2: Let QUIC idle timeout fire -> reconnect must use & accept 0-RTT
+            time.sleep(1.3)
+            transfer(cli, http, tcp.server_address[1])
+            udp_transfer(cli, socks, udp.server_address[1])
+
+            # Phase 3: Restart server on same port (fresh ticket key) -> 0-RTT rejected,
+            # client must transparently fall back to 1-RTT and succeed.
+            srv1.terminate()
+            srv1.wait(timeout=5)
+            time.sleep(1.3)
+            with open(srv2_log, "wb") as s2f:
+                srv2 = subprocess.Popen([server_bin, "run", "-c", "server-0rtt.json", "-v"],
+                                        cwd=path, stderr=s2f, stdout=subprocess.DEVNULL)
+                wait_udp(srv2, port)
+                transfer(cli, http, tcp.server_address[1])
+                udp_transfer(cli, socks, udp.server_address[1])
+
+                # Phase 4: Next idle reconnect to srv2 must succeed with 0-RTT again
+                time.sleep(1.3)
+                transfer(cli, http, tcp.server_address[1])
+                srv2.terminate()
+                srv2.wait(timeout=5)
+                srv2 = None
+        finally:
+            cli.terminate()
+            try:
+                cli.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cli.kill()
+            if srv1.poll() is None:
+                srv1.terminate()
+                srv1.wait(timeout=5)
+            if srv2 is not None and srv2.poll() is None:
+                srv2.terminate()
+                srv2.wait(timeout=5)
+
+    clog = cli_log.read_text(errors="replace")
+    s1log = srv1_log.read_text(errors="replace")
+    s2log = srv2_log.read_text(errors="replace")
+    assert clog.count("hy2: 0-RTT accepted by server") >= 2, f"expected >=2 hy2 0-RTT accepts:\n{clog}"
+    assert "hy2: 0-RTT rejected by server" in clog, f"expected hy2 0-RTT rejection fallback:\n{clog}"
+    assert "hy2 0-RTT accepted" in s1log, f"expected srv1 0-RTT rx:\n{s1log}"
+    assert "hy2 0-RTT accepted" in s2log, f"expected srv2 0-RTT rx:\n{s2log}"
+    print("hy2 0-RTT resumption + server-restart rejection fallback ok", flush=True)
 
 
 if __name__ == "__main__":

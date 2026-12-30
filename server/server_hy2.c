@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -390,6 +391,87 @@ static size_t build_tcp_reply(uint8_t *buf, size_t cap, int status, const char *
 }
 
 /* ------------------------------------------------------------------ */
+/* Authenticated QUIC session ticket encryption (picotls & unit tests) */
+/* ------------------------------------------------------------------ */
+
+static const uint8_t NK_QUIC_TICKET_AAD[] = "nk-quic-ticket-v1";
+
+int nk_srv_quic_ticket_seal(const uint8_t key[32], uint32_t quic_ver, const uint8_t *in,
+                            size_t inlen, uint8_t *out, size_t outcap, size_t *outlen)
+{
+    if (!key || !out || !outlen || (!in && inlen > 0) || inlen > 16384)
+        return -1;
+    size_t ptlen = inlen + 4;
+    size_t need = 12 + ptlen + 16;
+    if (outcap < need)
+        return -1;
+    uint8_t *pt = (uint8_t *)malloc(ptlen);
+    if (!pt)
+        return -1;
+    if (inlen > 0)
+        memcpy(pt, in, inlen);
+    uint32_t ver_be = htonl(quic_ver);
+    memcpy(pt + inlen, &ver_be, 4);
+
+    if (nk_rand_bytes(out, 12) != 0) {
+        nk_memzero(pt, ptlen);
+        free(pt);
+        return -1;
+    }
+    size_t ctlen = outcap - 12;
+    int rc = nk_aead_seal(NK_AEAD_CHACHA20POLY1305, key, out, NK_QUIC_TICKET_AAD,
+                          sizeof(NK_QUIC_TICKET_AAD) - 1, pt, ptlen, out + 12, &ctlen);
+    nk_memzero(pt, ptlen);
+    free(pt);
+    if (rc != 0)
+        return -1;
+    *outlen = 12 + ctlen;
+    return 0;
+}
+
+int nk_srv_quic_ticket_open(const uint8_t key[32], uint32_t expected_ver, const uint8_t *in,
+                            size_t inlen, uint8_t *out, size_t outcap, size_t *outlen)
+{
+    if (!key || !in || !out || !outlen)
+        return -1;
+    if (inlen < 12 + 4 + 16 || inlen > 12 + 16384 + 4 + 16)
+        return -1;
+    size_t ptcap = inlen - 12 - 16;
+    if (outcap < ptcap - 4)
+        return -1;
+    uint8_t *pt = (uint8_t *)malloc(ptcap);
+    if (!pt)
+        return -1;
+    size_t ptlen = ptcap;
+    int rc = nk_aead_open(NK_AEAD_CHACHA20POLY1305, key, in, NK_QUIC_TICKET_AAD,
+                          sizeof(NK_QUIC_TICKET_AAD) - 1, in + 12, inlen - 12, pt, &ptlen);
+    if (rc != 0 || ptlen < 4) {
+        nk_memzero(pt, ptcap);
+        free(pt);
+        return -1;
+    }
+    uint32_t ver_be = 0;
+    memcpy(&ver_be, pt + ptlen - 4, 4);
+    if (ntohl(ver_be) != expected_ver) {
+        nk_memzero(pt, ptcap);
+        free(pt);
+        return -1;
+    }
+    size_t datalen = ptlen - 4;
+    if (datalen > outcap) {
+        nk_memzero(pt, ptcap);
+        free(pt);
+        return -1;
+    }
+    if (datalen > 0)
+        memcpy(out, pt, datalen);
+    nk_memzero(pt, ptcap);
+    free(pt);
+    *outlen = datalen;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* TLS context (OpenSSL 3.5 or mbedTLS/picotls)                        */
 /* ------------------------------------------------------------------ */
 
@@ -411,6 +493,53 @@ static int alpn_select_h3(SSL *ssl, const unsigned char **out, unsigned char *ou
         OPENSSL_NPN_NEGOTIATED)
         return SSL_TLSEXT_ERR_OK;
     return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static int ossl_gen_ticket_cb(SSL *ssl, void *arg)
+{
+    (void)arg;
+    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)SSL_get_app_data(ssl);
+    ngtcp2_conn *conn = ref ? ref->get_conn(ref) : NULL;
+    if (!conn)
+        return 0;
+    uint32_t ver = htonl(ngtcp2_conn_get_negotiated_version2(conn));
+    SSL_SESSION *sess = SSL_get0_session(ssl);
+    if (!sess || !SSL_SESSION_set1_ticket_appdata(sess, &ver, sizeof(ver)))
+        return 0;
+    return 1;
+}
+
+static SSL_TICKET_RETURN ossl_decrypt_ticket_cb(SSL *ssl, SSL_SESSION *session,
+                                                const unsigned char *keyname, size_t keynamelen,
+                                                SSL_TICKET_STATUS status, void *arg)
+{
+    (void)keyname;
+    (void)keynamelen;
+    (void)arg;
+    switch (status) {
+    case SSL_TICKET_EMPTY:
+    case SSL_TICKET_NO_DECRYPT:
+        return SSL_TICKET_RETURN_IGNORE_RENEW;
+    default:
+        break;
+    }
+
+    void *pver = NULL;
+    size_t verlen = 0;
+    uint32_t ver = 0;
+    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)SSL_get_app_data(ssl);
+    ngtcp2_conn *conn = ref ? ref->get_conn(ref) : NULL;
+    if (!conn || !SSL_SESSION_get0_ticket_appdata(session, &pver, &verlen) ||
+        verlen != sizeof(ver)) {
+        return status == SSL_TICKET_SUCCESS ? SSL_TICKET_RETURN_IGNORE
+                                            : SSL_TICKET_RETURN_IGNORE_RENEW;
+    }
+    memcpy(&ver, pver, sizeof(ver));
+    if (ngtcp2_conn_get_client_chosen_version2(conn) != ntohl(ver)) {
+        return status == SSL_TICKET_SUCCESS ? SSL_TICKET_RETURN_IGNORE
+                                            : SSL_TICKET_RETURN_IGNORE_RENEW;
+    }
+    return status == SSL_TICKET_SUCCESS ? SSL_TICKET_RETURN_USE : SSL_TICKET_RETURN_USE_RENEW;
 }
 
 struct nk_srv_hy2_ctx {
@@ -441,11 +570,12 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
     }
     SSL_CTX_set_min_proto_version(ctx->ssl_ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(ctx->ssl_ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_early_data(ctx->ssl_ctx, UINT32_MAX);
     if (nk_prefer_aes()) {
         (void)SSL_CTX_set_ciphersuites(
             ctx->ssl_ctx,
             "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384");
-        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE
+        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_ANTI_REPLAY
 #ifdef SSL_OP_PRIORITIZE_CHACHA
                                               | SSL_OP_PRIORITIZE_CHACHA
 #endif
@@ -454,7 +584,7 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
         (void)SSL_CTX_set_ciphersuites(
             ctx->ssl_ctx,
             "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
-        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);
+        SSL_CTX_set_options(ctx->ssl_ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_ANTI_REPLAY);
     }
     if (SSL_CTX_use_certificate_chain_file(ctx->ssl_ctx, inb->cert_file) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx->ssl_ctx, inb->key_file, SSL_FILETYPE_PEM) != 1 ||
@@ -465,6 +595,10 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
         free(ctx);
         return NULL;
     }
+    static const unsigned char sid_ctx[] = "nekoserver-quic";
+    SSL_CTX_set_session_id_context(ctx->ssl_ctx, sid_ctx, sizeof(sid_ctx) - 1);
+    SSL_CTX_set_num_tickets(ctx->ssl_ctx, 2);
+    SSL_CTX_set_session_ticket_cb(ctx->ssl_ctx, ossl_gen_ticket_cb, ossl_decrypt_ticket_cb, NULL);
     SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx, alpn_select_h3, NULL);
     return ctx;
 }
@@ -592,6 +726,7 @@ static int ptls_on_ch(ptls_on_client_hello_t *self, ptls_t *tls,
 struct nk_srv_hy2_ctx {
     ptls_context_t ptls_ctx;
     ptls_on_client_hello_t on_ch;
+    ptls_encrypt_ticket_t encrypt_ticket;
     mbed_ptls_signer signer;
     mbedtls_x509_crt crt;
     mbedtls_pk_context pk;
@@ -600,8 +735,46 @@ struct nk_srv_hy2_ctx {
     pthread_mutex_t mu;
     ptls_iovec_t certs[16];
     size_t ncerts;
+    uint8_t ticket_key[32];
     int cc_algo;
 };
+
+static int mbed_ptls_encrypt_ticket(ptls_encrypt_ticket_t *self, ptls_t *tls, int is_encrypt,
+                                    ptls_buffer_t *dst, ptls_iovec_t src)
+{
+    nk_srv_hy2_ctx *ctx =
+        (nk_srv_hy2_ctx *)((char *)self - offsetof(nk_srv_hy2_ctx, encrypt_ticket));
+    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)*ptls_get_data_ptr(tls);
+    ngtcp2_conn *conn = ref ? ref->get_conn(ref) : NULL;
+    if (!conn)
+        return -1;
+
+    if (is_encrypt) {
+        size_t need = 12 + src.len + 4 + 16;
+        if (ptls_buffer_reserve(dst, need) != 0)
+            return -1;
+        size_t outlen = 0;
+        if (nk_srv_quic_ticket_seal(ctx->ticket_key, ngtcp2_conn_get_negotiated_version2(conn),
+                                    src.base, src.len, dst->base + dst->off, need, &outlen) != 0)
+            return -1;
+        dst->off += outlen;
+        return 0;
+    }
+
+    if (src.len < 12 + 4 + 16)
+        return -1;
+    size_t max_out = src.len - 12 - 4 - 16;
+    if (max_out > 0 && ptls_buffer_reserve(dst, max_out) != 0)
+        return -1;
+    size_t outlen = 0;
+    uint8_t dummy = 0;
+    if (nk_srv_quic_ticket_open(ctx->ticket_key, ngtcp2_conn_get_client_chosen_version2(conn),
+                                src.base, src.len, max_out > 0 ? dst->base + dst->off : &dummy,
+                                max_out, &outlen) != 0)
+        return -1;
+    dst->off += outlen;
+    return 0;
+}
 
 static pthread_once_t g_psa_once = PTHREAD_ONCE_INIT;
 static void init_psa_once(void)
@@ -671,6 +844,12 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
     ctx->signer.drbg = &ctx->drbg;
     ctx->signer.mu = &ctx->mu;
     ctx->on_ch.cb = ptls_on_ch;
+    ctx->encrypt_ticket.cb = mbed_ptls_encrypt_ticket;
+    if (nk_rand_bytes(ctx->ticket_key, sizeof(ctx->ticket_key)) != 0) {
+        snprintf(err, errlen, "hy2: ticket key RNG failed");
+        nk_srv_hy2_ctx_free(ctx);
+        return NULL;
+    }
 
     ctx->ptls_ctx.random_bytes = ptls_mbedtls_random_bytes;
     ctx->ptls_ctx.get_time = &ptls_get_time;
@@ -680,6 +859,9 @@ nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t 
     ctx->ptls_ctx.certificates.count = ctx->ncerts;
     ctx->ptls_ctx.sign_certificate = &ctx->signer.super;
     ctx->ptls_ctx.on_client_hello = &ctx->on_ch;
+    ctx->ptls_ctx.ticket_lifetime = 86400;
+    ctx->ptls_ctx.require_dhe_on_psk = 1;
+    ctx->ptls_ctx.encrypt_ticket = &ctx->encrypt_ticket;
 
     if (ngtcp2_crypto_picotls_configure_server_context(&ctx->ptls_ctx) != 0) {
         snprintf(err, errlen, "hy2: picotls server context config failed");
@@ -693,6 +875,7 @@ void nk_srv_hy2_ctx_free(nk_srv_hy2_ctx *ctx)
 {
     if (!ctx)
         return;
+    nk_memzero(ctx->ticket_key, sizeof(ctx->ticket_key));
     mbedtls_x509_crt_free(&ctx->crt);
     mbedtls_pk_free(&ctx->pk);
     mbedtls_ctr_drbg_free(&ctx->drbg);
@@ -811,6 +994,7 @@ struct hy2_conn {
 
     int authed;
     int brutal_active;
+    int early_data_rx;
     char email[128];
     int dropped;
     int registered;
@@ -1507,6 +1691,9 @@ static int cb_remove_cid(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user_da
 static int cb_handshake_completed(ngtcp2_conn *conn, void *user_data)
 {
     hy2_conn *c = (hy2_conn *)user_data;
+    if (c->early_data_rx) {
+        NK_LOGD("[%s] hy2 0-RTT accepted ip=%s", c->srv->inb->tag, c->client_ip);
+    }
     /* Open HTTP/3 server control unidirectional stream + SETTINGS (H3_DATAGRAM=1) */
     int64_t sid = -1;
     if (ngtcp2_conn_open_uni_stream(conn, &sid, NULL) == 0 && sid >= 0) {
@@ -1545,6 +1732,8 @@ static int cb_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t stream
 {
     (void)offset;
     hy2_conn *c = (hy2_conn *)user_data;
+    if (flags & NGTCP2_STREAM_DATA_FLAG_0RTT)
+        c->early_data_rx = 1;
     int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
     hy2_stream *st = (hy2_stream *)stream_user_data;
     if (!st) {
@@ -1992,6 +2181,7 @@ static hy2_conn *accept_quic_conn(hy2_server *srv, const ngtcp2_version_cid *vc,
         conn_destroy(srv, c);
         return NULL;
     }
+    SSL_set_quic_tls_early_data_enabled(c->ssl, 1);
     ngtcp2_conn_set_tls_native_handle(c->conn, c->ossl_ctx);
 #else
     ngtcp2_crypto_picotls_ctx_init(&c->cptls);
@@ -2855,6 +3045,7 @@ int nk_srv_quic_attach_tls(nk_srv_hy2_ctx *ctx, void *qconn_ptr, void **tls_stat
     }
     SSL_set_accept_state(st->ssl);
     SSL_set_app_data(st->ssl, &st->conn_ref);
+    SSL_set_quic_tls_early_data_enabled(st->ssl, 1);
     ngtcp2_conn_set_tls_native_handle(qconn, st->ossl_ctx);
 #else
     st->cptls.ptls = ptls_server_new(&ctx->ptls_ctx);

@@ -118,6 +118,7 @@ struct h3_srv_conn {
 
     uint64_t max_bidi_streams;
     int brutal_active;
+    int early_data_rx;
     int dead;
 
     h3_srv_stream *streams;
@@ -797,6 +798,9 @@ static int qs_cb_handshake_completed(ngtcp2_conn *conn, void *user_data)
 {
     (void)conn;
     h3_srv_conn *c = (h3_srv_conn *)user_data;
+    if (c->early_data_rx) {
+        NK_LOGD("[%s] h3 0-RTT accepted ip=%s", c->srv->inb->tag, c->client_ip);
+    }
     if (h3s_setup_h3(c) != 0)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     return 0;
@@ -809,6 +813,8 @@ static int qs_cb_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t str
     (void)offset;
     (void)stream_user_data;
     h3_srv_conn *c = (h3_srv_conn *)user_data;
+    if (flags & NGTCP2_STREAM_DATA_FLAG_0RTT)
+        c->early_data_rx = 1;
     if (!c->h3conn && h3s_setup_h3(c) != 0)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;

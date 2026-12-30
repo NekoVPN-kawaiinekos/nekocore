@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifdef NK_HY2
 #include "hy2_tls.h"
+#include <stddef.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/md.h>
 #include <mbedtls/oid.h>
@@ -87,9 +88,26 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref)
     return ref->user_data;
 }
 
-int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file,
-                     int verify)
+static int save_ticket_cb(ptls_save_ticket_t *self, ptls_t *tls, ptls_iovec_t input,
+                          const ptls_save_ticket_properties_t *props)
 {
+    (void)tls;
+    hy2_tls *t = (hy2_tls *)((char *)self - offsetof(hy2_tls, saver));
+    if (t->zero_rtt && input.base && input.len > 0 && input.len <= NK_QUIC_0RTT_TICKET_MAX) {
+        memcpy(t->zero_rtt->ticket, input.base, input.len);
+        t->zero_rtt->ticket_len = input.len;
+        t->zero_rtt->allow_early_data = (props && props->early_data) ? 1 : 0;
+        NK_LOGD("quic: saved TLS 1.3 session ticket (%zuB, early_data=%d)", input.len,
+                t->zero_rtt->allow_early_data);
+    }
+    return 0;
+}
+
+int hy2_tls_start_0rtt(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file,
+                       int verify, nk_quic_0rtt *zero_rtt, int *using_0rtt)
+{
+    if (using_0rtt)
+        *using_0rtt = 0;
     if (!name || !*name || !nk_mbed_rng())
         return -1;
     static ptls_key_exchange_algorithm_t *groups[] = {
@@ -104,6 +122,9 @@ int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char
         &ptls_mbedtls_aes256gcmsha384, NULL
     };
     t->name = name;
+    t->zero_rtt = zero_rtt;
+    t->ticket_copy = NULL;
+    t->ticket_copy_len = 0;
     mbedtls_x509_crt_init(&t->custom);
     if (verify) {
         if (ca_file && *ca_file) {
@@ -125,6 +146,11 @@ int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char
     t->ctx.get_time = &ptls_get_time;
     t->ctx.key_exchanges = groups;
     t->ctx.cipher_suites = nk_prefer_aes() ? aes_first : suites;
+    if (zero_rtt) {
+        t->saver.cb = save_ticket_cb;
+        t->ctx.save_ticket = &t->saver;
+        t->ctx.require_dhe_on_psk = 1;
+    }
     if (ngtcp2_crypto_picotls_configure_client_context(&t->ctx))
         return -1;
     ptls_t *ptls = t->session.ptls = ptls_client_new(&t->ctx);
@@ -140,8 +166,25 @@ int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char
     t->alpn = ptls_iovec_init("h3", 2);
     t->session.handshake_properties.client.negotiated_protocols.list = &t->alpn;
     t->session.handshake_properties.client.negotiated_protocols.count = 1;
+    if (zero_rtt && zero_rtt->ticket_len > 0 && zero_rtt->ticket_len <= NK_QUIC_0RTT_TICKET_MAX) {
+        t->ticket_copy = (uint8_t *)malloc(zero_rtt->ticket_len);
+        if (t->ticket_copy) {
+            memcpy(t->ticket_copy, zero_rtt->ticket, zero_rtt->ticket_len);
+            t->ticket_copy_len = zero_rtt->ticket_len;
+            t->session.handshake_properties.client.session_ticket =
+                ptls_iovec_init(t->ticket_copy, t->ticket_copy_len);
+            if (using_0rtt && nk_quic_0rtt_ready(zero_rtt))
+                *using_0rtt = 1;
+        }
+    }
     ngtcp2_conn_set_tls_native_handle(conn, &t->session);
     return 0;
+}
+
+int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file,
+                     int verify)
+{
+    return hy2_tls_start_0rtt(t, conn, name, ca_file, verify, NULL, NULL);
 }
 
 int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file)
@@ -149,11 +192,23 @@ int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *c
     return hy2_tls_start_ex(t, conn, name, ca_file, 1);
 }
 
+int hy2_tls_early_data_accepted(const hy2_tls *t)
+{
+    return t &&
+           t->session.handshake_properties.client.early_data_acceptance == PTLS_EARLY_DATA_ACCEPTED;
+}
+
 void hy2_tls_dispose(hy2_tls *t)
 {
     ngtcp2_crypto_picotls_deconfigure_session(&t->session);
     if (t->session.ptls)
         ptls_free(t->session.ptls);
+    if (t->ticket_copy) {
+        nk_memzero(t->ticket_copy, t->ticket_copy_len);
+        free(t->ticket_copy);
+        t->ticket_copy = NULL;
+        t->ticket_copy_len = 0;
+    }
     mbedtls_x509_crt_free(&t->custom);
 }
 #endif

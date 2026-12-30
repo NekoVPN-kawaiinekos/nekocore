@@ -529,6 +529,51 @@ static void test_xudp_wire(void)
     printf("  xudp wire parse & reply encode: OK\n");
 }
 
+#ifdef NK_HY2
+static void test_quic_ticket_aead(void)
+{
+    uint8_t key[32], wrong_key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)(0x40 + i);
+        wrong_key[i] = (uint8_t)(0x80 + i);
+    }
+    const uint8_t pt[] = "picotls-session-ticket-payload-0123456789";
+    uint8_t ct[256], out[256];
+    size_t ctlen = 0, outlen = 0;
+
+    if (nk_srv_quic_ticket_seal(key, 0x00000001u, pt, sizeof(pt), ct, sizeof(ct), &ctlen) != 0)
+        exit(1);
+    if (ctlen != 12 + sizeof(pt) + 4 + 16)
+        exit(1);
+
+    /* Valid decrypt */
+    if (nk_srv_quic_ticket_open(key, 0x00000001u, ct, ctlen, out, sizeof(out), &outlen) != 0)
+        exit(1);
+    if (outlen != sizeof(pt) || memcmp(out, pt, sizeof(pt)) != 0)
+        exit(1);
+
+    /* Wrong key must fail */
+    if (nk_srv_quic_ticket_open(wrong_key, 0x00000001u, ct, ctlen, out, sizeof(out), &outlen) == 0)
+        exit(1);
+
+    /* Wrong QUIC version must fail */
+    if (nk_srv_quic_ticket_open(key, 0x6b3343cfu, ct, ctlen, out, sizeof(out), &outlen) == 0)
+        exit(1);
+
+    /* Tampered ciphertext must fail */
+    ct[15] ^= 0x01;
+    if (nk_srv_quic_ticket_open(key, 0x00000001u, ct, ctlen, out, sizeof(out), &outlen) == 0)
+        exit(1);
+    ct[15] ^= 0x01;
+
+    /* Truncated input must fail */
+    if (nk_srv_quic_ticket_open(key, 0x00000001u, ct, 20, out, sizeof(out), &outlen) == 0)
+        exit(1);
+
+    printf("  quic session ticket AEAD & version binding: OK\n");
+}
+#endif
+
 int main(void)
 {
     test_ed25519_rfc8032();
@@ -541,6 +586,9 @@ int main(void)
     test_vless_decryption_config();
     test_xhttp_h3_server_config();
     test_xudp_wire();
+#ifdef NK_HY2
+    test_quic_ticket_aead();
+#endif
     printf("All server unit tests passed!\n");
     return 0;
 }

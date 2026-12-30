@@ -387,6 +387,10 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
 int nk_srv_quic_cc_algo(const nk_srv_hy2_ctx *ctx);
 int nk_srv_quic_attach_tls(nk_srv_hy2_ctx *ctx, void *qconn, void **tls_state_out);
 void nk_srv_quic_detach_tls(void *tls_state);
+int nk_srv_quic_ticket_seal(const uint8_t key[32], uint32_t quic_ver, const uint8_t *in,
+                            size_t inlen, uint8_t *out, size_t outcap, size_t *outlen);
+int nk_srv_quic_ticket_open(const uint8_t key[32], uint32_t expected_ver, const uint8_t *in,
+                            size_t inlen, uint8_t *out, size_t outcap, size_t *outlen);
 
 /* HTTP/3 XHTTP server (server_h3.c, enabled with QUIC=1) */
 void nk_srv_h3_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, volatile int *stop);
