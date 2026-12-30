@@ -71,6 +71,25 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
     (void)stop;
 }
 
+int nk_srv_quic_cc_algo(const nk_srv_hy2_ctx *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+int nk_srv_quic_attach_tls(nk_srv_hy2_ctx *ctx, void *qconn, void **tls_state_out)
+{
+    (void)ctx;
+    (void)qconn;
+    (void)tls_state_out;
+    return -1;
+}
+
+void nk_srv_quic_detach_tls(void *tls_state)
+{
+    (void)tls_state;
+}
+
 #else /* NK_HY2 */
 
 #include <nghttp3/nghttp3.h>
@@ -2795,6 +2814,85 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
     close(srv.wake_pipe[1]);
     close(srv.udp_fd);
     nk_udpmask_free(srv.mask);
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared QUIC TLS attachment helpers for server_h3.c                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    ngtcp2_crypto_conn_ref conn_ref;
+#ifdef NK_TLS_OPENSSL
+    SSL *ssl;
+    ngtcp2_crypto_ossl_ctx *ossl_ctx;
+#else
+    ngtcp2_crypto_picotls_ctx cptls;
+    ptls_raw_extension_t exts[2];
+#endif
+} srv_quic_tls_state;
+
+int nk_srv_quic_cc_algo(const nk_srv_hy2_ctx *ctx)
+{
+    return ctx ? ctx->cc_algo : NGTCP2_CC_ALGO_BBR;
+}
+
+int nk_srv_quic_attach_tls(nk_srv_hy2_ctx *ctx, void *qconn_ptr, void **tls_state_out)
+{
+    if (!ctx || !qconn_ptr || !tls_state_out)
+        return -1;
+    ngtcp2_conn *qconn = (ngtcp2_conn *)qconn_ptr;
+    srv_quic_tls_state *st = (srv_quic_tls_state *)calloc(1, sizeof(*st));
+    if (!st)
+        return -1;
+    st->conn_ref.get_conn = cb_get_conn;
+    st->conn_ref.user_data = qconn;
+#ifdef NK_TLS_OPENSSL
+    st->ssl = SSL_new(ctx->ssl_ctx);
+    if (!st->ssl || ngtcp2_crypto_ossl_configure_server_session(st->ssl) != 0 ||
+        ngtcp2_crypto_ossl_ctx_new(&st->ossl_ctx, st->ssl) != 0) {
+        nk_srv_quic_detach_tls(st);
+        return -1;
+    }
+    SSL_set_accept_state(st->ssl);
+    SSL_set_app_data(st->ssl, &st->conn_ref);
+    ngtcp2_conn_set_tls_native_handle(qconn, st->ossl_ctx);
+#else
+    st->cptls.ptls = ptls_server_new(&ctx->ptls_ctx);
+    if (!st->cptls.ptls) {
+        nk_srv_quic_detach_tls(st);
+        return -1;
+    }
+    *ptls_get_data_ptr(st->cptls.ptls) = &st->conn_ref;
+    st->exts[0].type = st->exts[1].type = UINT16_MAX;
+    st->cptls.handshake_properties.additional_extensions = st->exts;
+    if (ngtcp2_crypto_picotls_configure_server_session(&st->cptls) != 0) {
+        nk_srv_quic_detach_tls(st);
+        return -1;
+    }
+    ngtcp2_conn_set_tls_native_handle(qconn, &st->cptls);
+#endif
+    *tls_state_out = st;
+    return 0;
+}
+
+void nk_srv_quic_detach_tls(void *tls_state)
+{
+    srv_quic_tls_state *st = (srv_quic_tls_state *)tls_state;
+    if (!st)
+        return;
+#ifdef NK_TLS_OPENSSL
+    if (st->ssl) {
+        SSL_set_app_data(st->ssl, NULL);
+        SSL_free(st->ssl);
+    }
+    if (st->ossl_ctx)
+        ngtcp2_crypto_ossl_ctx_del(st->ossl_ctx);
+#else
+    ngtcp2_crypto_picotls_deconfigure_session(&st->cptls);
+    if (st->cptls.ptls)
+        ptls_free(st->cptls.ptls);
+#endif
+    free(st);
 }
 
 #endif /* NK_HY2 */

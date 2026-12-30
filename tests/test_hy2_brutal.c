@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "hy2_brutal.h"
+#include "h3mux.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +57,17 @@ static void test_quic_cc_valid(void)
     CHECK(!nk_quic_cc_valid(""));
     CHECK(!nk_quic_cc_valid(NULL));
     CHECK(!nk_quic_cc_valid("westwood"));
+
+    CHECK(nk_alpn_is_h3("h3"));
+    CHECK(nk_alpn_is_h3(" H3 "));
+    CHECK(!nk_alpn_is_h3("h3,h2"));
+    CHECK(!nk_alpn_is_h3("h2"));
+    CHECK(!nk_alpn_is_h3(NULL));
+    CHECK(nk_alpn_has_h3("h3"));
+    CHECK(nk_alpn_has_h3("h2, h3"));
+    CHECK(nk_alpn_has_h3("h3,http/1.1"));
+    CHECK(!nk_alpn_has_h3("h2,http/1.1"));
+    CHECK(!nk_alpn_has_h3("h30"));
 }
 
 static void test_brutal_math_and_window(void)

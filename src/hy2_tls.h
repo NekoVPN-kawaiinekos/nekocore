@@ -19,5 +19,7 @@ typedef struct {
 } hy2_tls;
 
 int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file);
+int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file,
+                     int verify);
 void hy2_tls_dispose(hy2_tls *t);
 #endif

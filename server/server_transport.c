@@ -470,7 +470,7 @@ static void serve_ws_or_httpupgrade(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         "Upgrade: websocket\r\n\r\n");
     } else {
         char concat[256];
-        snprintf(concat, sizeof(concat), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
+        snprintf(concat, sizeof(concat), "%.128s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
         uint8_t digest[20];
         char accept[64];
         sha1_hash(concat, strlen(concat), digest);
@@ -1115,7 +1115,8 @@ static void parse_xhttp_route(const nk_srv_inbound *inb, const nk_srv_http_req *
     if (!out->session[0]) {
         const char *h = req_header(req, "X-Session");
         if (h && *h)
-            snprintf(out->session, sizeof(out->session), "%s", h);
+            snprintf(out->session, sizeof(out->session), "%.*s",
+                     (int)(sizeof(out->session) - 1), h);
         else if (!query_param(req->path, "x_session", out->session, sizeof(out->session)))
             cookie_param(req, "x_session", out->session, sizeof(out->session));
     }
@@ -1123,7 +1124,7 @@ static void parse_xhttp_route(const nk_srv_inbound *inb, const nk_srv_http_req *
         char sq[32] = { 0 };
         const char *h = req_header(req, "X-Seq");
         if (h && *h)
-            snprintf(sq, sizeof(sq), "%s", h);
+            snprintf(sq, sizeof(sq), "%.*s", (int)(sizeof(sq) - 1), h);
         else if (!query_param(req->path, "x_seq", sq, sizeof(sq)))
             cookie_param(req, "x_seq", sq, sizeof(sq));
         if (sq[0] && isdigit((unsigned char)sq[0])) {
@@ -1214,19 +1215,27 @@ static uint8_t *extract_nonbody_data(const nk_srv_http_req *req, size_t *out_len
 /* XHTTP over HTTP/2                                                   */
 /* ------------------------------------------------------------------ */
 
-static ssize_t h2_vs_read(void *ctx, void *buf, size_t len)
+typedef struct {
+    void *st;
+    const nk_srv_http_stream_ops *ops;
+} mux_vs_ctx;
+
+static ssize_t mux_vs_read(void *ctx, void *buf, size_t len)
 {
-    return nk_srv_h2_read((nk_srv_h2_stream *)ctx, buf, len);
+    mux_vs_ctx *m = (mux_vs_ctx *)ctx;
+    return m->ops->read(m->st, buf, len);
 }
 
-static int h2_vs_write(void *ctx, const void *buf, size_t len)
+static int mux_vs_write(void *ctx, const void *buf, size_t len)
 {
-    return nk_srv_h2_write((nk_srv_h2_stream *)ctx, buf, len);
+    mux_vs_ctx *m = (mux_vs_ctx *)ctx;
+    return m->ops->write(m->st, buf, len);
 }
 
 typedef struct {
     xhttp_sess *sess;
-    nk_srv_h2_stream *h2_down;
+    void *mux_down;
+    const nk_srv_http_stream_ops *mux_ops;
     nk_srv_stream *h1_down;
 } xhttp_down_ctx;
 
@@ -1240,8 +1249,8 @@ static int xhttp_down_write(void *ctx, const void *buf, size_t len)
     xhttp_down_ctx *d = (xhttp_down_ctx *)ctx;
     if (len == 0)
         return 0;
-    if (d->h2_down)
-        return nk_srv_h2_write(d->h2_down, buf, len);
+    if (d->mux_down && d->mux_ops)
+        return d->mux_ops->write(d->mux_down, buf, len);
     char prefix[32];
     int pn = snprintf(prefix, sizeof(prefix), "%zx\r\n", len);
     if (nk_srv_stream_write_all(d->h1_down, prefix, (size_t)pn) != 0 ||
@@ -1251,30 +1260,47 @@ static int xhttp_down_write(void *ctx, const void *buf, size_t len)
     return 0;
 }
 
-static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, void *user)
+static void pick_client_ip_str(const nk_srv_http_req *req, const char *peer_ip, char out[48])
 {
-    h2_dispatch_ctx *dc = (h2_dispatch_ctx *)user;
+    const char *xff = req ? req_header(req, "X-Forwarded-For") : NULL;
+    if (xff && *xff) {
+        size_t n = strcspn(xff, ", ");
+        if (n > 0 && n < 48) {
+            memcpy(out, xff, n);
+            out[n] = '\0';
+            return;
+        }
+    }
+    snprintf(out, 48, "%s", peer_ip ? peer_ip : "");
+}
+
+void nk_srv_xhttp_handle_mux_req(nk_srv_cfg *cfg, nk_srv_inbound *inb,
+                                 const nk_srv_http_req *req, const char *peer_ip,
+                                 void *st, const nk_srv_http_stream_ops *ops,
+                                 volatile int *stop)
+{
     xhttp_route rt;
-    parse_xhttp_route(dc->inb, req, &rt);
+    parse_xhttp_route(inb, req, &rt);
     if (!rt.ok) {
-        nk_srv_h2_send_response(st, 404, NULL, 1);
+        ops->send_response(st, 404, NULL, 1);
         return;
     }
 
     /* Case 1: stream-one (no session ID) */
     if (!rt.session[0]) {
-        if (nk_srv_h2_send_response(st, 200, "application/grpc", 0) != 0)
+        if (ops->send_response(st, 200, "application/grpc", 0) != 0)
             return;
-        nk_srv_vstream vs = { st, h2_vs_read, h2_vs_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
-        pick_client_ip(req, dc->s, vs.client_ip);
-        nk_srv_vless_serve(dc->cfg, dc->inb, &vs, dc->stop);
-        nk_srv_h2_finish(st, 0);
+        mux_vs_ctx mctx = { st, ops };
+        nk_srv_vstream vs = { &mctx, mux_vs_read, mux_vs_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
+        pick_client_ip_str(req, peer_ip, vs.client_ip);
+        nk_srv_vless_serve(cfg, inb, &vs, stop);
+        ops->finish(st, 0);
         return;
     }
 
-    xhttp_sess *sess = hub_get_or_create(dc->inb->xhttp_hub, rt.session);
+    xhttp_sess *sess = hub_get_or_create(inb->xhttp_hub, rt.session);
     if (!sess) {
-        nk_srv_h2_send_response(st, 503, NULL, 1);
+        ops->send_response(st, 503, NULL, 1);
         return;
     }
 
@@ -1284,11 +1310,11 @@ static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, v
         uint8_t *data = NULL;
         uint8_t tmp[16384];
         for (;;) {
-            ssize_t n = nk_srv_h2_read(st, tmp, sizeof(tmp));
+            ssize_t n = ops->read(st, tmp, sizeof(tmp));
             if (n < 0) {
                 free(data);
                 sess_unref(sess);
-                nk_srv_h2_send_response(st, 400, NULL, 1);
+                ops->send_response(st, 400, NULL, 1);
                 return;
             }
             if (n == 0)
@@ -1296,7 +1322,7 @@ static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, v
             if (dlen + (size_t)n > 2u * 1024u * 1024u) {
                 free(data);
                 sess_unref(sess);
-                nk_srv_h2_send_response(st, 413, NULL, 1);
+                ops->send_response(st, 413, NULL, 1);
                 return;
             }
             if (dlen + (size_t)n > dcap) {
@@ -1319,15 +1345,15 @@ static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, v
         int rc = sess_push_seq(sess, rt.seq, data ? data : (const uint8_t *)"", dlen);
         free(data);
         sess_unref(sess);
-        nk_srv_h2_send_response(st, rc == 0 ? 200 : 400, NULL, 1);
+        ops->send_response(st, rc == 0 ? 200 : 400, NULL, 1);
         return;
     }
 
-    /* Case 3: stream-up upload (POST with session, no seq) */
+    /* Case 3: stream-up upload (POST/PUT with session, no seq) */
     if (!strcasecmp(req->method, "POST") || !strcasecmp(req->method, "PUT")) {
         uint8_t tmp[16384];
         for (;;) {
-            ssize_t n = nk_srv_h2_read(st, tmp, sizeof(tmp));
+            ssize_t n = ops->read(st, tmp, sizeof(tmp));
             if (n <= 0)
                 break;
             pthread_mutex_lock(&sess->mu);
@@ -1341,23 +1367,57 @@ static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, v
         pthread_cond_broadcast(&sess->cv);
         pthread_mutex_unlock(&sess->mu);
         sess_unref(sess);
-        nk_srv_h2_send_response(st, 200, NULL, 1);
+        ops->send_response(st, 200, NULL, 1);
         return;
     }
 
     /* Case 4: download stream (GET /<base>/<session>) */
-    if (nk_srv_h2_send_response(st, 200, "application/octet-stream", 0) != 0) {
-        hub_remove(dc->inb->xhttp_hub, sess);
+    if (ops->send_response(st, 200, "application/octet-stream", 0) != 0) {
+        hub_remove(inb->xhttp_hub, sess);
         sess_unref(sess);
         return;
     }
-    xhttp_down_ctx dctx = { sess, st, NULL };
+    xhttp_down_ctx dctx = { sess, st, ops, NULL };
     nk_srv_vstream vs = { &dctx, xhttp_down_read, xhttp_down_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
-    pick_client_ip(req, dc->s, vs.client_ip);
-    nk_srv_vless_serve(dc->cfg, dc->inb, &vs, dc->stop);
-    hub_remove(dc->inb->xhttp_hub, sess);
+    pick_client_ip_str(req, peer_ip, vs.client_ip);
+    nk_srv_vless_serve(cfg, inb, &vs, stop);
+    hub_remove(inb->xhttp_hub, sess);
     sess_unref(sess);
-    nk_srv_h2_finish(st, 0);
+    ops->finish(st, 0);
+}
+
+static int h2_ops_send_response(void *st, int status, const char *ct, int end_stream)
+{
+    return nk_srv_h2_send_response((nk_srv_h2_stream *)st, status, ct, end_stream);
+}
+
+static ssize_t h2_ops_read(void *st, void *buf, size_t len)
+{
+    return nk_srv_h2_read((nk_srv_h2_stream *)st, buf, len);
+}
+
+static int h2_ops_write(void *st, const void *buf, size_t len)
+{
+    return nk_srv_h2_write((nk_srv_h2_stream *)st, buf, len);
+}
+
+static void h2_ops_finish(void *st, int send_grpc_trailers)
+{
+    nk_srv_h2_finish((nk_srv_h2_stream *)st, send_grpc_trailers);
+}
+
+static const nk_srv_http_stream_ops g_h2_stream_ops = {
+    h2_ops_send_response,
+    h2_ops_read,
+    h2_ops_write,
+    h2_ops_finish
+};
+
+static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, void *user)
+{
+    h2_dispatch_ctx *dc = (h2_dispatch_ctx *)user;
+    nk_srv_xhttp_handle_mux_req(dc->cfg, dc->inb, req, dc->s ? dc->s->client_ip : "", st,
+                                &g_h2_stream_ops, dc->stop);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1553,7 +1613,7 @@ static void serve_xhttp_h1(nk_srv_cfg *cfg, nk_srv_inbound *inb,
             "Transfer-Encoding: chunked\r\n"
             "Connection: close\r\n\r\n";
         if (nk_srv_stream_write_all(s, dl_hdr, sizeof(dl_hdr) - 1) == 0) {
-            xhttp_down_ctx dctx = { sess, NULL, s };
+            xhttp_down_ctx dctx = { sess, NULL, NULL, s };
             nk_srv_vstream vs = { &dctx, xhttp_down_read, xhttp_down_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
             snprintf(vs.client_ip, sizeof(vs.client_ip), "%s", cip);
             nk_srv_vless_serve(cfg, inb, &vs, stop);

@@ -1461,6 +1461,27 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
     }
     if (parse_finalmask_tcp(ob, nk_json_get(ss, "finalmask")) != 0)
         return -1;
+    if (ob->network == NK_NET_XHTTP) {
+        const nk_json *fm = nk_json_get(ss, "finalmask");
+        if (parse_finalmask_udp(ob, a, fm) != 0)
+            return -1;
+        const nk_json *qp = nk_json_get(fm, "quicParams");
+        const char *qcc = jstr(qp, "congestion");
+        if (qcc && *qcc) {
+            if (!nk_quic_cc_valid(qcc))
+                return -1;
+            ob->hy2_congestion = nk_arena_strdup(a, qcc);
+        }
+        if (parse_hy2_bw_json(nk_json_get(qp, "brutalUp"), 0, &ob->hy2_up_bps) != 0)
+            return -1;
+        if (parse_hy2_bw_json(nk_json_get(qp, "brutalDown"), 0, &ob->hy2_down_bps) != 0)
+            return -1;
+        if (nk_json_bool(nk_json_get(qp, "brutalDisableLossCompensation"), 0))
+            ob->hy2_brutal_no_loss_comp = 1;
+        if (ob->hy2_congestion && !strcasecmp(ob->hy2_congestion, "force-brutal") &&
+            ob->hy2_up_bps == 0)
+            return -1;
+    }
     {
         const nk_json *so = nk_json_get(ss, "sockopt");
         int mk = nk_json_int(nk_json_get(so, "mark"), 0);

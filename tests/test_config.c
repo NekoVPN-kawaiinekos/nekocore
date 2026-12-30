@@ -829,6 +829,30 @@ int main(void)
         nk_config_free(c);
     }
 
+    /* XHTTP over HTTP/3 (alpn: ["h3"] + finalmask.udp + finalmask.quicParams) */
+    {
+        const char *xhttp_h3_json =
+            "{\"outbounds\":[{\"tag\":\"xh3\",\"protocol\":\"vless\","
+            "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
+            "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\"}]}]},"
+            "\"streamSettings\":{\"network\":\"xhttp\",\"security\":\"tls\","
+            "\"xhttpSettings\":{\"path\":\"/h3\",\"mode\":\"stream-one\"},"
+            "\"tlsSettings\":{\"serverName\":\"h3.test\",\"alpn\":[\"h3\"]},"
+            "\"finalmask\":{\"udp\":[{\"type\":\"header-dtls\"}],"
+            "\"quicParams\":{\"congestion\":\"force-brutal\",\"brutalUp\":\"12 mbps\"}}}}]}";
+        nk_config *c = nk_config_load_string(xhttp_h3_json, strlen(xhttp_h3_json), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            nk_outbound *ob = &c->profiles[0].outbounds[0];
+            CHECK(ob->network == NK_NET_XHTTP && ob->security == NK_SEC_TLS);
+            CHECK(ob->alpn && !strcmp(ob->alpn, "h3"));
+            CHECK(ob->nudp_masks == 1 && ob->udp_masks[0].type == NK_UDP_MASK_HEADER_DTLS);
+            CHECK(ob->hy2_congestion && !strcmp(ob->hy2_congestion, "force-brutal"));
+            CHECK(ob->hy2_up_bps == 1500000ULL);
+        }
+        nk_config_free(c);
+    }
+
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

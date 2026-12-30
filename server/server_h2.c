@@ -355,23 +355,32 @@ static int hpack_str(const uint8_t *buf, size_t len, size_t *pos, char *out, siz
     return 0;
 }
 
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 static void req_add_hdr(nk_srv_http_req *req, const char *k, const char *v)
 {
     if (!strcmp(k, ":method")) {
-        snprintf(req->method, sizeof(req->method), "%s", v);
+        copy_str(req->method, sizeof(req->method), v);
     } else if (!strcmp(k, ":path")) {
-        snprintf(req->path, sizeof(req->path), "%s", v);
+        copy_str(req->path, sizeof(req->path), v);
     } else if (!strcmp(k, ":authority")) {
-        snprintf(req->authority, sizeof(req->authority), "%s", v);
+        copy_str(req->authority, sizeof(req->authority), v);
     } else if (!strcmp(k, ":scheme")) {
-        snprintf(req->scheme, sizeof(req->scheme), "%s", v);
+        copy_str(req->scheme, sizeof(req->scheme), v);
     } else if (req->nheaders < 64) {
         nk_srv_hdr *nh = (nk_srv_hdr *)realloc(req->headers, (req->nheaders + 1) * sizeof(*nh));
         if (!nh)
             return;
         req->headers = nh;
-        snprintf(req->headers[req->nheaders].key, sizeof(req->headers[0].key), "%s", k);
-        snprintf(req->headers[req->nheaders].val, sizeof(req->headers[0].val), "%s", v);
+        copy_str(req->headers[req->nheaders].key, sizeof(req->headers[0].key), k);
+        copy_str(req->headers[req->nheaders].val, sizeof(req->headers[0].val), v);
         req->nheaders++;
     }
 }

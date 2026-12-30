@@ -148,7 +148,7 @@ COMMON_SRC := src/arena.c src/log.c src/util.c src/json.c src/net.c src/crypto.c
               src/x25519.c src/mlkem.c src/inflate.c src/geo.c third_party/mlkem/mlkem_native.c \
               src/tls.c $(TLS_SRC) src/http.c src/h2.c src/h2mux.c src/smux.c src/xhttp.c \
               src/ws.c src/grpc.c src/vless.c src/vless_enc.c src/vision.c src/finalmask.c \
-              src/hy2_brutal.c
+              src/hy2_brutal.c src/h3mux.c $(if $(filter mbedtls,$(TLS)),src/hy2_tls.c)
 COMMON_OBJ := $(patsubst %.c,$(OUT)/%.o,$(COMMON_SRC))
 
 SERVER_SRC := $(filter-out server/main.c server/test_%.c,$(wildcard server/*.c))
@@ -177,6 +177,8 @@ server-test: $(BIN) $(SERVER_BIN) $(SERVER_TEST_BIN)
 ifeq ($(QUIC),1)
 	@echo "== tests/hy2_integration.py"
 	python3 tests/hy2_integration.py $(BIN) $(SERVER_BIN)
+	@echo "== tests/h3_integration.py"
+	python3 tests/h3_integration.py $(BIN) $(SERVER_BIN)
 endif
 
 install-server: $(SERVER_BIN)

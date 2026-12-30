@@ -43,6 +43,7 @@ struct nk_xhttp {
     size_t down_mux_head_len;
     nk_h2mux_stream *up_mux[XHTTP_UP_PIPELINE];
     size_t up_mux_count;
+    nk_h2mux_stream *up_stream_mux;
     nk_hconn up;
     int up_open;
     int up_streaming;
@@ -529,7 +530,9 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2)
     x->up.fd = -1;
     x->down.fd = -1;
     nk_xhttp_resolve(ob, &x->o);
-    x->mux = (h2 && x->o.mode == NK_MODE_PACKET_UP) ? tls->h2mux : NULL;
+    x->mux = (h2 && (x->o.mode == NK_MODE_PACKET_UP || x->o.mode == NK_MODE_STREAM_UP))
+                 ? tls->h2mux
+                 : NULL;
     format_host_header(x->o.host, x->host, sizeof(x->host));
 
     if (x->dl_ob) {
@@ -566,6 +569,8 @@ void nk_xhttp_abort(nk_xhttp *x)
     nk_set_stopped(&x->aborted);
     if (x->down_mux)
         nk_h2mux_abort(x->down_mux);
+    if (x->up_stream_mux)
+        nk_h2mux_abort(x->up_stream_mux);
     for (size_t i = 0; i < x->up_mux_count; i++)
         nk_h2mux_abort(x->up_mux[i]);
     if (x->down.fd >= 0)
@@ -585,6 +590,14 @@ void nk_xhttp_free(nk_xhttp *x)
             (void)nk_hconn_end_request(&x->up, err, sizeof(err));
         else
             (void)nk_hconn_write(&x->up, "0\r\n\r\n", 5, err, sizeof(err));
+    }
+    if (x->up_stream_mux) {
+        if (!nk_is_stopped(&x->aborted)) {
+            char err[64];
+            (void)nk_h2mux_write_end(x->up_stream_mux, NULL, 0, 1, err, sizeof(err));
+        }
+        nk_h2mux_close(x->up_stream_mux);
+        x->up_stream_mux = NULL;
     }
     if (x->down_mux) {
         nk_h2mux_close(x->down_mux);
@@ -924,6 +937,67 @@ static int post_stream_up(nk_xhttp *x, const void *data, size_t len, char *err, 
     if (!xhttp_opts_valid(&x->o, x->host)) {
         snprintf(err, errlen, "xhttp: invalid control/space character in upload config");
         return -1;
+    }
+    if (x->mux) {
+        if (!x->up_stream_mux) {
+            nk_hconn tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.head = (char *)malloc(8192);
+            if (!tmp.head) {
+                snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+            tmp.head_cap = 8192;
+
+            char path[4096];
+            if (build_path_opts(&x->o, x->session, 0, 0, path, sizeof(path)) != 0 ||
+                add_query_padding_opts(&x->o, path, sizeof(path)) != 0) {
+                free(tmp.head);
+                snprintf(err, errlen, "upload stream path too long");
+                return -1;
+            }
+
+            char cookie_buf[4096];
+            cookie_jar cookies = { cookie_buf, 0, sizeof(cookie_buf), 0 };
+
+            head_reset(&tmp);
+            NK_LOGD("up(stream/mux)> %s %s", x->o.method, path);
+            head_add(&tmp, "%s %s HTTP/1.1\r\n", x->o.method, path);
+            add_common_headers_opts(x->ob, &x->o, x->host, x->session, 0, &tmp,
+                                    scheme_for_ob(x->ob), path, 0, &cookies);
+            if (cookies.overflow) {
+                free(tmp.head);
+                snprintf(err, errlen, "upload stream cookies too large");
+                return -1;
+            }
+            if (cookies.len > 0)
+                head_add(&tmp, "Cookie: %.*s\r\n", (int)cookies.len, cookies.buf);
+            if (!x->ob->no_grpc_header)
+                head_add(&tmp, "Content-Type: application/grpc\r\n");
+            head_add(&tmp, "\r\n");
+            if (tmp.head_overflow) {
+                free(tmp.head);
+                snprintf(err, errlen, "upload stream headers too large");
+                return -1;
+            }
+            nk_h2mux_stream *us =
+                nk_h2mux_open_head(x->mux, tmp.head, tmp.head_len, 1, 1, err, errlen);
+            free(tmp.head);
+            if (!us)
+                return -1;
+            pthread_mutex_lock(&x->abort_lock);
+            if (nk_is_stopped(&x->aborted)) {
+                pthread_mutex_unlock(&x->abort_lock);
+                nk_h2mux_close(us);
+                snprintf(err, errlen, "xhttp: aborted");
+                return -1;
+            }
+            x->up_stream_mux = us;
+            pthread_mutex_unlock(&x->abort_lock);
+        }
+        if (!len)
+            return 0;
+        return nk_h2mux_write(x->up_stream_mux, data, len, err, errlen);
     }
     if (!x->up_streaming) {
         if (!x->up_open) {

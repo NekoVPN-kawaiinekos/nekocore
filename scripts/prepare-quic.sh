@@ -59,6 +59,23 @@ fetch() {
 }
 fetch ngtcp2/ngtcp2 v1.27.0 d06512282a247c4cceff43e0ccd97f1c911e972ca2da1686461834a2662d6141 0x011b00
 fetch ngtcp2/nghttp3 v1.20.0 89798563307de71dedbaedef07680b0019f718420900fc416e4c366f5bbc98e3 0x011400
+if [ ! -f nghttp3/lib/sfparse/sfparse.c ]; then
+    sf_ver=4b313cfd2e1b389ae632b36dcd50402307289af2
+    sf_sum=cc8256a65a03577654941839e100b3d61fe7f7d69f2a08f9b2f17a123b580b4c
+    sf_arc="$sf_sum.tar.gz"
+    if [ ! -f "$sf_arc" ]; then
+        tmp="$sf_arc.$$"
+        TMP_FILES="$TMP_FILES $tmp"
+        curl -fsSL --retry 3 "https://codeload.github.com/ngtcp2/sfparse/tar.gz/$sf_ver" -o "$tmp"
+        echo "$sf_sum  $tmp" | sha256sum -c -
+        mv "$tmp" "$sf_arc"
+    else
+        echo "$sf_sum  $sf_arc" | sha256sum -c -
+    fi
+    rm -rf nghttp3/lib/sfparse
+    mkdir -p nghttp3/lib/sfparse
+    tar -xzf "$sf_arc" --strip-components=1 -C nghttp3/lib/sfparse
+fi
 fetch h2o/picotls 599baf2fed416f9d2acad15eb99b5489c96492ce 9123b3d6e0a058f96c9f7fd9aa19a2429429c4246ddc44843cc8dd1c6472eec4
 # Upstream's picotls adapter names the OpenSSL provider's cipher objects.
 # Use the matching picotls mbedTLS provider throughout, including initial keys.

@@ -87,9 +87,10 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref)
     return ref->user_data;
 }
 
-int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file)
+int hy2_tls_start_ex(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file,
+                     int verify)
 {
-    if (!name || !*name)
+    if (!name || !*name || !nk_mbed_rng())
         return -1;
     static ptls_key_exchange_algorithm_t *groups[] = {
         &ptls_mbedtls_x25519, &ptls_mbedtls_secp256r1, NULL
@@ -104,21 +105,26 @@ int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *c
     };
     t->name = name;
     mbedtls_x509_crt_init(&t->custom);
-    if (ca_file && *ca_file) {
-        int rc = mbedtls_x509_crt_parse_file(&t->custom, ca_file);
-        if (rc < 0 || !t->custom.raw.p)
+    if (verify) {
+        if (ca_file && *ca_file) {
+            int rc = mbedtls_x509_crt_parse_file(&t->custom, ca_file);
+            if (rc < 0 || !t->custom.raw.p)
+                return -1;
+            t->roots = &t->custom;
+        } else if (!(t->roots = nk_mbed_system_ca())) {
             return -1;
-        t->roots = &t->custom;
-    } else if (!(t->roots = nk_mbed_system_ca())) {
-        return -1;
+        }
+        t->verifier.cb = verify_chain;
+        t->verifier.algos = signatures;
+        t->ctx.verify_certificate = &t->verifier;
+    } else {
+        t->roots = NULL;
+        t->ctx.verify_certificate = NULL;
     }
-    t->verifier.cb = verify_chain;
-    t->verifier.algos = signatures;
     t->ctx.random_bytes = ptls_mbedtls_random_bytes;
     t->ctx.get_time = &ptls_get_time;
     t->ctx.key_exchanges = groups;
     t->ctx.cipher_suites = nk_prefer_aes() ? aes_first : suites;
-    t->ctx.verify_certificate = &t->verifier;
     if (ngtcp2_crypto_picotls_configure_client_context(&t->ctx))
         return -1;
     ptls_t *ptls = t->session.ptls = ptls_client_new(&t->ctx);
@@ -136,6 +142,11 @@ int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *c
     t->session.handshake_properties.client.negotiated_protocols.count = 1;
     ngtcp2_conn_set_tls_native_handle(conn, &t->session);
     return 0;
+}
+
+int hy2_tls_start(hy2_tls *t, ngtcp2_conn *conn, const char *name, const char *ca_file)
+{
+    return hy2_tls_start_ex(t, conn, name, ca_file, 1);
 }
 
 void hy2_tls_dispose(hy2_tls *t)

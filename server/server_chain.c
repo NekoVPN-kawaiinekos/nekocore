@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "server.h"
+#include "h3mux.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -59,6 +60,9 @@ int nk_srv_chain_prepare_outbound(nk_srv_outbound *ob, char *err, size_t errlen)
         ob->vless_tls.reality_shortid_len = ob->reality_sid_len;
     }
 
+    ob->vless_tls.verify = !v->allow_insecure;
+    ob->vless_tls.max_tls12 = v->tls_max12;
+
     if (v->network == NK_NET_GRPC) {
         ob->vless_h2 = 1;
         ob->vless_tls.alpn = "h2";
@@ -68,21 +72,32 @@ int nk_srv_chain_prepare_outbound(nk_srv_outbound *ob, char *err, size_t errlen)
     } else if (v->network == NK_NET_XHTTP) {
         nk_xhttp_opts xo;
         nk_xhttp_resolve(v, &xo);
-        ob->vless_h2 = (v->security == NK_SEC_REALITY) ||
-                       (v->security != NK_SEC_NONE &&
-                        (xo.mode == NK_MODE_STREAM_ONE || (v->alpn && strstr(v->alpn, "h2"))));
-        ob->vless_tls.alpn = ob->vless_h2 ? "h2" : "http/1.1";
-        if (xo.mode == NK_MODE_STREAM_ONE && v->security != NK_SEC_NONE && ob->vless_h2 &&
-            !v->dl_ob) {
-            ob->h2mux = nk_h2mux_new(v, &ob->vless_tls, 256);
+        if (v->security == NK_SEC_TLS && nk_alpn_is_h3(v->alpn)) {
+#ifndef NK_HY2
+            snprintf(err, errlen,
+                     "outbound '%s': XHTTP over HTTP/3 requires a QUIC=1 build", ob->tag);
+            return -1;
+#else
+            ob->vless_h2 = 1;
+            ob->vless_tls.alpn = "h3";
+            if (!v->dl_ob)
+                ob->h2mux = nk_h2mux_new(v, &ob->vless_tls, 256);
+#endif
+        } else {
+            ob->vless_h2 = (v->security == NK_SEC_REALITY) ||
+                           (v->security != NK_SEC_NONE &&
+                            (xo.mode == NK_MODE_STREAM_ONE || (v->alpn && strstr(v->alpn, "h2"))));
+            ob->vless_tls.alpn = ob->vless_h2 ? "h2" : "http/1.1";
+            if (xo.mode == NK_MODE_STREAM_ONE && v->security != NK_SEC_NONE && ob->vless_h2 &&
+                !v->dl_ob) {
+                ob->h2mux = nk_h2mux_new(v, &ob->vless_tls, 256);
+            }
         }
     } else {
         ob->vless_h2 = 0;
         ob->vless_tls.alpn = v->alpn && *v->alpn ? v->alpn : NULL;
     }
 
-    ob->vless_tls.verify = !v->allow_insecure;
-    ob->vless_tls.max_tls12 = v->tls_max12;
     ob->vless_tls.h2mux = ob->h2mux;
     return 0;
 }
@@ -105,6 +120,7 @@ typedef struct {
     int local_fd;
     int is_udp;
     int net;
+    nk_h2mux_stream *ms;
     nk_xhttp *xh;
     nk_ws *ws;
     nk_grpc *grpc;
@@ -159,6 +175,8 @@ static int chain_read_exact_raw_tcp(chain_relay *r, uint8_t *buf, size_t len)
 
 static int chain_begin_down(chain_relay *r, char *err, size_t errlen)
 {
+    if (r->ms)
+        return nk_h2mux_begin_down(r->ms, err, errlen);
     if (r->xh)
         return nk_xhttp_begin_down(r->xh, err, errlen);
     if (r->ws)
@@ -180,6 +198,8 @@ static int chain_begin_down(chain_relay *r, char *err, size_t errlen)
 
 static ssize_t chain_read_down(chain_relay *r, void *buf, size_t len)
 {
+    if (r->ms)
+        return nk_h2mux_read(r->ms, buf, len);
     if (r->xh)
         return nk_xhttp_read(r->xh, buf, len);
     if (r->ws)
@@ -191,6 +211,8 @@ static ssize_t chain_read_down(chain_relay *r, void *buf, size_t len)
 
 static int chain_write_up(chain_relay *r, const void *buf, size_t len, char *err, size_t errlen)
 {
+    if (r->ms)
+        return nk_h2mux_write(r->ms, buf, len, err, errlen);
     if (r->xh)
         return nk_xhttp_post(r->xh, buf, len, err, errlen);
     if (r->ws)
@@ -206,7 +228,9 @@ static int chain_write_up(chain_relay *r, const void *buf, size_t len, char *err
 
 static void chain_abort(chain_relay *r)
 {
-    if (r->xh)
+    if (r->ms)
+        nk_h2mux_abort(r->ms);
+    else if (r->xh)
         nk_xhttp_abort(r->xh);
     else if (r->ws && nk_ws_fd(r->ws) >= 0)
         shutdown(nk_ws_fd(r->ws), SHUT_RDWR);
@@ -222,6 +246,8 @@ static void chain_free(chain_relay *r)
         return;
     if (r->local_fd >= 0)
         close(r->local_fd);
+    if (r->ms)
+        nk_h2mux_close(r->ms);
     if (r->xh)
         nk_xhttp_free(r->xh);
     if (r->ws)
@@ -445,16 +471,25 @@ int nk_srv_chain_dial(const nk_srv_outbound *ob, const char *host, int port, int
     /* Open the upstream transport synchronously so dial failures return -1
      * immediately for balancer failover. */
     if (v->network == NK_NET_XHTTP) {
-        r->xh = nk_xhttp_new(v, &ob->vless_tls, ob->vless_h2);
-        if (!r->xh) {
-            snprintf(err, errlen, "out of memory");
-            chain_free(r);
-            return -1;
-        }
-        r->post_size = nk_xhttp_packet_size(r->xh);
-        if (nk_xhttp_open_down(r->xh, err, errlen) != 0) {
-            chain_free(r);
-            return -1;
+        if (ob->h2mux && nk_h2mux_is_stream_one(ob->h2mux)) {
+            r->ms = nk_h2mux_open(ob->h2mux, err, errlen);
+            if (!r->ms) {
+                chain_free(r);
+                return -1;
+            }
+            r->post_size = nk_h2mux_packet_size(ob->h2mux);
+        } else {
+            r->xh = nk_xhttp_new(v, &ob->vless_tls, ob->vless_h2);
+            if (!r->xh) {
+                snprintf(err, errlen, "out of memory");
+                chain_free(r);
+                return -1;
+            }
+            r->post_size = nk_xhttp_packet_size(r->xh);
+            if (nk_xhttp_open_down(r->xh, err, errlen) != 0) {
+                chain_free(r);
+                return -1;
+            }
         }
     } else if (v->network == NK_NET_WS || v->network == NK_NET_HTTPUPGRADE) {
         r->ws = nk_ws_new(v, &ob->vless_tls);

@@ -393,6 +393,68 @@ static void test_vless_decryption_config(void)
     printf("  vless decryption server config parse: OK\n");
 }
 
+static void test_xhttp_h3_server_config(void)
+{
+    static const char json[] =
+        "{"
+        "  \"inbounds\": ["
+        "    {"
+        "      \"tag\": \"xh3-only\","
+        "      \"listen\": \"127.0.0.1\","
+        "      \"port\": 9443,"
+        "      \"protocol\": \"vless\","
+        "      \"settings\": {\"clients\": [{\"id\": \"11111111-2222-3333-4444-555555555555\"}]},"
+        "      \"streamSettings\": {"
+        "        \"network\": \"xhttp\","
+        "        \"security\": \"tls\","
+        "        \"xhttpSettings\": {\"path\": \"/h3\"},"
+        "        \"tlsSettings\": {"
+        "          \"alpn\": [\"h3\"],"
+        "          \"certificates\": [{\"certificateFile\": \"a.pem\", \"keyFile\": \"a.key\"}]"
+        "        },"
+        "        \"finalmask\": {"
+        "          \"udp\": [{\"type\": \"header-dtls\"}],"
+        "          \"quicParams\": {\"congestion\": \"force-brutal\", \"brutalUp\": \"8 mbps\"}"
+        "        }"
+        "      }"
+        "    },"
+        "    {"
+        "      \"tag\": \"xh3-dual\","
+        "      \"listen\": \"127.0.0.1\","
+        "      \"port\": 9444,"
+        "      \"protocol\": \"vless\","
+        "      \"settings\": {\"clients\": [{\"id\": \"11111111-2222-3333-4444-555555555555\"}]},"
+        "      \"streamSettings\": {"
+        "        \"network\": \"xhttp\","
+        "        \"security\": \"tls\","
+        "        \"xhttpSettings\": {\"path\": \"/dual\"},"
+        "        \"tlsSettings\": {"
+        "          \"alpn\": [\"h3\", \"h2\"],"
+        "          \"certificates\": [{\"certificateFile\": \"a.pem\", \"keyFile\": \"a.key\"}]"
+        "        }"
+        "      }"
+        "    }"
+        "  ]"
+        "}";
+
+    nk_error err;
+    memset(&err, 0, sizeof(err));
+    nk_srv_cfg *cfg = nk_srv_config_parse(json, sizeof(json) - 1, NULL, NULL, &err);
+    if (!cfg || cfg->ninbounds != 2)
+        exit(1);
+    if (!cfg->inbounds[0].alpn || strcmp(cfg->inbounds[0].alpn, "h3") != 0 ||
+        cfg->inbounds[0].nudp_masks != 1 ||
+        cfg->inbounds[0].udp_masks[0].type != NK_UDP_MASK_HEADER_DTLS ||
+        !cfg->inbounds[0].hy2_congestion ||
+        strcmp(cfg->inbounds[0].hy2_congestion, "force-brutal") != 0 ||
+        cfg->inbounds[0].hy2_up_bps != 1000000ULL)
+        exit(1);
+    if (!cfg->inbounds[1].alpn || strcmp(cfg->inbounds[1].alpn, "h3,h2") != 0)
+        exit(1);
+    nk_srv_config_free(cfg);
+    printf("  xhttp/h3 server config parse: OK\n");
+}
+
 int main(void)
 {
     test_ed25519_rfc8032();
@@ -403,6 +465,7 @@ int main(void)
     test_hy2_auth_and_config();
     test_vless_chain_and_balancer_config();
     test_vless_decryption_config();
+    test_xhttp_h3_server_config();
     printf("All server unit tests passed!\n");
     return 0;
 }

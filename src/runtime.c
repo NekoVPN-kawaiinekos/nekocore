@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
+#include "h3mux.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -160,10 +161,20 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     } else {
         nk_xhttp_opts xo;
         nk_xhttp_resolve(ob, &xo);
-        p->h2 = ob->security == NK_SEC_REALITY ||
-                (!rt->http1 && ob->security != NK_SEC_NONE &&
-                 (xo.mode == NK_MODE_STREAM_ONE || (ob->alpn && strstr(ob->alpn, "h2"))));
-        p->tls.alpn = p->h2 ? "h2" : "http/1.1";
+        if (ob->security == NK_SEC_TLS && nk_alpn_is_h3(ob->alpn)) {
+#ifdef NK_HY2
+            p->h2 = 1;
+            p->tls.alpn = "h3";
+#else
+            snprintf(err, errlen, "XHTTP over HTTP/3 requires a QUIC=1 build");
+            return -1;
+#endif
+        } else {
+            p->h2 = ob->security == NK_SEC_REALITY ||
+                    (!rt->http1 && ob->security != NK_SEC_NONE &&
+                     (xo.mode == NK_MODE_STREAM_ONE || (ob->alpn && strstr(ob->alpn, "h2"))));
+            p->tls.alpn = p->h2 ? "h2" : "http/1.1";
+        }
     }
     p->tls.verify = !(rt->insecure || ob->allow_insecure);
     p->tls.max_tls12 = ob->tls_max12;
@@ -1223,7 +1234,8 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         }
     }
     if (pick->network == NK_NET_XHTTP &&
-        (xo.mode == NK_MODE_STREAM_ONE || xo.mode == NK_MODE_PACKET_UP) &&
+        (xo.mode == NK_MODE_STREAM_ONE || xo.mode == NK_MODE_PACKET_UP ||
+         xo.mode == NK_MODE_STREAM_UP) &&
         pick->security != NK_SEC_NONE) {
         tls_plan plan;
         char perr[128];

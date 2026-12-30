@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "server.h"
+#include "h3mux.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -291,6 +292,25 @@ static void *hy2_loop(void *arg)
     return NULL;
 }
 
+static void *h3_loop(void *arg)
+{
+    accept_arg *aa = (accept_arg *)arg;
+    nk_srv_h3_serve(aa->cfg, aa->inb, aa->active_conns, &g_stop);
+    return NULL;
+}
+
+static int inb_has_h3(const nk_srv_inbound *inb)
+{
+    return inb->protocol == NK_SRV_PROTO_VLESS && inb->network == NK_NET_XHTTP &&
+           inb->security == NK_SEC_TLS && nk_alpn_has_h3(inb->alpn);
+}
+
+static int inb_is_h3_only(const nk_srv_inbound *inb)
+{
+    return inb->protocol == NK_SRV_PROTO_VLESS && inb->network == NK_NET_XHTTP &&
+           inb->security == NK_SEC_TLS && nk_alpn_is_h3(inb->alpn);
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -410,11 +430,21 @@ int main(int argc, char **argv)
                 return 1;
             }
         } else if (inb->security == NK_SEC_TLS) {
-            inb->tls_ctx = nk_srv_tls_ctx_new(inb, ierr, sizeof(ierr));
-            if (!inb->tls_ctx) {
-                fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
-                nk_srv_config_free(cfg);
-                return 1;
+            if (!inb_is_h3_only(inb)) {
+                inb->tls_ctx = nk_srv_tls_ctx_new(inb, ierr, sizeof(ierr));
+                if (!inb->tls_ctx) {
+                    fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
+                    nk_srv_config_free(cfg);
+                    return 1;
+                }
+            }
+            if (inb_has_h3(inb)) {
+                inb->hy2_ctx = nk_srv_hy2_ctx_new(inb, ierr, sizeof(ierr));
+                if (!inb->hy2_ctx) {
+                    fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
+                    nk_srv_config_free(cfg);
+                    return 1;
+                }
             }
         }
         if (inb->network == NK_NET_XHTTP) {
@@ -450,6 +480,12 @@ int main(int argc, char **argv)
                     inb->listen, inb->port, inb->nclients, inb->nclients == 1 ? "" : "s");
             continue;
         }
+        if (inb_is_h3_only(inb)) {
+            NK_LOGI("[%s] listening udp %s:%d (vless%s/xhttp/h3, %zu client%s)", inb->tag,
+                    inb->listen, inb->port, inb->venc ? "+enc" : "", inb->nclients,
+                    inb->nclients == 1 ? "" : "s");
+            continue;
+        }
         inb->listen_fd = nk_tcp_listen(inb->listen, inb->port, ierr, sizeof(ierr));
         if (inb->listen_fd < 0) {
             fprintf(stderr, "nekoserver: [%s] listen %s:%d: %s\n", inb->tag, inb->listen,
@@ -463,9 +499,10 @@ int main(int argc, char **argv)
         }
         if (inb->tcp_cc && *inb->tcp_cc)
             (void)nk_set_tcp_congestion(inb->listen_fd, inb->tcp_cc);
-        NK_LOGI("[%s] listening %s:%d (vless%s/%s/%s, %zu client%s)", inb->tag, inb->listen,
+        NK_LOGI("[%s] listening %s:%d (vless%s/%s/%s%s, %zu client%s)", inb->tag, inb->listen,
                 inb->port, inb->venc ? "+enc" : "", net_name(inb->network),
-                sec_name(inb->security), inb->nclients, inb->nclients == 1 ? "" : "s");
+                sec_name(inb->security), inb_has_h3(inb) ? "+h3" : "", inb->nclients,
+                inb->nclients == 1 ? "" : "s");
     }
 
     signal(SIGINT, on_signal);
@@ -488,22 +525,39 @@ int main(int argc, char **argv)
         has_api = 1;
     }
 
-    pthread_t *threads = cfg->ninbounds ? (pthread_t *)calloc(cfg->ninbounds, sizeof(pthread_t)) : NULL;
-    accept_arg *args = cfg->ninbounds ? (accept_arg *)calloc(cfg->ninbounds, sizeof(accept_arg)) : NULL;
-
+    size_t nthreads = 0;
     for (size_t k = 0; k < cfg->ninbounds; k++) {
-        args[k].cfg = cfg;
-        args[k].inb = &cfg->inbounds[k];
-        args[k].active_conns = &active_conns;
-        pthread_create(&threads[k], NULL,
-                       cfg->inbounds[k].protocol == NK_SRV_PROTO_HY2 ? hy2_loop : accept_loop,
-                       &args[k]);
+        nthreads++;
+        if (inb_has_h3(&cfg->inbounds[k]) && !inb_is_h3_only(&cfg->inbounds[k]))
+            nthreads++;
     }
-    if (cfg->ninbounds == 0) {
+    pthread_t *threads = nthreads ? (pthread_t *)calloc(nthreads, sizeof(pthread_t)) : NULL;
+    accept_arg *args = nthreads ? (accept_arg *)calloc(nthreads, sizeof(accept_arg)) : NULL;
+
+    size_t ti = 0;
+    for (size_t k = 0; k < cfg->ninbounds; k++) {
+        nk_srv_inbound *inb = &cfg->inbounds[k];
+        args[ti].cfg = cfg;
+        args[ti].inb = inb;
+        args[ti].active_conns = &active_conns;
+        void *(*fn)(void *) = inb->protocol == NK_SRV_PROTO_HY2 ? hy2_loop
+                            : inb_is_h3_only(inb)               ? h3_loop
+                                                                : accept_loop;
+        pthread_create(&threads[ti], NULL, fn, &args[ti]);
+        ti++;
+        if (inb_has_h3(inb) && !inb_is_h3_only(inb)) {
+            args[ti].cfg = cfg;
+            args[ti].inb = inb;
+            args[ti].active_conns = &active_conns;
+            pthread_create(&threads[ti], NULL, h3_loop, &args[ti]);
+            ti++;
+        }
+    }
+    if (nthreads == 0) {
         while (!nk_is_stopped((const int *)&g_stop))
             usleep(200000);
     } else {
-        for (size_t k = 0; k < cfg->ninbounds; k++)
+        for (size_t k = 0; k < nthreads; k++)
             pthread_join(threads[k], NULL);
     }
 

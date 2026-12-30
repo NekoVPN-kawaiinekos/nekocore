@@ -19,6 +19,8 @@ static char *jstr_dup(nk_arena *a, const nk_json *obj, const char *key)
     return s && *s ? nk_arena_strdup(a, s) : NULL;
 }
 
+static char *srv_join_alpn(nk_arena *a, const nk_json *v);
+
 static int parse_srv_hy2_bw_json(const nk_json *v, int is_mbps_num, uint64_t *out)
 {
     if (!v || v->type == NK_JSON_NULL)
@@ -495,6 +497,40 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
             nk_err_set(err, "inbound '%s': tls requires certificateFile and keyFile", inb->tag);
             nk_srv_inbound_free_clients(inb);
             return -1;
+        }
+        inb->alpn = srv_join_alpn(a, nk_json_get(ts, "alpn"));
+        if (inb->network == NK_NET_XHTTP) {
+            const nk_json *fm = nk_json_get(ss, "finalmask");
+            if (parse_srv_finalmask_udp(inb, a, fm) != 0) {
+                nk_err_set(err, "inbound '%s': invalid finalmask.udp settings", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+            const nk_json *qp = nk_json_get(fm, "quicParams");
+            const char *qcc = jstr(qp, "congestion");
+            if (qcc && *qcc) {
+                if (!nk_quic_cc_valid(qcc)) {
+                    nk_err_set(err, "inbound '%s': invalid quicParams.congestion '%s'",
+                               inb->tag, qcc);
+                    nk_srv_inbound_free_clients(inb);
+                    return -1;
+                }
+                inb->hy2_congestion = nk_arena_strdup(a, qcc);
+            }
+            if (parse_srv_hy2_bw_json(nk_json_get(qp, "brutalUp"), 0, &inb->hy2_up_bps) != 0 ||
+                parse_srv_hy2_bw_json(nk_json_get(qp, "brutalDown"), 0, &inb->hy2_down_bps) != 0) {
+                nk_err_set(err, "inbound '%s': invalid quicParams brutalUp/brutalDown", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
+            if (nk_json_bool(nk_json_get(qp, "brutalDisableLossCompensation"), 0))
+                inb->hy2_brutal_no_loss_comp = 1;
+            if (inb->hy2_congestion && !strcasecmp(inb->hy2_congestion, "force-brutal") &&
+                inb->hy2_up_bps == 0) {
+                nk_err_set(err, "inbound '%s': force-brutal requires brutalUp", inb->tag);
+                nk_srv_inbound_free_clients(inb);
+                return -1;
+            }
         }
     } else if (!strcasecmp(sec, "reality")) {
         inb->security = NK_SEC_REALITY;

@@ -282,7 +282,7 @@ int nk_srv_reality_open_session_id(const uint8_t priv[32], const uint8_t client_
 
 typedef struct {
     char key[64];
-    char val[2048];
+    char val[4608];
 } nk_srv_hdr;
 
 typedef struct {
@@ -312,9 +312,21 @@ int nk_srv_hpack_decode_block(const uint8_t *buf, size_t len, nk_srv_http_req *r
 /* Transport dispatch & XHTTP session hub (server_transport.c)         */
 /* ------------------------------------------------------------------ */
 
+typedef struct {
+    int (*send_response)(void *st, int status, const char *content_type, int end_stream);
+    ssize_t (*read)(void *st, void *buf, size_t len);
+    int (*write)(void *st, const void *buf, size_t len);
+    void (*finish)(void *st, int send_grpc_trailers);
+} nk_srv_http_stream_ops;
+
 nk_srv_xhttp_hub *nk_srv_xhttp_hub_new(void);
 void nk_srv_xhttp_hub_free(nk_srv_xhttp_hub *hub);
 void nk_srv_xhttp_hub_reap(nk_srv_xhttp_hub *hub, int max_idle_ms);
+
+void nk_srv_xhttp_handle_mux_req(nk_srv_cfg *cfg, nk_srv_inbound *inb,
+                                 const nk_srv_http_req *req, const char *peer_ip,
+                                 void *st, const nk_srv_http_stream_ops *ops,
+                                 volatile int *stop);
 
 void nk_srv_handle_stream(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                           nk_srv_stream *s, volatile int *stop);
@@ -367,6 +379,14 @@ int nk_srv_hy2_auth(nk_srv_inbound *inb, const char *auth, char email_out[128]);
 nk_srv_hy2_ctx *nk_srv_hy2_ctx_new(const nk_srv_inbound *inb, char *err, size_t errlen);
 void nk_srv_hy2_ctx_free(nk_srv_hy2_ctx *ctx);
 void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, volatile int *stop);
+
+/* Shared QUIC TLS attachment helpers (implemented in server_hy2.c when QUIC=1) */
+int nk_srv_quic_cc_algo(const nk_srv_hy2_ctx *ctx);
+int nk_srv_quic_attach_tls(nk_srv_hy2_ctx *ctx, void *qconn, void **tls_state_out);
+void nk_srv_quic_detach_tls(void *tls_state);
+
+/* HTTP/3 XHTTP server (server_h3.c, enabled with QUIC=1) */
+void nk_srv_h3_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, volatile int *stop);
 
 /* ------------------------------------------------------------------ */
 /* Dynamic clients, stats, and Unix-socket control API (server_api.c)  */

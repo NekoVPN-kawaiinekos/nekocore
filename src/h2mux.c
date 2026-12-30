@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "nk_internal.h"
+#include "h3mux.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -65,6 +66,9 @@ typedef struct h2_tx_waiter {
 typedef struct h2mux_conn h2mux_conn;
 
 struct nk_h2mux_stream {
+#ifdef NK_HY2
+    nk_h3mux_stream *h3s;
+#endif
     h2mux_conn *conn;
     uint32_t sid;
     struct nk_h2mux_stream *next; /* bucket chain */
@@ -146,6 +150,9 @@ struct h2mux_conn {
 };
 
 struct nk_h2mux {
+#ifdef NK_HY2
+    nk_h3mux *h3;
+#endif
     const nk_outbound *ob;
     nk_xhttp_opts o;
     char host[256];
@@ -1440,6 +1447,25 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
     pthread_mutex_init(&m->lock, NULL);
     pthread_cond_init(&m->dial_cond, NULL);
     pthread_cond_init(&m->done_cond, NULL);
+    if (!dial && tls && nk_alpn_is_h3(tls->alpn)) {
+#ifdef NK_HY2
+        m->h3 = nk_h3mux_new(ob, &m->tls, max_conns);
+        if (!m->h3) {
+            pthread_cond_destroy(&m->done_cond);
+            pthread_cond_destroy(&m->dial_cond);
+            pthread_mutex_destroy(&m->lock);
+            free(m);
+            return NULL;
+        }
+        return m;
+#else
+        pthread_cond_destroy(&m->done_cond);
+        pthread_cond_destroy(&m->dial_cond);
+        pthread_mutex_destroy(&m->lock);
+        free(m);
+        return NULL;
+#endif
+    }
     const char *opt = getenv("NEKOCORE_H2_LOOP");
     if (!dial && m->o.mode == NK_MODE_STREAM_ONE && opt && !strcmp(opt, "1") && max_conns > 0 &&
         max_conns <= 65536 && pipe(m->notify) == 0) {
@@ -1479,6 +1505,12 @@ void nk_h2mux_stop(nk_h2mux *m)
 {
     if (!m)
         return;
+#ifdef NK_HY2
+    if (m->h3) {
+        nk_h3mux_stop(m->h3);
+        return;
+    }
+#endif
     h2mux_conn *drops[H2MUX_MAX_POOL] = { 0 };
     pthread_mutex_lock(&m->lock);
     m->stopped = 1;
@@ -1501,6 +1533,17 @@ void nk_h2mux_free(nk_h2mux *m)
 {
     if (!m)
         return;
+#ifdef NK_HY2
+    if (m->h3) {
+        nk_h3mux_free(m->h3);
+        m->h3 = NULL;
+        pthread_cond_destroy(&m->done_cond);
+        pthread_cond_destroy(&m->dial_cond);
+        pthread_mutex_destroy(&m->lock);
+        free(m);
+        return;
+    }
+#endif
     nk_h2mux_stop(m);
     if (m->pollset)
         pthread_join(m->pump, NULL);
@@ -1528,6 +1571,22 @@ nk_h2mux_stream *nk_h2mux_open_head(nk_h2mux *m, const char *head, size_t head_l
         snprintf(err, errlen, "h2mux: not initialized");
         return NULL;
     }
+#ifdef NK_HY2
+    if (m->h3) {
+        nk_h3mux_stream *hs = nk_h3mux_open_head(m->h3, head, head_len, has_body, discard_body,
+                                                 err, errlen);
+        if (!hs)
+            return NULL;
+        nk_h2mux_stream *wrap = (nk_h2mux_stream *)calloc(1, sizeof(*wrap));
+        if (!wrap) {
+            nk_h3mux_close(hs);
+            snprintf(err, errlen, "out of memory");
+            return NULL;
+        }
+        wrap->h3s = hs;
+        return wrap;
+    }
+#endif
     unsigned char *hpack = NULL;
     size_t hpack_cap = 0;
     int is_tls = m->dial_fn ? 0 : 1;
@@ -1601,6 +1660,10 @@ int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen)
 {
     if (!s)
         return -1;
+#ifdef NK_HY2
+    if (s->h3s)
+        return nk_h3mux_poll_done(s->h3s, wait, err, errlen);
+#endif
     h2mux_conn *c = s->conn;
     pthread_mutex_lock(&c->state_lock);
     if (wait) {
@@ -1630,6 +1693,10 @@ int nk_h2mux_stream_retryable(const nk_h2mux_stream *s)
 {
     if (!s)
         return 0;
+#ifdef NK_HY2
+    if (s->h3s)
+        return nk_h3mux_stream_retryable(s->h3s);
+#endif
     h2mux_conn *c = s->conn;
     pthread_mutex_lock(&c->state_lock);
     int retry = !s->headers_started && !s->aborted &&
@@ -1644,6 +1711,10 @@ int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
 {
     if (!s)
         return -1;
+#ifdef NK_HY2
+    if (s->h3s)
+        return nk_h3mux_wait_headers(s->h3s, err, errlen);
+#endif
     h2mux_conn *c = s->conn;
     pthread_mutex_lock(&c->state_lock);
     while (!s->headers_done && !s->remote_eof && !s->reset && !s->aborted && !c->dead)
@@ -1659,6 +1730,10 @@ int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
 
 int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen)
 {
+#ifdef NK_HY2
+    if (s && s->h3s)
+        return nk_h3mux_begin_down(s->h3s, err, errlen);
+#endif
     if (nk_h2mux_wait_headers(s, err, errlen) < 0)
         return -1;
     unsigned char head[2];
@@ -1696,6 +1771,10 @@ ssize_t nk_h2mux_read(nk_h2mux_stream *s, void *buf, size_t len)
 {
     if (!s || !len)
         return -1;
+#ifdef NK_HY2
+    if (s->h3s)
+        return nk_h3mux_read(s->h3s, buf, len);
+#endif
     h2mux_conn *c = s->conn;
     nk_h2mux *m = c->mux;
     uint32_t conn_inc = 0, stream_inc = 0;
@@ -1863,12 +1942,20 @@ static ssize_t write_data(nk_h2mux_stream *s, const void *data, size_t len, int 
 
 int nk_h2mux_write(nk_h2mux_stream *s, const void *data, size_t len, char *err, size_t errlen)
 {
+#ifdef NK_HY2
+    if (s && s->h3s)
+        return nk_h3mux_write_end(s->h3s, data, len, 0, err, errlen);
+#endif
     return (int)write_data(s, data, len, 0, 0, err, errlen);
 }
 
 int nk_h2mux_write_end(nk_h2mux_stream *s, const void *data, size_t len, int end_stream,
                        char *err, size_t errlen)
 {
+#ifdef NK_HY2
+    if (s && s->h3s)
+        return nk_h3mux_write_end(s->h3s, data, len, end_stream, err, errlen);
+#endif
     return (int)write_data(s, data, len, 0, end_stream, err, errlen);
 }
 
@@ -1877,6 +1964,12 @@ void nk_h2mux_abort(nk_h2mux_stream *s)
 {
     if (!s)
         return;
+#ifdef NK_HY2
+    if (s->h3s) {
+        nk_h3mux_abort(s->h3s);
+        return;
+    }
+#endif
     h2mux_conn *c = s->conn;
     pthread_mutex_lock(&c->state_lock);
     s->aborted = 1;
@@ -1889,6 +1982,13 @@ void nk_h2mux_close(nk_h2mux_stream *s)
 {
     if (!s)
         return;
+#ifdef NK_HY2
+    if (s->h3s) {
+        nk_h3mux_close(s->h3s);
+        free(s);
+        return;
+    }
+#endif
     h2mux_conn *c = s->conn;
     nk_h2mux *m = c->mux;
     uint32_t sid = s->sid;
