@@ -42,3 +42,23 @@ jobs:
         run: make clean && make TLS=mbedtls CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all -Werror" -j"$(nproc)" test
       - name: Build and test (mbedTLS, 16-limb X25519)
         run: make clean && make TLS=mbedtls CFLAGS="-O2 -g -DNK_X25519_FORCE_16LIMB -Werror" -j"$(nproc)" test
+
+  alpine-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Build and test nekocore + nekoserver on Alpine 3.22 (musl + OpenSSL 3.5 + QUIC)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.22 sh -eu -c '
+            apk add --no-cache gcc musl-dev make pkgconf openssl-dev linux-headers python3 openssl binutils >/dev/null
+            make TLS=openssl CFLAGS="-O2 -g -Werror -Wno-format-truncation" -j"$(nproc)" all test
+            CFLAGS="-O3 -ffunction-sections -fdata-sections -Werror -Wno-format-truncation" \
+              LDFLAGS="-Wl,--gc-sections,-s" \
+              make -j"$(nproc)" TLS=openssl QUIC=1 LTO=1 server build-lto/openssl-hy2/test_server
+            ./build-lto/openssl-hy2/test_server
+            python3 tests/server_integration.py build/openssl/nekocore build-lto/openssl-hy2/nekoserver
+            test "$(nm build/openssl/nekocore | grep -c " nk_srv_" || true)" -eq 0
+            test "$(nm build-lto/openssl-hy2/nekoserver | grep -c " nk_wg_" || true)" -eq 0
+          '

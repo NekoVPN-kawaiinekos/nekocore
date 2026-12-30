@@ -6,12 +6,12 @@ Built for places where Go and Rust cores struggle to fit: 128 MB routers, old An
 
 ## Features
 
-- **Protocols:** VLESS (TCP + UDP), Hysteria 2 (`QUIC=1`, BBR, Cubic or Reno, Salamander obfs), DNSTT / NoizDNS (UDP DNS TXT or DoH)
-- **Transports & masking:** Raw TCP, XHTTP (`packet-up`, `stream-up`, `stream-one` with HTTP/2 mux), WebSocket, HTTPUpgrade, gRPC, `finalmask` (UDP mask chains + TCP `fragment`)
-- **TLS:** OpenSSL or mbedTLS, plus built-in TLS 1.3 REALITY with `X25519MLKEM768` (ChaCha20-Poly1305 friendly)
+- **Protocols:** VLESS (TCP + UDP, `xtls-rprx-vision`, `sing-mux`/`smux` v2 + padding), Hysteria 2 (`QUIC=1`, BBR/Cubic/Reno, Salamander obfs, port hopping `mport`), WireGuard / AmneziaWG, DNSTT / NoizDNS (UDP DNS TXT or DoH)
+- **Transports & masking:** Raw TCP, XHTTP (`packet-up`, `stream-up`, `stream-one` with HTTP/2 mux), WebSocket, HTTPUpgrade, gRPC, `finalmask` (UDP mask chains + TCP/TLS `fragment`), automatic Linux TCP BBR (`bbr2` → `bbr`) and `TCP_NOTSENT_LOWAT`
+- **TLS:** OpenSSL or mbedTLS, plus built-in TLS 1.3 REALITY with `X25519MLKEM768` (runtime AES-NI/AESCE detection, ChaCha20-Poly1305 friendly)
 - **Inbounds:** SOCKS5 (TCP + UDP), HTTP proxy, transparent TCP (`TPROXY` / `REDIRECT`), DNS forwarder, and dual-stack `TUN` (lwIP)
 - **Routing & geofiles:** `proxy` / `direct` / `block` rules with TLS SNI & HTTP `Host` sniffing; reads Xray (`geosite.dat`, `geoip.dat`) and sing-box (`.srs` v1–v5, `.json`, `geosite.db`, `geoip.db`)
-- **Subscriptions:** Xray JSON (single profile or array) and base64 `vless://`, `hy2://`, `dnstt://`, `noizdns://` share links
+- **Subscriptions:** Xray JSON (single profile or array) and base64 `vless://`, `hy2://`, `wireguard://`/`amneziawg://`, `dnstt://`, `noizdns://` share links
 
 See [Performance tuning and measurements](PERFORMANCE.md) for build options, runtime switches and reproducible loopback tests.
 
@@ -82,11 +82,14 @@ settings unless it supplies its own. Set `sockopt.tls_fragment` to `"segment"` o
 
 ## Server (`nekoserver`)
 
-An opt-in, standalone VLESS server lives under `server/` for low-RAM VPS nodes (~1–2 MiB RSS, ~860 KB static musl). It is never compiled into `nekocore` or `libnekocore.a`, and skips client-only pieces (lwIP, TUN, SOCKS5, QUIC, DNSTT).
+An opt-in, standalone VLESS and Hysteria 2 server lives under `server/` for low-RAM VPS nodes (~1–9 MiB RSS depending on active inbounds, ~940 KB Alpine/musl LTO binary with QUIC). It is never compiled into `nekocore` or `libnekocore.a`, and skips client-only pieces (lwIP, TUN, SOCKS5, WireGuard, DNSTT).
+
+Supports REALITY (`X25519MLKEM768` + fallback), standard TLS, plaintext, XTLS-Vision, `sing-mux` (`smux` v2), XHTTP/WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
 
 ```sh
-make server                       # or: make TLS=mbedtls server
-./build/openssl/nekoserver keygen # generates REALITY keys, UUID, ShortId
+make server                                # OpenSSL VLESS server
+make TLS=openssl QUIC=1 LTO=1 server       # + Hysteria 2 (requires OpenSSL 3.5+)
+./build/openssl/nekoserver keygen          # generates REALITY keys, UUID, ShortId
 ./build/openssl/nekoserver -c examples/server-reality-xhttp.json
 ```
 
@@ -94,9 +97,9 @@ make server                       # or: make TLS=mbedtls server
 
 Full docs live on the [Wiki](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki):
 
-- [Building](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Building) — Linux, static musl router builds (`mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`), and Android NDK
-- [Configuration & Routing](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Configuration-and-Routing) — CLI flags, inbounds, outbounds, and Xray / sing-box geofiles
-- [Server](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Server) — `nekoserver` setup, REALITY fallback, XHTTP/WS/HTTPUpgrade/gRPC, and static musl VPS builds
+- [Building](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Building) — Linux, Alpine/musl, static musl router builds (`mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`), and Android NDK
+- [Configuration & Routing](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Configuration-and-Routing) — CLI flags, inbounds, outbounds, congestion control, and Xray / sing-box geofiles
+- [Server](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Server) — `nekoserver` setup, REALITY, Hysteria 2, Vision, `smux`, control API, and Alpine/musl VPS builds
 - [Architecture & Memory](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/Architecture-and-Memory) — code layout, protocol notes, and measured RAM usage
 - [nekobridge](https://github.com/NekoVPN-kawaiinekos/nekocore/wiki/nekobridge) — optional loopback TLS 1.2 → TLS 1.3 proxy for legacy browsers
 
