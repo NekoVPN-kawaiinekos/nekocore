@@ -440,7 +440,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    int active_conns = 0;
+    static int active_conns;
     cfg->active_conns_ptr = &active_conns;
     nk_srv_chain_start_probes(cfg);
 
@@ -485,6 +485,11 @@ int main(int argc, char **argv)
     }
     free(threads);
     free(args);
-    nk_srv_config_free(cfg);
+    /* Acceptors are joined, but detached connection workers can still be
+     * draining. They borrow cfg until their final active_conns decrement.
+     * If any remain at process exit, leave that storage to the OS. */
+    nk_srv_chain_stop_probes(cfg);
+    if (__atomic_load_n(&active_conns, __ATOMIC_ACQUIRE) == 0)
+        nk_srv_config_free(cfg);
     return 0;
 }

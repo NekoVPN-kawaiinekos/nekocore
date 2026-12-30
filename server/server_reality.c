@@ -269,7 +269,7 @@ static void fallback_splice(const nk_srv_inbound *inb, int client_fd, const uint
 
 typedef struct {
     const uint8_t *random;
-    const uint8_t *session_id;
+    uint8_t session_id[32]; /* Echoed after the ClientHello buffer is freed. */
     char sni[256];
     int has_tls13;
     int has_chacha;
@@ -298,7 +298,7 @@ static int parse_client_hello(const uint8_t *ch, size_t len, parsed_ch *out)
     size_t sid_len = ch[38];
     if (sid_len != 32 || 39 + sid_len + 2 > len)
         return -1;
-    out->session_id = ch + 39;
+    memcpy(out->session_id, ch + 39, sid_len);
 
     const uint8_t *p = ch + 39 + sid_len;
     const uint8_t *end = ch + len;

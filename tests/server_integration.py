@@ -115,10 +115,12 @@ class MockFallbackDest(threading.Thread):
             threading.Thread(target=self._serve_conn, args=(c,), daemon=True).start()
 
     def _serve_conn(self, c):
-        with c:
-            data = c.recv(4096)
+        with c, c.makefile("rb") as reader:
+            # The proxy can forward its initial five bytes before the rest.
+            data = reader.read(16)
             self.seen.append(data)
-            c.sendall(b"FALLBACK-OK:" + data[:16])
+            if data:
+                c.sendall(b"FALLBACK-OK:" + data)
 
     def stop(self):
         self.running = False
@@ -440,8 +442,10 @@ def main():
             with socket.create_connection(("127.0.0.1", p_reality), timeout=5.0) as probe:
                 probe.settimeout(5.0)
                 probe.sendall(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-                resp = probe.recv(128)
-                assert resp.startswith(b"FALLBACK-OK:GET / HTTP/1.1"), f"fallback failed: {resp!r}"
+                expected = b"FALLBACK-OK:GET / HTTP/1.1\r\n"
+                with probe.makefile("rb") as reader:
+                    resp = reader.read(len(expected))
+                assert resp == expected, f"fallback failed: {resp!r}"
             print("  REALITY active-probe fallback: OK")
 
             def run_client_case(name, outbound, check_udp=True, check_block=False,
