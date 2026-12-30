@@ -39,6 +39,7 @@ struct nk_runtime {
     nk_smux_pool *smux;
     nk_dnstt *dnstt;
     nk_wg *wg;
+    nk_venc_client *venc;
     const nk_outbound *ob;
     nk_inbound *inbounds;
     size_t ninbounds;
@@ -111,6 +112,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     p->tls.smux = rt->smux;
     p->tls.dnstt = rt->dnstt;
     p->tls.wg = rt->wg;
+    p->tls.venc = rt->venc;
     p->tls.tcp_frag = rt->frag_override.enabled ? &rt->frag_override
                       : ob->tcp_frag.enabled    ? &ob->tcp_frag
                                                 : NULL;
@@ -226,7 +228,7 @@ static void tunnel(conn_job *j, int fd, const char *host, int port,
         NK_LOGE("%s", err);
         return;
     }
-    if (j->use_loop && (rt->hy2 || rt->wg || nk_h2mux_has_pump(rt->h2mux))) {
+    if (j->use_loop && (rt->hy2 || rt->wg || (!rt->venc && nk_h2mux_has_pump(rt->h2mux)))) {
         int remote;
 #ifdef NK_HY2
         if (rt->hy2)
@@ -1212,6 +1214,14 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
             return NULL;
         }
     }
+    if (pick->vless_encryption && *pick->vless_encryption) {
+        char verr[256] = { 0 };
+        if (!(rt->venc = nk_venc_client_new(pick->vless_encryption, verr, sizeof(verr)))) {
+            nk_err_set(err, "%s", verr[0] ? verr : "cannot initialize VLESS encryption");
+            nk_runtime_free(rt);
+            return NULL;
+        }
+    }
     if (pick->network == NK_NET_XHTTP &&
         (xo.mode == NK_MODE_STREAM_ONE || xo.mode == NK_MODE_PACKET_UP) &&
         pick->security != NK_SEC_NONE) {
@@ -1328,7 +1338,7 @@ int nk_runtime_run(nk_runtime *rt)
     int rc = -1;
     int run_tun_fd = rt->tun_fd;
     int owned_tun_fd = -1, vnet = 0;
-    if (rt->hy2 || rt->wg || nk_h2mux_has_pump(rt->h2mux) || nk_router_has_rules(rt->router))
+    if (rt->hy2 || rt->wg || (!rt->venc && nk_h2mux_has_pump(rt->h2mux)) || nk_router_has_rules(rt->router))
         rt->loop = nk_evloop_new(rt->max_conns, relay_done, rt);
     size_t opened = 0;
     for (size_t i = 0; i < rt->ninbounds; i++) {
@@ -1488,6 +1498,7 @@ void nk_runtime_free(nk_runtime *rt)
 #endif
     nk_h2mux_free(rt->h2mux);
     nk_smux_pool_free(rt->smux);
+    nk_venc_client_free(rt->venc);
     nk_dnstt_free(rt->dnstt);
     nk_wg_free(rt->wg);
     nk_router_free(rt->router);

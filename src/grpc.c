@@ -254,10 +254,15 @@ static ssize_t grpc_read_payload(nk_grpc *g, void *buf, size_t len)
     }
 }
 
-int nk_grpc_begin_down(nk_grpc *g, char *err, size_t errlen)
+int nk_grpc_wait_headers(nk_grpc *g, char *err, size_t errlen)
 {
     int status = nk_hconn_read_response(&g->c, err, errlen);
-    if (status < 0)
+    return status < 0 ? -1 : 0;
+}
+
+int nk_grpc_begin_down(nk_grpc *g, char *err, size_t errlen)
+{
+    if (nk_grpc_wait_headers(g, err, errlen) < 0)
         return -1;
     uint8_t hdr[2];
     size_t got = 0;

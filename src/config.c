@@ -1288,13 +1288,17 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         (nk_json_get(ss, "security") && !sec) || ob->network < 0 || ob->security < 0 ||
         (nk_json_get(user, "flow") && !ob->flow) ||
         !vless_flow_supported(ob->flow, ob->network, ob->security) ||
-        (nk_json_get(user, "encryption") && (!encryption || !none_or_empty(encryption))) ||
+        (nk_json_get(user, "encryption") &&
+         (!encryption || (!none_or_empty(encryption) && nk_venc_validate_client(encryption) != 0))) ||
+        (encryption && !none_or_empty(encryption) && nk_vision_is_flow(ob->flow)) ||
         (ob->network == NK_NET_TCP &&
          (!raw_settings_supported(nk_json_get(ss, "tcpSettings")) ||
           !raw_settings_supported(nk_json_get(ss, "rawSettings"))))) {
         nk_err_set(err, "vless outbound %s: unsupported transport, security or flow", ob->tag);
         return -1;
     }
+    if (encryption && !none_or_empty(encryption))
+        ob->vless_encryption = nk_arena_strdup(a, encryption);
 
     const nk_json *ts = nk_json_get(ss, "tlsSettings");
     if (ts) {
@@ -1705,11 +1709,14 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
     ob->network = type ? vless_network(type)
                        : (nk_vision_is_flow(ob->flow) ? NK_NET_TCP : NK_NET_XHTTP);
     ob->security = vless_security(query_get(a, u.query, "security"));
+    char *enc = query_get(a, u.query, "encryption");
     if (ob->network < 0 || ob->security < 0 ||
         !vless_flow_supported(ob->flow, ob->network, ob->security) ||
-        !none_or_empty(query_get(a, u.query, "encryption")) ||
+        (!none_or_empty(enc) && (nk_venc_validate_client(enc) != 0 || nk_vision_is_flow(ob->flow))) ||
         (ob->network == NK_NET_TCP && !none_or_empty(query_get(a, u.query, "headerType"))))
         return -1;
+    if (!none_or_empty(enc))
+        ob->vless_encryption = enc;
     if (ob->network == NK_NET_GRPC) {
         if (ob->xp_mode && !strcmp(ob->xp_mode, "multi"))
             ob->grpc_multi = 1;

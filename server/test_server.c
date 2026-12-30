@@ -334,6 +334,50 @@ static void test_vless_chain_and_balancer_config(void)
     printf("  vless outbound chain + balancer parse/pick: OK\n");
 }
 
+static void test_vless_decryption_config(void)
+{
+    char xdec[160], xenc[160], mdec[256], menc[2048];
+    if (nk_venc_keygen(xdec, sizeof(xdec), xenc, sizeof(xenc),
+                       mdec, sizeof(mdec), menc, sizeof(menc)) != 0)
+        exit(1);
+
+    char json[1024];
+    snprintf(json, sizeof(json),
+             "{"
+             "  \"inbounds\": [{"
+             "    \"tag\": \"venc-in\","
+             "    \"listen\": \"127.0.0.1\","
+             "    \"port\": 9001,"
+             "    \"protocol\": \"vless\","
+             "    \"settings\": {"
+             "      \"decryption\": \"%s\","
+             "      \"clients\": [{\"id\": \"11111111-2222-3333-4444-555555555555\"}]"
+             "    },"
+             "    \"streamSettings\": {\"network\": \"tcp\", \"security\": \"none\"}"
+             "  }]"
+             "}",
+             mdec);
+
+    nk_error err;
+    memset(&err, 0, sizeof(err));
+    nk_srv_cfg *cfg = nk_srv_config_parse(json, strlen(json), NULL, NULL, &err);
+    if (!cfg || cfg->ninbounds != 1 || !cfg->inbounds[0].vless_decryption ||
+        strcmp(cfg->inbounds[0].vless_decryption, mdec) != 0)
+        exit(1);
+    nk_srv_config_free(cfg);
+
+    /* Invalid decryption must be rejected */
+    static const char bad_json[] =
+        "{\"inbounds\":[{\"tag\":\"bad\",\"listen\":\"127.0.0.1\",\"port\":9002,"
+        "\"protocol\":\"vless\",\"settings\":{\"decryption\":\"mlkem768x25519plus.bad.0s.xxx\","
+        "\"clients\":[]},\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}]}";
+    memset(&err, 0, sizeof(err));
+    if (nk_srv_config_parse(bad_json, sizeof(bad_json) - 1, NULL, NULL, &err) != NULL)
+        exit(1);
+
+    printf("  vless decryption server config parse: OK\n");
+}
+
 int main(void)
 {
     test_ed25519_rfc8032();
@@ -343,6 +387,7 @@ int main(void)
     test_config_parse();
     test_hy2_auth_and_config();
     test_vless_chain_and_balancer_config();
+    test_vless_decryption_config();
     printf("All server unit tests passed!\n");
     return 0;
 }

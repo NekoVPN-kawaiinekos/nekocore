@@ -274,6 +274,22 @@ def main():
     assert len(priv) == 43 and len(pub) == 43 and len(uuid) == 36 and len(short_id) == 16
     print(f"  keygen: OK (pub={pub[:10]}... sid={short_id})")
 
+    # 1b. Test vlessenc keygen (X25519 + ML-KEM-768 PQ pairs)
+    ve_out = subprocess.check_output([server_bin, "vlessenc"], text=True)
+    ve_decs, ve_encs = [], []
+    for line in ve_out.splitlines():
+        if line.startswith('"decryption": "'):
+            ve_decs.append(line.split('"')[3])
+        elif line.startswith('"encryption": "'):
+            ve_encs.append(line.split('"')[3])
+    assert len(ve_decs) == 2 and len(ve_encs) == 2, f"unexpected vlessenc output: {ve_out}"
+    # Use fast custom padding (100-64-128) and random mode for CI speed & XorConn coverage
+    venc_x_dec = ve_decs[0].replace(".native.600s.", ".random.600s.100-64-128.")
+    venc_x_enc = ve_encs[0].replace(".native.0rtt.", ".random.0rtt.100-64-128.")
+    venc_pq_dec = ve_decs[1].replace(".native.600s.", ".random.600s.100-64-128.")
+    venc_pq_enc = ve_encs[1].replace(".native.0rtt.", ".random.0rtt.100-64-128.")
+    print("  vlessenc keygen (X25519 + ML-KEM-768): OK")
+
     tcp_echo = TcpEchoServer()
     banner = TcpEchoServer(b"ready\r\n")
     udp_echo = UdpEchoServer()
@@ -289,6 +305,9 @@ def main():
     p_ws = free_port()
     p_hu = free_port()
     p_grpc = free_port()
+    p_venc_tcp = free_port()
+    p_venc_ws = free_port()
+    p_venc_xhttp = free_port()
 
     with tempfile.TemporaryDirectory() as td:
         cert_path = os.path.join(td, "server.crt")
@@ -392,6 +411,38 @@ def main():
                         "grpcSettings": {"serviceName": "NekoSvc"},
                     },
                 },
+                {
+                    "tag": "venc-tcp",
+                    "listen": "127.0.0.1",
+                    "port": p_venc_tcp,
+                    "protocol": "vless",
+                    "settings": {"decryption": venc_x_dec, "clients": [{"id": uuid}]},
+                    "streamSettings": {"network": "tcp", "security": "none"},
+                },
+                {
+                    "tag": "venc-ws",
+                    "listen": "127.0.0.1",
+                    "port": p_venc_ws,
+                    "protocol": "vless",
+                    "settings": {"decryption": venc_pq_dec, "clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "none",
+                        "wsSettings": {"path": "/venc-ws"},
+                    },
+                },
+                {
+                    "tag": "venc-xhttp",
+                    "listen": "127.0.0.1",
+                    "port": p_venc_xhttp,
+                    "protocol": "vless",
+                    "settings": {"decryption": venc_pq_dec, "clients": [{"id": uuid}]},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "none",
+                        "xhttpSettings": {"path": "/venc-xh"},
+                    },
+                },
             ],
             "routing": {
                 "rules": [
@@ -429,7 +480,8 @@ def main():
         srv.stdin.write(json.dumps(srv_cfg).encode())
         srv.stdin.close()
         try:
-            for p in (p_reality, p_tls_xhttp, p_xhttp_h1, p_ws, p_hu, p_grpc, *raw_ports.values()):
+            for p in (p_reality, p_tls_xhttp, p_xhttp_h1, p_ws, p_hu, p_grpc,
+                      p_venc_tcp, p_venc_ws, p_venc_xhttp, *raw_ports.values()):
                 wait_port(p)
             idle_rss = read_rss_kib(srv.pid)
 
@@ -470,7 +522,10 @@ def main():
                 try:
                     wait_port(sp)
                     if expect_reject:
-                        got = socks5_tcp_echo(sp, "127.0.0.1", tcp_echo.port, b"denied")
+                        try:
+                            got = socks5_tcp_echo(sp, "127.0.0.1", tcp_echo.port, b"denied")
+                        except (ConnectionResetError, BrokenPipeError, AssertionError):
+                            got = b""
                         assert got == b"", f"expected reject for {name}, got {got!r}"
                         print(f"  {name} (rejected): OK")
                         return
@@ -903,6 +958,81 @@ def main():
                     },
                 },
                 check_udp=True,
+            )
+
+            # 9b. VLESS Encryption (mlkem768x25519plus random + 0-RTT) over TCP, WS+smux, XHTTP
+            run_client_case(
+                "vless-enc-tcp-x25519",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "127.0.0.1",
+                            "port": p_venc_tcp,
+                            "users": [{"id": uuid, "encryption": venc_x_enc}],
+                        }]
+                    },
+                    "streamSettings": {"network": "tcp", "security": "none"},
+                },
+                check_udp=True,
+                parallel=6,
+                server_first=True,
+            )
+            run_client_case(
+                "vless-enc-ws-pq-smux",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "127.0.0.1",
+                            "port": p_venc_ws,
+                            "users": [{"id": uuid, "encryption": venc_pq_enc}],
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "none",
+                        "wsSettings": {"path": "/venc-ws"},
+                    },
+                    "multiplex": {"enabled": True, "protocol": "smux", "padding": True},
+                },
+                check_udp=True,
+                parallel=6,
+            )
+            run_client_case(
+                "vless-enc-xhttp-pq",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "127.0.0.1",
+                            "port": p_venc_xhttp,
+                            "users": [{"id": uuid, "encryption": venc_pq_enc}],
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "none",
+                        "xhttpSettings": {"path": "/venc-xh", "mode": "packet-up"},
+                    },
+                },
+                check_udp=True,
+            )
+            # Wrong encryption key rejected
+            run_client_case(
+                "vless-enc-wrong-key",
+                {
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "127.0.0.1",
+                            "port": p_venc_tcp,
+                            "users": [{"id": uuid, "encryption": venc_pq_enc}],
+                        }]
+                    },
+                    "streamSettings": {"network": "tcp", "security": "none"},
+                },
+                expect_reject=True,
             )
 
             # 10. Dynamic user add/remove + per-user / inbound / outbound stats via Control API

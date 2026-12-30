@@ -120,7 +120,7 @@ static int raw_vs_fd(void *ctx)
 static void serve_raw_tcp(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                           nk_srv_stream *s, volatile int *stop)
 {
-    nk_srv_vstream vs = { s, raw_vs_read, raw_vs_write, raw_vs_close, raw_vs_fd, s, { 0 } };
+    nk_srv_vstream vs = { s, raw_vs_read, raw_vs_write, raw_vs_close, raw_vs_fd, NULL, s, { 0 } };
     snprintf(vs.client_ip, sizeof(vs.client_ip), "%s", s->client_ip);
     nk_srv_vless_serve(cfg, inb, &vs, stop);
 }
@@ -485,7 +485,7 @@ static void serve_ws_or_httpupgrade(nk_srv_cfg *cfg, nk_srv_inbound *inb,
     free(req.headers);
 
     if (rlen > 0 && nk_srv_stream_write_all(s, resp, (size_t)rlen) == 0) {
-        nk_srv_vstream vs = { w, ws_vs_read, ws_vs_write, raw_vs_close, NULL, NULL, { 0 } };
+        nk_srv_vstream vs = { w, ws_vs_read, ws_vs_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
         snprintf(vs.client_ip, sizeof(vs.client_ip), "%s", s->client_ip);
         nk_srv_vless_serve(cfg, inb, &vs, stop);
     }
@@ -676,7 +676,7 @@ static void grpc_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, vo
     srv_grpc_ctx g;
     memset(&g, 0, sizeof(g));
     g.st = st;
-    nk_srv_vstream vs = { &g, grpc_vs_read, grpc_vs_write, raw_vs_close, NULL, NULL, { 0 } };
+    nk_srv_vstream vs = { &g, grpc_vs_read, grpc_vs_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
     pick_client_ip(req, dc->s, vs.client_ip);
     nk_srv_vless_serve(dc->cfg, dc->inb, &vs, dc->stop);
     free(g.wbuf);
@@ -1265,7 +1265,7 @@ static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, v
     if (!rt.session[0]) {
         if (nk_srv_h2_send_response(st, 200, "application/grpc", 0) != 0)
             return;
-        nk_srv_vstream vs = { st, h2_vs_read, h2_vs_write, raw_vs_close, NULL, NULL, { 0 } };
+        nk_srv_vstream vs = { st, h2_vs_read, h2_vs_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
         pick_client_ip(req, dc->s, vs.client_ip);
         nk_srv_vless_serve(dc->cfg, dc->inb, &vs, dc->stop);
         nk_srv_h2_finish(st, 0);
@@ -1352,7 +1352,7 @@ static void xhttp_h2_handler(nk_srv_h2_stream *st, const nk_srv_http_req *req, v
         return;
     }
     xhttp_down_ctx dctx = { sess, st, NULL };
-    nk_srv_vstream vs = { &dctx, xhttp_down_read, xhttp_down_write, raw_vs_close, NULL, NULL, { 0 } };
+    nk_srv_vstream vs = { &dctx, xhttp_down_read, xhttp_down_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
     pick_client_ip(req, dc->s, vs.client_ip);
     nk_srv_vless_serve(dc->cfg, dc->inb, &vs, dc->stop);
     hub_remove(dc->inb->xhttp_hub, sess);
@@ -1554,7 +1554,7 @@ static void serve_xhttp_h1(nk_srv_cfg *cfg, nk_srv_inbound *inb,
             "Connection: close\r\n\r\n";
         if (nk_srv_stream_write_all(s, dl_hdr, sizeof(dl_hdr) - 1) == 0) {
             xhttp_down_ctx dctx = { sess, NULL, s };
-            nk_srv_vstream vs = { &dctx, xhttp_down_read, xhttp_down_write, raw_vs_close, NULL, NULL, { 0 } };
+            nk_srv_vstream vs = { &dctx, xhttp_down_read, xhttp_down_write, raw_vs_close, NULL, NULL, NULL, { 0 } };
             snprintf(vs.client_ip, sizeof(vs.client_ip), "%s", cip);
             nk_srv_vless_serve(cfg, inb, &vs, stop);
             (void)nk_srv_stream_write_all(s, "0\r\n\r\n", 5);

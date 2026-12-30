@@ -609,6 +609,8 @@ static void srv_smux_io_shutdown(void *ctx)
 static int srv_smux_io_poll(void *ctx, int timeout_ms)
 {
     nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    if (vs->pending && vs->pending(vs->ctx))
+        return 1;
     if (vs->raw_stream && nk_srv_stream_pending(vs->raw_stream))
         return 1;
     int fd = vs->fd_hint ? vs->fd_hint(vs->ctx) : -1;
@@ -929,8 +931,98 @@ static void srv_handle_singmux(nk_srv_cfg *cfg, nk_srv_inbound *inb, nk_srv_vstr
         free(pad.wbuf);
 }
 
+typedef struct {
+    nk_venc_conn *conn;
+    nk_srv_vstream *raw;
+} srv_venc_ctx;
+
+static ssize_t srv_venc_raw_read(void *ctx, void *buf, size_t len)
+{
+    nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    return vs->read(vs->ctx, buf, len);
+}
+
+static int srv_venc_raw_write(void *ctx, const void *buf, size_t len)
+{
+    nk_srv_vstream *vs = (nk_srv_vstream *)ctx;
+    return vs->write(vs->ctx, buf, len);
+}
+
+static ssize_t srv_venc_vs_read(void *ctx, void *buf, size_t len)
+{
+    srv_venc_ctx *vc = (srv_venc_ctx *)ctx;
+    return nk_venc_conn_read(vc->conn, buf, len);
+}
+
+static int srv_venc_vs_write(void *ctx, const void *buf, size_t len)
+{
+    srv_venc_ctx *vc = (srv_venc_ctx *)ctx;
+    char err[128];
+    return nk_venc_conn_write(vc->conn, buf, len, err, sizeof(err));
+}
+
+static void srv_venc_vs_close(void *ctx)
+{
+    srv_venc_ctx *vc = (srv_venc_ctx *)ctx;
+    if (vc->raw->close)
+        vc->raw->close(vc->raw->ctx);
+}
+
+static int srv_venc_vs_fd(void *ctx)
+{
+    srv_venc_ctx *vc = (srv_venc_ctx *)ctx;
+    return vc->raw->fd_hint ? vc->raw->fd_hint(vc->raw->ctx) : -1;
+}
+
+static int srv_venc_vs_pending(void *ctx)
+{
+    srv_venc_ctx *vc = (srv_venc_ctx *)ctx;
+    if (nk_venc_conn_pending(vc->conn))
+        return 1;
+    if (vc->raw->pending && vc->raw->pending(vc->raw->ctx))
+        return 1;
+    return vc->raw->raw_stream && nk_srv_stream_pending(vc->raw->raw_stream);
+}
+
+static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
+                                     nk_srv_vstream *vs, volatile int *stop);
+
 void nk_srv_vless_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                         nk_srv_vstream *vs, volatile int *stop)
+{
+    if (inb->venc) {
+        nk_venc_io io;
+        io.ctx = vs;
+        io.read = srv_venc_raw_read;
+        io.write_all = srv_venc_raw_write;
+        char herr[256] = { 0 };
+        nk_venc_conn *vc = nk_venc_server_handshake(inb->venc, io, herr, sizeof(herr));
+        if (!vc) {
+            NK_LOGD("[%s] %s", inb->tag ? inb->tag : "in", herr);
+            return;
+        }
+        srv_venc_ctx vctx;
+        vctx.conn = vc;
+        vctx.raw = vs;
+        nk_srv_vstream enc_vs;
+        memset(&enc_vs, 0, sizeof(enc_vs));
+        enc_vs.ctx = &vctx;
+        enc_vs.read = srv_venc_vs_read;
+        enc_vs.write = srv_venc_vs_write;
+        enc_vs.close = srv_venc_vs_close;
+        enc_vs.fd_hint = srv_venc_vs_fd;
+        enc_vs.pending = srv_venc_vs_pending;
+        enc_vs.raw_stream = NULL;
+        snprintf(enc_vs.client_ip, sizeof(enc_vs.client_ip), "%s", vs->client_ip);
+        nk_srv_vless_serve_inner(cfg, inb, &enc_vs, stop);
+        nk_venc_conn_free(vc);
+        return;
+    }
+    nk_srv_vless_serve_inner(cfg, inb, vs, stop);
+}
+
+static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
+                                     nk_srv_vstream *vs, volatile int *stop)
 {
     nk_srv_vless_req req;
     memset(&req, 0, sizeof(req));

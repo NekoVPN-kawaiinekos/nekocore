@@ -739,6 +739,49 @@ int main(void)
         }
     }
 
+    /* VLESS Encryption (mlkem768x25519plus) JSON + share link parsing */
+    {
+        char xdec[160], xenc[160], mdec[256], menc[2048];
+        CHECK(nk_venc_keygen(xdec, sizeof(xdec), xenc, sizeof(xenc),
+                             mdec, sizeof(mdec), menc, sizeof(menc)) == 0);
+        char jbuf[4096];
+        snprintf(jbuf, sizeof(jbuf),
+                 "{\"outbounds\":[{\"tag\":\"venc\",\"protocol\":\"vless\","
+                 "\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,"
+                 "\"users\":[{\"id\":\"7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e\","
+                 "\"encryption\":\"%s\"}]}]},"
+                 "\"streamSettings\":{\"network\":\"tcp\",\"security\":\"none\"}}]}",
+                 menc);
+        nk_config *c = nk_config_load_string(jbuf, strlen(jbuf), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            CHECK(c->profiles[0].outbounds[0].vless_encryption &&
+                  !strcmp(c->profiles[0].outbounds[0].vless_encryption, menc));
+        }
+        nk_config_free(c);
+
+        char ubuf[512];
+        snprintf(ubuf, sizeof(ubuf),
+                 "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@1.2.3.4:443"
+                 "?type=tcp&security=none&encryption=%s#VEnc\n",
+                 xenc);
+        c = nk_config_load_string(ubuf, strlen(ubuf), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            CHECK(c->profiles[0].outbounds[0].vless_encryption &&
+                  !strcmp(c->profiles[0].outbounds[0].vless_encryption, xenc));
+        }
+        nk_config_free(c);
+
+        /* Bad encryption link must be skipped (0 outbounds) */
+        const char *bad_enc =
+            "vless://7cfd6f71-01cb-493b-b7f6-f4aa3f15f39e@1.2.3.4:443"
+            "?type=tcp&security=none&encryption=mlkem768x25519plus.invalid.0rtt.xxxx#Bad\n";
+        c = nk_config_load_string(bad_enc, strlen(bad_enc), &err);
+        CHECK(!c || nk_config_outbound_count(c, 0) == 0);
+        nk_config_free(c);
+    }
+
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

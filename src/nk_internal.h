@@ -167,6 +167,9 @@ typedef struct nk_vision_link nk_vision_link;
 typedef struct nk_smux_session nk_smux_session;
 typedef struct nk_smux_stream nk_smux_stream;
 typedef struct nk_smux_pool nk_smux_pool;
+typedef struct nk_venc_client nk_venc_client;
+typedef struct nk_venc_server nk_venc_server;
+typedef struct nk_venc_conn nk_venc_conn;
 
 typedef struct {
     int enabled;
@@ -205,6 +208,7 @@ typedef struct {
     nk_dnstt *dnstt;
     nk_wg *wg;
     nk_smux_pool *smux;
+    nk_venc_client *venc;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
@@ -424,6 +428,7 @@ struct nk_outbound {
     char *uuid;
     char *auth;
     char *flow;
+    char *vless_encryption;
 
     int network;
     int security;
@@ -644,6 +649,7 @@ nk_xhttp *nk_xhttp_new(const nk_outbound *ob, const nk_tls_cfg *tls, int h2);
 void nk_xhttp_abort(nk_xhttp *x);
 void nk_xhttp_free(nk_xhttp *x);
 int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen);
+int nk_xhttp_wait_headers(nk_xhttp *x, char *err, size_t errlen);
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen);
 int nk_xhttp_down_fd(const nk_xhttp *x);
 ssize_t nk_xhttp_read(nk_xhttp *x, void *buf, size_t len);
@@ -786,6 +792,7 @@ int nk_ws_write(nk_ws *w, const void *data, size_t len, char *err, size_t errlen
 nk_grpc *nk_grpc_new(const nk_outbound *ob, const nk_tls_cfg *tls);
 void nk_grpc_free(nk_grpc *g);
 int nk_grpc_open(nk_grpc *g, char *err, size_t errlen);
+int nk_grpc_wait_headers(nk_grpc *g, char *err, size_t errlen);
 int nk_grpc_begin_down(nk_grpc *g, char *err, size_t errlen);
 int nk_grpc_fd(const nk_grpc *g);
 ssize_t nk_grpc_read(nk_grpc *g, void *buf, size_t len);
@@ -1035,6 +1042,11 @@ int nk_aead_ctx_open(nk_aead_ctx *ctx, const uint8_t *nonce, const uint8_t *aad,
                      size_t aadlen, const uint8_t *in, size_t inlen, uint8_t *out,
                      size_t *outlen);
 
+typedef struct nk_aes256_ctr nk_aes256_ctr;
+nk_aes256_ctr *nk_aes256_ctr_new(const uint8_t key[32], const uint8_t iv[16]);
+int nk_aes256_ctr_xor(nk_aes256_ctr *c, const uint8_t *in, uint8_t *out, size_t len);
+void nk_aes256_ctr_free(nk_aes256_ctr *c);
+
 /* ---------- ML-KEM-768 (third_party/mlkem) ---------- */
 
 #define NK_MLKEM768_EK 1184
@@ -1042,10 +1054,44 @@ int nk_aead_ctx_open(nk_aead_ctx *ctx, const uint8_t *nonce, const uint8_t *aad,
 #define NK_MLKEM768_CT 1088
 
 int nk_mlkem768_keypair(uint8_t ek[NK_MLKEM768_EK], uint8_t dk[NK_MLKEM768_DK]);
+int nk_mlkem768_keypair_derand(uint8_t ek[NK_MLKEM768_EK], uint8_t dk[NK_MLKEM768_DK],
+                               const uint8_t seed[64]);
 int nk_mlkem768_encaps(uint8_t ct[NK_MLKEM768_CT], uint8_t ss[32],
                       const uint8_t ek[NK_MLKEM768_EK]);
 int nk_mlkem768_decaps(uint8_t ss[32], const uint8_t ct[NK_MLKEM768_CT],
                        const uint8_t dk[NK_MLKEM768_DK]);
+
+/* ---------- VLESS Encryption (vless_enc.c) ---------- */
+
+void nk_blake3_hash(const uint8_t *in, size_t inlen, uint8_t out[32]);
+void nk_blake3_derive_key(uint8_t out[32], const uint8_t *ctx, size_t ctxlen,
+                          const uint8_t *key, size_t keylen);
+
+typedef struct {
+    void *ctx;
+    ssize_t (*read)(void *ctx, void *buf, size_t len);
+    int (*write_all)(void *ctx, const void *buf, size_t len);
+} nk_venc_io;
+
+int nk_venc_validate_client(const char *spec);
+int nk_venc_validate_server(const char *spec);
+nk_venc_client *nk_venc_client_new(const char *spec, char *err, size_t errlen);
+void nk_venc_client_free(nk_venc_client *cl);
+nk_venc_conn *nk_venc_client_handshake(nk_venc_client *cl, nk_venc_io io,
+                                       char *err, size_t errlen);
+nk_venc_server *nk_venc_server_new(const char *spec, char *err, size_t errlen);
+void nk_venc_server_free(nk_venc_server *sv);
+nk_venc_conn *nk_venc_server_handshake(nk_venc_server *sv, nk_venc_io io,
+                                       char *err, size_t errlen);
+ssize_t nk_venc_conn_read(nk_venc_conn *c, void *buf, size_t len);
+int nk_venc_conn_write(nk_venc_conn *c, const void *buf, size_t len,
+                       char *err, size_t errlen);
+int nk_venc_conn_pending(const nk_venc_conn *c);
+void nk_venc_conn_free(nk_venc_conn *c);
+int nk_venc_keygen(char *x25519_dec, size_t x25519_dec_cap,
+                   char *x25519_enc, size_t x25519_enc_cap,
+                   char *mlkem_dec, size_t mlkem_dec_cap,
+                   char *mlkem_enc, size_t mlkem_enc_cap);
 
 /* ---------- VLESS ---------- */
 size_t nk_vless_build_request(unsigned char *buf, size_t cap, const uint8_t uuid[16],

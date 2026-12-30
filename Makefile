@@ -87,7 +87,8 @@ all: $(BIN)
 # Keep debug and sanitizer choices intact. Only promote size-optimized builds.
 ifneq ($(filter -Os -Oz,$(CFLAGS)),)
 HOT_SRC := src/crypto.c src/x25519.c src/tls13.c src/dnstt_noise.c src/finalmask.c src/wg.c \
-           server/server_reality.c server/server_hy2.c third_party/lwip/src/core/inet_chksum.c
+           src/vless_enc.c server/server_reality.c server/server_hy2.c \
+           third_party/lwip/src/core/inet_chksum.c
 $(HOT_SRC:%.c=$(OUT)/%.o): private override CFLAGS += -O3
 endif
 
@@ -146,7 +147,7 @@ install: $(BIN)
 COMMON_SRC := src/arena.c src/log.c src/util.c src/json.c src/net.c src/crypto.c \
               src/x25519.c src/mlkem.c src/inflate.c src/geo.c third_party/mlkem/mlkem_native.c \
               src/tls.c $(TLS_SRC) src/http.c src/h2.c src/h2mux.c src/smux.c src/xhttp.c \
-              src/ws.c src/grpc.c src/vless.c src/vision.c src/finalmask.c
+              src/ws.c src/grpc.c src/vless.c src/vless_enc.c src/vision.c src/finalmask.c
 COMMON_OBJ := $(patsubst %.c,$(OUT)/%.o,$(COMMON_SRC))
 
 SERVER_SRC := $(filter-out server/main.c server/test_%.c,$(wildcard server/*.c))

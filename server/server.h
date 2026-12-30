@@ -129,12 +129,16 @@ typedef struct {
     nk_udp_mask_spec *udp_masks;
     size_t nudp_masks;
 
+    /* VLESS Encryption (mlkem768x25519plus) */
+    char *vless_decryption;
+
     /* Runtime state (initialized on server start) */
     int listen_fd;
     nk_srv_tls_ctx *tls_ctx;
     nk_srv_reality_ctx *reality_ctx;
     nk_srv_xhttp_hub *xhttp_hub;
     nk_srv_hy2_ctx *hy2_ctx;
+    nk_venc_server *venc;
 } nk_srv_inbound;
 
 typedef struct {
@@ -226,6 +230,7 @@ struct nk_srv_vstream {
     int (*write)(void *ctx, const void *buf, size_t len);
     void (*close)(void *ctx);
     int (*fd_hint)(void *ctx); /* optional raw fd for fast poll/shutdown, or -1 */
+    int (*pending)(void *ctx); /* optional buffered-bytes check before polling fd_hint */
     nk_srv_stream *raw_stream; /* non-NULL only for raw TCP/TLS/REALITY vstreams (Vision) */
     char client_ip[48];
 };

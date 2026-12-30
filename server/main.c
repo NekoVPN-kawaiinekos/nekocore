@@ -67,6 +67,27 @@ static int cmd_keygen(void)
     return 0;
 }
 
+static int cmd_vlessenc(void)
+{
+    char xdec[160], xenc[160], mdec[256], menc[2048];
+    if (nk_venc_keygen(xdec, sizeof(xdec), xenc, sizeof(xenc),
+                       mdec, sizeof(mdec), menc, sizeof(menc)) != 0) {
+        fprintf(stderr, "nekoserver: vlessenc key generation failed\n");
+        return 1;
+    }
+    printf("Choose one Authentication to use, do not mix them. "
+           "Ephemeral key exchange is Post-Quantum safe anyway.\n\n");
+    printf("Authentication: X25519, not Post-Quantum\n"
+           "\"decryption\": \"%s\"\n"
+           "\"encryption\": \"%s\"\n\n", xdec, xenc);
+    printf("Authentication: ML-KEM-768, Post-Quantum\n"
+           "\"decryption\": \"%s\"\n"
+           "\"encryption\": \"%s\"\n", mdec, menc);
+    nk_memzero(xdec, sizeof(xdec));
+    nk_memzero(mdec, sizeof(mdec));
+    return 0;
+}
+
 static void get_peer_ip(int fd, char out[48])
 {
     out[0] = '\0';
@@ -276,7 +297,7 @@ static void usage(void)
             "Usage:\n"
             "  nekoserver [run] -c <config.json|stdin> [-test] [--api-socket <unix-path>]\n"
             "             [--asset-dir <dir>] [--max-conns N] [--tcp-cc <algo>] [-v|-q]\n"
-            "  nekoserver keygen | x25519\n"
+            "  nekoserver keygen | x25519 | vlessenc\n"
             "  nekoserver version\n");
 }
 
@@ -295,6 +316,8 @@ int main(int argc, char **argv)
     if (i < argc) {
         if (!strcmp(argv[i], "keygen") || !strcmp(argv[i], "x25519"))
             return cmd_keygen();
+        if (!strcmp(argv[i], "vlessenc"))
+            return cmd_vlessenc();
         if (!strcmp(argv[i], "version") || !strcmp(argv[i], "-version") ||
             !strcmp(argv[i], "--version")) {
             printf("nekoserver %s\n", NK_VERSION);
@@ -402,6 +425,14 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
+        if (inb->vless_decryption && *inb->vless_decryption) {
+            inb->venc = nk_venc_server_new(inb->vless_decryption, ierr, sizeof(ierr));
+            if (!inb->venc) {
+                fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
+                nk_srv_config_free(cfg);
+                return 1;
+            }
+        }
     }
 
     if (test_only) {
@@ -432,9 +463,9 @@ int main(int argc, char **argv)
         }
         if (inb->tcp_cc && *inb->tcp_cc)
             (void)nk_set_tcp_congestion(inb->listen_fd, inb->tcp_cc);
-        NK_LOGI("[%s] listening %s:%d (vless/%s/%s, %zu client%s)", inb->tag, inb->listen,
-                inb->port, net_name(inb->network), sec_name(inb->security), inb->nclients,
-                inb->nclients == 1 ? "" : "s");
+        NK_LOGI("[%s] listening %s:%d (vless%s/%s/%s, %zu client%s)", inb->tag, inb->listen,
+                inb->port, inb->venc ? "+enc" : "", net_name(inb->network),
+                sec_name(inb->security), inb->nclients, inb->nclients == 1 ? "" : "s");
     }
 
     signal(SIGINT, on_signal);

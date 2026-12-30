@@ -8,6 +8,7 @@
 
 #if defined(NK_TLS_MBEDTLS)
 
+#include <mbedtls/aes.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/gcm.h>
 #include <mbedtls/md.h>
@@ -869,6 +870,48 @@ int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
     return 0;
 }
 
+struct nk_aes256_ctr {
+    mbedtls_aes_context aes;
+    size_t nc_off;
+    uint8_t nonce_counter[16];
+    uint8_t stream_block[16];
+};
+
+nk_aes256_ctr *nk_aes256_ctr_new(const uint8_t key[32], const uint8_t iv[16])
+{
+    nk_aes256_ctr *c = (nk_aes256_ctr *)calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    mbedtls_aes_init(&c->aes);
+    if (mbedtls_aes_setkey_enc(&c->aes, key, 256) != 0) {
+        mbedtls_aes_free(&c->aes);
+        free(c);
+        return NULL;
+    }
+    memcpy(c->nonce_counter, iv, 16);
+    c->nc_off = 0;
+    return c;
+}
+
+int nk_aes256_ctr_xor(nk_aes256_ctr *c, const uint8_t *in, uint8_t *out, size_t len)
+{
+    if (!c)
+        return -1;
+    if (!len)
+        return 0;
+    return mbedtls_aes_crypt_ctr(&c->aes, len, &c->nc_off, c->nonce_counter, c->stream_block,
+                                 in, out) == 0 ? 0 : -1;
+}
+
+void nk_aes256_ctr_free(nk_aes256_ctr *c)
+{
+    if (!c)
+        return;
+    mbedtls_aes_free(&c->aes);
+    nk_memzero(c, sizeof(*c));
+    free(c);
+}
+
 #elif defined(NK_TLS_OPENSSL)
 
 #include <openssl/evp.h>
@@ -1105,6 +1148,50 @@ int nk_aead_ctx_open(nk_aead_ctx *c, const uint8_t *nonce, const uint8_t *aad,
     total += len;
     *outlen = (size_t)total;
     return 0;
+}
+
+struct nk_aes256_ctr {
+    EVP_CIPHER_CTX *ctx;
+};
+
+nk_aes256_ctr *nk_aes256_ctr_new(const uint8_t key[32], const uint8_t iv[16])
+{
+    nk_aes256_ctr *c = (nk_aes256_ctr *)calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    c->ctx = EVP_CIPHER_CTX_new();
+    if (!c->ctx || EVP_EncryptInit_ex(c->ctx, EVP_aes_256_ctr(), NULL, key, iv) != 1) {
+        if (c->ctx)
+            EVP_CIPHER_CTX_free(c->ctx);
+        free(c);
+        return NULL;
+    }
+    return c;
+}
+
+int nk_aes256_ctr_xor(nk_aes256_ctr *c, const uint8_t *in, uint8_t *out, size_t len)
+{
+    if (!c || !c->ctx)
+        return -1;
+    while (len > 0) {
+        int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
+        int outl = 0;
+        if (EVP_EncryptUpdate(c->ctx, out, &outl, in, chunk) != 1 || outl != chunk)
+            return -1;
+        in += chunk;
+        out += chunk;
+        len -= (size_t)chunk;
+    }
+    return 0;
+}
+
+void nk_aes256_ctr_free(nk_aes256_ctr *c)
+{
+    if (!c)
+        return;
+    if (c->ctx)
+        EVP_CIPHER_CTX_free(c->ctx);
+    free(c);
 }
 
 #else

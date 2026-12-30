@@ -16,6 +16,12 @@ int nk_mlkem768_keypair(uint8_t ek[NK_MLKEM768_EK], uint8_t dk[NK_MLKEM768_DK])
     return PQCP_MLKEM_NATIVE_MLKEM768_keypair(ek, dk) == 0 ? 0 : -1;
 }
 
+int nk_mlkem768_keypair_derand(uint8_t ek[NK_MLKEM768_EK], uint8_t dk[NK_MLKEM768_DK],
+                               const uint8_t seed[64])
+{
+    return PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(ek, dk, seed) == 0 ? 0 : -1;
+}
+
 int nk_mlkem768_encaps(uint8_t ct[NK_MLKEM768_CT], uint8_t ss[32],
                       const uint8_t ek[NK_MLKEM768_EK])
 {

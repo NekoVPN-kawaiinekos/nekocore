@@ -1363,12 +1363,29 @@ typedef struct {
     int is_ws;
     nk_hconn hconn;
     nk_ws *ws;
+    nk_venc_conn *venc;
     int vless_resp_done;
 } client_carrier;
 
+static ssize_t carrier_transport_read(void *ctx, void *buf, size_t len)
+{
+    client_carrier *cc = (client_carrier *)ctx;
+    return cc->is_ws ? nk_ws_read(cc->ws, buf, len) : nk_hconn_read_body(&cc->hconn, buf, len);
+}
+
+static int carrier_transport_write_all(void *ctx, const void *buf, size_t len)
+{
+    client_carrier *cc = (client_carrier *)ctx;
+    char err[128];
+    return cc->is_ws ? nk_ws_write(cc->ws, buf, len, err, sizeof(err))
+                     : nk_hconn_write(&cc->hconn, buf, len, err, sizeof(err));
+}
+
 static ssize_t carrier_read_raw(client_carrier *cc, void *buf, size_t len)
 {
-    return cc->is_ws ? nk_ws_read(cc->ws, buf, len) : nk_hconn_read_body(&cc->hconn, buf, len);
+    if (cc->venc)
+        return nk_venc_conn_read(cc->venc, buf, len);
+    return carrier_transport_read(cc, buf, len);
 }
 
 static ssize_t carrier_read(void *ctx, void *buf, size_t len)
@@ -1402,9 +1419,11 @@ static ssize_t carrier_read(void *ctx, void *buf, size_t len)
 static int carrier_write_all(void *ctx, const void *buf, size_t len)
 {
     client_carrier *cc = (client_carrier *)ctx;
-    char err[128];
-    return cc->is_ws ? nk_ws_write(cc->ws, buf, len, err, sizeof(err))
-                     : nk_hconn_write(&cc->hconn, buf, len, err, sizeof(err));
+    if (cc->venc) {
+        char err[128];
+        return nk_venc_conn_write(cc->venc, buf, len, err, sizeof(err));
+    }
+    return carrier_transport_write_all(cc, buf, len);
 }
 
 static void carrier_shutdown(void *ctx)
@@ -1418,6 +1437,7 @@ static void carrier_shutdown(void *ctx)
 static void carrier_close(void *ctx)
 {
     client_carrier *cc = (client_carrier *)ctx;
+    nk_venc_conn_free(cc->venc);
     if (cc->is_ws)
         nk_ws_free(cc->ws);
     else
@@ -1428,6 +1448,8 @@ static void carrier_close(void *ctx)
 static int carrier_poll_read(void *ctx, int timeout_ms)
 {
     client_carrier *cc = (client_carrier *)ctx;
+    if (nk_venc_conn_pending(cc->venc))
+        return 1;
     if (cc->is_ws ? nk_ws_pending(cc->ws) : nk_hconn_pending(&cc->hconn))
         return 1;
     int fd = cc->is_ws ? nk_ws_fd(cc->ws) : cc->hconn.fd;
@@ -1549,6 +1571,18 @@ static nk_smux_session *pool_dial_session(nk_smux_pool *p, char *err, size_t err
             return NULL;
         }
         nk_set_tcp_notsent_lowat(cc->hconn.fd, 65536);
+    }
+
+    if (p->tls.venc) {
+        nk_venc_io vio;
+        vio.ctx = cc;
+        vio.read = carrier_transport_read;
+        vio.write_all = carrier_transport_write_all;
+        cc->venc = nk_venc_client_handshake(p->tls.venc, vio, err, errlen);
+        if (!cc->venc) {
+            carrier_close(cc);
+            return NULL;
+        }
     }
 
     /* Send VLESS request (sp.mux.sing-box.arpa:444) + sing-mux SessionRequest in one write. */

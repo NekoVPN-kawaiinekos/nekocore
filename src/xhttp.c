@@ -810,6 +810,49 @@ int nk_xhttp_open_down(nk_xhttp *x, char *err, size_t errlen)
     return send_download_head(&x->down, 0, err, errlen);
 }
 
+int nk_xhttp_wait_headers(nk_xhttp *x, char *err, size_t errlen)
+{
+    if (x->down_mux) {
+        int rc = nk_h2mux_wait_headers(x->down_mux, err, errlen);
+        if (rc < 0 && x->down_mux_head && !nk_is_stopped(&x->aborted) &&
+            nk_h2mux_stream_retryable(x->down_mux)) {
+            char *saved = x->down_mux_head;
+            size_t saved_len = x->down_mux_head_len;
+            x->down_mux_head = NULL;
+            x->down_mux_head_len = 0;
+            nk_h2mux_stream *old = x->down_mux;
+            nk_h2mux_stream *fresh =
+                nk_h2mux_open_head(x->mux, saved, saved_len, 0, 0, err, errlen);
+            free(saved);
+            if (fresh) {
+                pthread_mutex_lock(&x->abort_lock);
+                if (nk_is_stopped(&x->aborted)) {
+                    pthread_mutex_unlock(&x->abort_lock);
+                    nk_h2mux_close(fresh);
+                    return -1;
+                }
+                x->down_mux = fresh;
+                pthread_mutex_unlock(&x->abort_lock);
+                nk_h2mux_close(old);
+                return nk_h2mux_wait_headers(fresh, err, errlen);
+            }
+            return -1;
+        }
+        free(x->down_mux_head);
+        x->down_mux_head = NULL;
+        x->down_mux_head_len = 0;
+        return rc;
+    }
+    int status = nk_hconn_read_response(&x->down, err, errlen);
+    if (status < 0)
+        return -1;
+    if (status < 200 || status >= 300) {
+        snprintf(err, errlen, "download request: HTTP %d", status);
+        return -1;
+    }
+    return 0;
+}
+
 int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
 {
     if (x->down_mux) {
@@ -844,13 +887,8 @@ int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
         x->down_mux_head_len = 0;
         return rc;
     }
-    int status = nk_hconn_read_response(&x->down, err, errlen);
-    if (status < 0)
+    if (nk_xhttp_wait_headers(x, err, errlen) < 0)
         return -1;
-    if (status < 200 || status >= 300) {
-        snprintf(err, errlen, "download request: HTTP %d", status);
-        return -1;
-    }
     return nk_vless_read_response(&x->down, err, errlen);
 }
 

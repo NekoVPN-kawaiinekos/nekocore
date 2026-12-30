@@ -6,7 +6,7 @@ Built for places where Go and Rust cores struggle to fit: 128 MB routers, old An
 
 ## Features
 
-- **Protocols:** VLESS (TCP + UDP, `xtls-rprx-vision`, `sing-mux`/`smux` v2 + padding), Hysteria 2 (`QUIC=1`, BBR/Cubic/Reno, Salamander obfs, port hopping `mport`), WireGuard / AmneziaWG, DNSTT / NoizDNS (UDP DNS TXT or DoH)
+- **Protocols:** VLESS (TCP + UDP, VLESS Encryption `mlkem768x25519plus`, `xtls-rprx-vision`, `sing-mux`/`smux` v2 + padding), Hysteria 2 (`QUIC=1`, BBR/Cubic/Reno, Salamander obfs, port hopping `mport`), WireGuard / AmneziaWG, DNSTT / NoizDNS (UDP DNS TXT or DoH)
 - **Transports & masking:** Raw TCP, XHTTP (`packet-up`, `stream-up`, `stream-one` with HTTP/2 mux), WebSocket, HTTPUpgrade, gRPC, `finalmask` (UDP mask chains + TCP/TLS `fragment`), automatic Linux TCP BBR (`bbr2` → `bbr`) and `TCP_NOTSENT_LOWAT`
 - **TLS:** OpenSSL or mbedTLS, plus built-in TLS 1.3 REALITY with `X25519MLKEM768` (runtime AES-NI/AESCE detection, ChaCha20-Poly1305 friendly)
 - **Inbounds:** SOCKS5 (TCP + UDP), HTTP proxy, transparent TCP (`TPROXY` / `REDIRECT`), DNS forwarder, and dual-stack `TUN` (lwIP)
@@ -65,8 +65,9 @@ Use TLS or REALITY on untrusted networks. Plain TCP sends the VLESS request in c
 Raw TCP accepts an empty flow or, with TLS or REALITY, `xtls-rprx-vision` and
 `xtls-rprx-vision-udp443`. A Vision link can omit `type`. Other links without
 `type` retain the legacy XHTTP default. Xray JSON defaults to TCP when `network`
-is absent. Omit VLESS encryption or set it to `none`. Custom TCP headers are
-unsupported.
+is absent. VLESS Encryption (`mlkem768x25519plus` in `native`, `xorpub`, or `random` mode,
+`1rtt`/`0rtt`, X25519 or ML-KEM-768 keys) works over TCP, XHTTP, WS, HTTPUpgrade, gRPC,
+and `sing-mux` without Vision. Custom TCP headers are unsupported.
 
 For peers that support sing-mux, use `multiplex.enabled` with `protocol` set to
 `smux` on TCP, WebSocket or HTTPUpgrade without Vision. Legacy Xray `mux`
@@ -84,12 +85,13 @@ settings unless it supplies its own. Set `sockopt.tls_fragment` to `"segment"` o
 
 An opt-in, standalone VLESS and Hysteria 2 server lives under `server/` for low-RAM VPS nodes (~1–9 MiB RSS depending on active inbounds, ~940 KB Alpine/musl LTO binary with QUIC). It is never compiled into `nekocore` or `libnekocore.a`, and skips client-only pieces (lwIP, TUN, SOCKS5, WireGuard, DNSTT).
 
-Supports REALITY (`X25519MLKEM768` + fallback), standard TLS, plaintext, XTLS-Vision, `sing-mux` (`smux` v2), XHTTP/WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
+Supports REALITY (`X25519MLKEM768` + fallback), VLESS Encryption (`mlkem768x25519plus` + `0-RTT` ticket cache), standard TLS, plaintext, XTLS-Vision, `sing-mux` (`smux` v2), XHTTP/WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
 
 ```sh
 make server                                # OpenSSL VLESS server
 make TLS=openssl QUIC=1 LTO=1 server       # + Hysteria 2 (requires OpenSSL 3.5+)
 ./build/openssl/nekoserver keygen          # generates REALITY keys, UUID, ShortId
+./build/openssl/nekoserver vlessenc        # generates VLESS Encryption X25519 + ML-KEM-768 pairs
 ./build/openssl/nekoserver -c examples/server-reality-xhttp.json
 ```
 

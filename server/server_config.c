@@ -265,7 +265,17 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
                 }
             }
         }
-        const nk_json *ss = nk_json_get(ji, "streamSettings");
+        const char *dec = jstr(settings, "decryption");
+    if (dec && *dec && strcasecmp(dec, "none") != 0) {
+        if (nk_venc_validate_server(dec) != 0) {
+            nk_err_set(err, "inbound '%s': invalid VLESS decryption setting", inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
+        inb->vless_decryption = nk_arena_strdup(a, dec);
+    }
+
+    const nk_json *ss = nk_json_get(ji, "streamSettings");
         const nk_json *ts = nk_json_get(ss, "tlsSettings");
         const nk_json *certs = nk_json_get(ts, "certificates");
         const nk_json *c0 = certs && certs->type == NK_JSON_ARRAY ? nk_json_at(certs, 0) : NULL;
@@ -313,6 +323,16 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
                 return -1;
             }
         }
+    }
+
+    const char *dec = jstr(settings, "decryption");
+    if (dec && *dec && strcasecmp(dec, "none") != 0) {
+        if (nk_venc_validate_server(dec) != 0) {
+            nk_err_set(err, "inbound '%s': invalid VLESS decryption setting", inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
+        inb->vless_decryption = nk_arena_strdup(a, dec);
     }
 
     const nk_json *ss = nk_json_get(ji, "streamSettings");
@@ -1129,6 +1149,7 @@ void nk_srv_config_free(nk_srv_cfg *cfg)
         nk_srv_reality_ctx_free(cfg->inbounds[i].reality_ctx);
         nk_srv_xhttp_hub_free(cfg->inbounds[i].xhttp_hub);
         nk_srv_hy2_ctx_free(cfg->inbounds[i].hy2_ctx);
+        nk_venc_server_free(cfg->inbounds[i].venc);
         nk_srv_inbound_free_clients(&cfg->inbounds[i]);
     }
     for (size_t i = 0; i < cfg->noutbounds; i++)
