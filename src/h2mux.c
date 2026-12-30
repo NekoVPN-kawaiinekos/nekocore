@@ -32,7 +32,9 @@
 #define H2_FLAG_ACK 0x1
 #define H2_FLAG_END_HEADERS 0x4
 #define H2_FLAG_PADDED 0x8
+#define H2_FLAG_PRIORITY 0x20
 
+#define H2_ERR_REFUSED_STREAM 0x7
 #define H2_ERR_CANCEL 0x8
 
 #define H2MUX_BUCKETS 64
@@ -75,14 +77,15 @@ struct nk_h2mux_stream {
 
     int32_t peer_stream_window;
     uint32_t recv_stream_unacked;
-    int headers_done;
+    int headers_started, headers_done, pending_end;
     unsigned interim;
     int status;
     int local_eof;
     int remote_eof;
     int discard_body;
     int from_reused;
-    int reset;
+    enum { RESET_NONE, RESET_PEER, RESET_GOAWAY, RESET_RX } reset;
+    uint32_t reset_code;
     int aborted;
     int unlinked;
 
@@ -110,6 +113,12 @@ struct h2mux_conn {
     unsigned char *wbuf;
     size_t wbuf_cap;
     uint32_t next_stream_id;
+
+    /* A header block cannot interleave with other frames. Only the reader
+     * touches this prefix, shared by every stream on the connection. */
+    uint32_t continuation_sid;
+    uint8_t status_prefix[24];
+    size_t status_len;
 
     pthread_mutex_t state_lock;
     pthread_cond_t tx_cond;
@@ -528,10 +537,47 @@ static int stream_rx_append_locked(h2mux_conn *c, nk_h2mux_stream *s, const uint
     return 0;
 }
 
+/* Return the leading HPACK :status, 0 if unknown or pending, -1 for
+ * malformed framing. Only keep a short prefix across CONTINUATION frames. */
+static int response_status(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t sid,
+                           const unsigned char *frame, uint32_t len)
+{
+    if (!sid || (type == H2_FRAME_CONT && !c->continuation_sid))
+        return -1;
+    if (type == H2_FRAME_HEADERS) {
+        if (flags & H2_FLAG_END_HEADERS)
+            return nk_h2_indexed_status(frame, len, flags);
+        if (flags & H2_FLAG_PADDED) {
+            if (!len || frame[0] >= len)
+                return -1;
+            len -= 1u + frame[0];
+            frame++;
+        }
+        if (flags & H2_FLAG_PRIORITY) {
+            if (len < 5)
+                return -1;
+            frame += 5;
+            len -= 5;
+        }
+        c->continuation_sid = sid;
+        c->status_len = 0;
+    }
+    size_t room = sizeof(c->status_prefix) - c->status_len;
+    size_t take = len < room ? len : room;
+    memcpy(c->status_prefix + c->status_len, frame, take);
+    c->status_len += take;
+    if (!(flags & H2_FLAG_END_HEADERS))
+        return 0;
+    c->continuation_sid = 0;
+    return nk_h2_indexed_status(c->status_prefix, c->status_len, 0);
+}
+
 static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t sid,
                          const unsigned char *frame, uint32_t len)
 {
     nk_h2mux *m = c->mux;
+    if (c->continuation_sid && (type != H2_FRAME_CONT || sid != c->continuation_sid))
+        return -1;
     switch (type) {
     case H2_FRAME_SETTINGS:
         if (!(flags & H2_FLAG_ACK)) {
@@ -639,8 +685,9 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
         c->goaway_recv = 1;
         for (size_t b = 0; b < H2MUX_BUCKETS; b++) {
             for (nk_h2mux_stream *s = c->buckets[b]; s; s = s->next) {
-                if (s->sid > last_sid) {
-                    s->reset = 1;
+                if (s->sid > last_sid && !s->reset) {
+                    s->reset = RESET_GOAWAY;
+                    s->reset_code = errcode;
                     pthread_cond_signal(&s->rx_cond);
                 }
             }
@@ -655,11 +702,14 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
     }
 
     case H2_FRAME_RST:
+        if (!sid || len != 4)
+            return -1;
         pthread_mutex_lock(&c->state_lock);
         {
             nk_h2mux_stream *s = find_stream_locked(c, sid);
-            if (s) {
-                s->reset = 1;
+            if (s && !s->reset) {
+                s->reset = RESET_PEER;
+                s->reset_code = be32(frame);
                 pthread_cond_signal(&s->rx_cond);
                 pthread_cond_broadcast(&c->tx_cond);
             }
@@ -669,24 +719,36 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
 
     case H2_FRAME_HEADERS:
     case H2_FRAME_CONT: {
+        int status = response_status(c, type, flags, sid, frame, len);
+        if (status < 0)
+            return -1;
         int drained = 0;
         pthread_mutex_lock(&c->state_lock);
         {
             nk_h2mux_stream *s = find_stream_locked(c, sid);
             if (s) {
-                if (type == H2_FRAME_HEADERS && !s->headers_done) {
-                    s->status = nk_h2_indexed_status(frame, len, flags);
+                if (type == H2_FRAME_HEADERS) {
+                    s->headers_started = 1;
+                    s->pending_end = !!(flags & H2_FLAG_END_STREAM);
+                }
+                if ((flags & H2_FLAG_END_HEADERS) && !s->headers_done) {
+                    s->status = status;
                     if (s->status >= 300 || s->status == 101 ||
                         (s->status && s->status < 200 &&
-                         ((flags & H2_FLAG_END_STREAM) || ++s->interim > 8))) {
+                         (s->pending_end || ++s->interim > 8))) {
                         s->aborted = 1;
                         pthread_cond_broadcast(&c->tx_cond);
                     }
                 }
-                if (type == H2_FRAME_HEADERS && (flags & H2_FLAG_END_STREAM))
-                    s->remote_eof = 1;
-                if ((flags & H2_FLAG_END_HEADERS) && (!s->status || s->status >= 200))
-                    s->headers_done = 1;
+                /* END_STREAM belongs to HEADERS, even when the response
+                 * finishes in a later CONTINUATION. Publish both together. */
+                if (flags & H2_FLAG_END_HEADERS) {
+                    if (!s->status || s->status >= 200)
+                        s->headers_done = 1;
+                    if (s->pending_end)
+                        s->remote_eof = 1;
+                    s->pending_end = 0;
+                }
                 if (s->discard_body && s->local_eof && s->remote_eof && s->headers_done)
                     drained = unlink_stream_locked(c, s);
                 if (s->headers_done || s->remote_eof || s->aborted)
@@ -740,7 +802,7 @@ static int process_frame(h2mux_conn *c, uint8_t type, uint8_t flags, uint32_t si
                 s->remote_eof = 1;
             if (dlen) {
                 if (stream_rx_append_locked(c, s, frame + off, dlen) != 0) {
-                    s->reset = 1;
+                    s->reset = RESET_RX;
                     reset_stream = 1;
                     c->recv_conn_unacked += len;
                 } else {
@@ -1503,6 +1565,22 @@ nk_h2mux_stream *nk_h2mux_open(nk_h2mux *m, char *err, size_t errlen)
     return stream;
 }
 
+/* The same read failure can mean a clean, empty response, a reset of just
+ * this stream, or the loss of the whole connection. Caller holds state_lock. */
+static void stream_error_locked(const nk_h2mux_stream *s, const char *phase, char *err, size_t errlen)
+{
+    if (s->reset == RESET_PEER || s->reset == RESET_GOAWAY) {
+        snprintf(err, errlen, "%s: h2mux %s code=%u", phase,
+                 s->reset == RESET_PEER ? "RST_STREAM" : "GOAWAY", s->reset_code);
+        return;
+    }
+    const char *reason = s->reset == RESET_RX ? "receive buffer exhausted" :
+                         s->aborted ? "locally cancelled" :
+                         s->pending_end ? "incomplete header block" :
+                         s->remote_eof ? "END_STREAM" : "connection lost";
+    snprintf(err, errlen, "%s: h2mux %s", phase, reason);
+}
+
 int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen)
 {
     if (!s)
@@ -1514,34 +1592,34 @@ int nk_h2mux_poll_done(nk_h2mux_stream *s, int wait, char *err, size_t errlen)
                !(s->headers_done && s->status >= 300))
             pthread_cond_wait(&s->rx_cond, &c->state_lock);
     }
-    int status = s->status;
-    int eof = s->remote_eof;
-    int reset = s->reset;
-    int aborted = s->aborted;
-    int dead = c->dead;
-    int hdone = s->headers_done;
+    int result = 0;
+    if (s->status >= 300 || (s->status && s->status < 200 && s->aborted)) {
+        snprintf(err, errlen, "upload request: HTTP %d", s->status);
+        result = -1;
+    } else if (s->reset || s->aborted || (s->remote_eof && !s->headers_done) ||
+               (c->dead && !s->remote_eof)) {
+        stream_error_locked(s, "upload request", err, errlen);
+        result = -1;
+    } else if (s->remote_eof) {
+        result = 1;
+    }
     pthread_mutex_unlock(&c->state_lock);
-
-    if (status >= 300 || (status && status < 200)) {
-        snprintf(err, errlen, "upload request: HTTP %d", status);
-        return -1;
-    }
-    if (reset || aborted || (dead && !eof)) {
-        snprintf(err, errlen, "upload request: h2mux stream closed");
-        return -1;
-    }
-    if (eof && (hdone || !status))
-        return 1;
-    return 0;
+    return result;
 }
 
+/* Only packet-up's separate download uses this retry. A peer can refuse a
+ * request even on a fresh connection. Do not retry cancellation, local
+ * resource limits, or a request that already saw response headers. */
 int nk_h2mux_stream_retryable(const nk_h2mux_stream *s)
 {
-    if (!s || !s->from_reused)
+    if (!s)
         return 0;
     h2mux_conn *c = s->conn;
     pthread_mutex_lock(&c->state_lock);
-    int retry = !s->headers_done && !s->aborted && (s->reset || c->dead);
+    int retry = !s->headers_started && !s->aborted &&
+                (s->reset == RESET_GOAWAY ||
+                 (s->reset == RESET_PEER && s->reset_code == H2_ERR_REFUSED_STREAM) ||
+                 (!s->reset && s->from_reused && c->dead));
     pthread_mutex_unlock(&c->state_lock);
     return retry;
 }
@@ -1555,21 +1633,12 @@ int nk_h2mux_wait_headers(nk_h2mux_stream *s, char *err, size_t errlen)
     while (!s->headers_done && !s->remote_eof && !s->reset && !s->aborted && !c->dead)
         pthread_cond_wait(&s->rx_cond, &c->state_lock);
     int ok = s->headers_done && !s->aborted;
-    int eof_ok = s->remote_eof && !s->aborted && !s->reset;
-    int status = s->status;
-    int retryable = s->from_reused && !s->headers_done && !s->aborted && (s->reset || c->dead);
+    if (s->status >= 300)
+        snprintf(err, errlen, "h2mux: HTTP %d", s->status);
+    else if (!ok)
+        stream_error_locked(s, "response headers", err, errlen);
     pthread_mutex_unlock(&c->state_lock);
-    if (status >= 300) {
-        snprintf(err, errlen, "h2mux: HTTP %d", status);
-        return -1;
-    }
-    if (!ok && !eof_ok) {
-        if (retryable)
-            detach_current(c->mux, c);
-        snprintf(err, errlen, "h2mux: stream reset before response");
-        return -1;
-    }
-    return 0;
+    return ok ? 0 : -1;
 }
 
 int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen)
@@ -1581,7 +1650,10 @@ int nk_h2mux_begin_down(nk_h2mux_stream *s, char *err, size_t errlen)
     while (got < 2) {
         ssize_t n = nk_h2mux_read(s, head + got, 2 - got);
         if (n <= 0) {
-            snprintf(err, errlen, "VLESS response header: stream closed");
+            pthread_mutex_lock(&s->conn->state_lock);
+            stream_error_locked(s, got ? "VLESS response header (1/2)" : "VLESS response header (0/2)",
+                                err, errlen);
+            pthread_mutex_unlock(&s->conn->state_lock);
             return -1;
         }
         got += (size_t)n;

@@ -320,9 +320,12 @@ static void *udp_down_main(void *arg)
     size_t lenhave = 0, need = 0, phave = 0;
 
     NK_LOGD("tun udp down begin");
+    uint32_t started = monotonic_ms();
     if (nk_link_begin_down(f->xh, err, sizeof(err)) != 0) {
         if (!nk_is_stopped(&f->stop))
-            NK_LOGW("tun udp down: %s", err);
+            NK_LOGW("tun udp down: %s (%s, waited %u ms)", err,
+                    f->dst_port == 53 ? "DNS" : f->dst_port == 443 ? "UDP/443" : "other",
+                    (unsigned)(monotonic_ms() - started));
         goto out;
     }
     NK_LOGD("tun udp down ready");

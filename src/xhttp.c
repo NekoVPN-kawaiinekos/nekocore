@@ -816,7 +816,7 @@ int nk_xhttp_begin_down(nk_xhttp *x, char *err, size_t errlen)
         int rc = nk_h2mux_begin_down(x->down_mux, err, errlen);
         if (rc < 0 && x->down_mux_head && !nk_is_stopped(&x->aborted) &&
             nk_h2mux_stream_retryable(x->down_mux)) {
-            /* Reused H2 connection died before responding; transparently retry once. */
+            /* Retry only the download request, once. Never replay upload bytes. */
             char *saved = x->down_mux_head;
             size_t saved_len = x->down_mux_head_len;
             x->down_mux_head = NULL;
@@ -1004,8 +1004,14 @@ int nk_xhttp_post(nk_xhttp *x, const void *data, size_t len, char *err, size_t e
     if (x->mux) {
         if (reap_up_mux(x, 0, err, errlen) < 0)
             return -1;
-        if (x->up_mux_count >= XHTTP_UP_PIPELINE && reap_up_mux(x, 1, err, errlen) < 0)
-            return -1;
+        if (x->up_mux_count >= XHTTP_UP_PIPELINE) {
+            if (reap_up_mux(x, 1, err, errlen) < 0)
+                return -1;
+            if (x->up_mux_count >= XHTTP_UP_PIPELINE) {
+                snprintf(err, errlen, "upload request: no free pipeline slot");
+                return -1;
+            }
+        }
     }
 
     if (x->seq > 0 && x->o.min_interval_ms > 0) {

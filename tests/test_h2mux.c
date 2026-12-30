@@ -288,6 +288,7 @@ static void test_window_credit_and_goaway(void)
     /* s7 (> 5) must fail immediately. */
     char rbuf[16];
     REQUIRE(nk_h2mux_read(s7, rbuf, sizeof(rbuf)) < 0);
+    REQUIRE(nk_h2mux_stream_retryable(s7));
     nk_h2mux_close(s7);
 
     /* s5 (<= 5) must still receive data cleanly on conn 1. */
@@ -363,11 +364,19 @@ static void test_packet_up_streams(void)
     REQUIRE(type == 0 && sid == 3 && (flags & 0x1) == 0x1 && dlen == 5 &&
             memcmp(buf, "hello", 5) == 0);
 
-    /* Reply 200+END_STREAM to u0 and 400+END_STREAM to u1. */
+    /* A 103 is pending while the pipeline is being reaped. Synchronize on
+     * the PING ack so the reader has seen it before we poll. */
+    write_frame(peer, 1, 0x4, 1, "\x48\x82\x08\x19", 4);
+    write_frame(peer, 6, 0, 0, "syncping", 8);
+    read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+    REQUIRE(type == 6 && flags == 1 && sid == 0);
     REQUIRE(nk_h2mux_poll_done(u0, 0, err, sizeof(err)) == 0);
+    /* A literal 400 status split across padded HEADERS and CONTINUATION
+     * must still fail the upload. */
     write_frame(peer, 1, 0x5, 1, "\x88", 1);
     REQUIRE(nk_h2mux_poll_done(u0, 1, err, sizeof(err)) == 1);
-    write_frame(peer, 1, 0x5, 3, "\x8c", 1);
+    write_frame(peer, 1, 0x9, 3, "\x01\x08\x03" "4\0", 5);
+    write_frame(peer, 9, 0x4, 3, "00", 2);
     REQUIRE(nk_h2mux_poll_done(u1, 1, err, sizeof(err)) < 0);
     REQUIRE(strstr(err, "HTTP 400") != NULL);
 
@@ -381,12 +390,117 @@ static void test_packet_up_streams(void)
     pthread_mutex_destroy(&d.lock);
 }
 
+/* END_STREAM on HEADERS does not finish the header block. In particular,
+ * a blocking upload reap must never return "pending" to a full pipeline. */
+static void test_split_upload_response(void)
+{
+    mock_dialer d = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    nk_outbound ob = make_ob();
+    ob.xp_mode = "packet-up";
+    nk_h2mux *m = nk_h2mux_new_custom(&ob, NULL, 6, mock_dial, &d);
+    REQUIRE(m);
+    const char head[] = "POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
+    char err[128];
+    nk_h2mux_stream *a = nk_h2mux_open_head(m, head, strlen(head), 0, 1, err, sizeof(err));
+    nk_h2mux_stream *b = nk_h2mux_open_head(m, head, strlen(head), 0, 1, err, sizeof(err));
+    REQUIRE(a && b && d.dials == 1);
+    int peer = d.peer_fds[0];
+    expect_preface(peer);
+    unsigned char buf[256];
+    uint8_t type, flags;
+    uint32_t sid;
+    for (uint32_t i = 1; i <= 3; i += 2) {
+        read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+        REQUIRE(type == 1 && sid == i);
+    }
+    write_frame(peer, 1, 1, 1, "\x88", 1);
+    write_frame(peer, 9, 4, 1, NULL, 0);
+    write_frame(peer, 1, 1, 3, "\x88", 1);
+    REQUIRE(shutdown(peer, SHUT_WR) == 0);
+    REQUIRE(nk_h2mux_poll_done(a, 1, err, sizeof(err)) == 1);
+    REQUIRE(nk_h2mux_poll_done(b, 1, err, sizeof(err)) < 0);
+    REQUIRE(strstr(err, "incomplete header block"));
+    nk_h2mux_close(a);
+    nk_h2mux_close(b);
+    nk_h2mux_free(m);
+    close(peer);
+    pthread_mutex_destroy(&d.lock);
+}
+
+static void *begin_download(void *arg)
+{
+    char err[128];
+    REQUIRE(nk_xhttp_begin_down(arg, err, sizeof(err)) == 0);
+    return NULL;
+}
+
+static void test_download_recovery(void)
+{
+    mock_dialer d = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    nk_outbound ob = make_ob();
+    ob.xp_mode = "packet-up";
+    nk_h2mux *m = nk_h2mux_new_custom(&ob, NULL, 6, mock_dial, &d);
+    REQUIRE(m);
+    nk_tls_cfg tls = { .h2mux = m };
+    nk_xhttp *x = nk_xhttp_new(&ob, &tls, 1);
+    char err[128] = { 0 };
+    REQUIRE(x && nk_xhttp_open_down(x, err, sizeof(err)) == 0);
+    REQUIRE(d.dials == 1);
+    int peer = d.peer_fds[0];
+    expect_preface(peer);
+    uint8_t type, flags;
+    uint32_t sid;
+    unsigned char head[8192], buf[8192];
+    uint32_t n = read_frame(peer, &type, &flags, &sid, head, sizeof(head));
+    REQUIRE(type == 1 && sid == 1 && flags == 5);
+
+    /* The peer explicitly refused the very first stream. Only the download
+     * request is repeated, with the original session identifier. */
+    write_frame(peer, 3, 0, 1, "\0\0\0\7", 4);
+    pthread_t worker;
+    REQUIRE(pthread_create(&worker, NULL, begin_download, x) == 0);
+    REQUIRE(read_frame(peer, &type, &flags, &sid, buf, sizeof(buf)) == n);
+    REQUIRE(type == 1 && sid == 3 && flags == 5 && !memcmp(head, buf, n));
+    write_frame(peer, 1, 4, 3, "\x88", 1);
+    write_frame(peer, 0, 1, 3, "\0\0ok", 4);
+    pthread_join(worker, NULL);
+    REQUIRE(nk_xhttp_read(x, buf, sizeof(buf)) == 2 && !memcmp(buf, "ok", 2));
+    nk_xhttp_free(x);
+
+    /* CANCEL affects only stream 5. The same connection serves the next
+     * request and a partial VLESS header must not be replayed. */
+    const char get[] = "GET /down HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    nk_h2mux_stream *s = nk_h2mux_open_head(m, get, strlen(get), 0, 0, err, sizeof(err));
+    REQUIRE(s && d.dials == 1);
+    read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+    REQUIRE(type == 1 && sid == 5);
+    write_frame(peer, 3, 0, 5, "\0\0\0\x08", 4);
+    REQUIRE(nk_h2mux_begin_down(s, err, sizeof(err)) < 0);
+    REQUIRE(strstr(err, "RST_STREAM code=8") && !nk_h2mux_stream_retryable(s));
+    nk_h2mux_close(s);
+
+    s = nk_h2mux_open_head(m, get, strlen(get), 0, 0, err, sizeof(err));
+    REQUIRE(s && d.dials == 1);
+    read_frame(peer, &type, &flags, &sid, buf, sizeof(buf));
+    REQUIRE(type == 1 && sid == 7);
+    write_frame(peer, 1, 4, 7, "\x88", 1);
+    write_frame(peer, 0, 1, 7, "\0", 1);
+    REQUIRE(nk_h2mux_begin_down(s, err, sizeof(err)) < 0);
+    REQUIRE(strstr(err, "1/2") && strstr(err, "END_STREAM") && !nk_h2mux_stream_retryable(s));
+    nk_h2mux_close(s);
+    nk_h2mux_free(m);
+    close(peer);
+    pthread_mutex_destroy(&d.lock);
+}
+
 int main(void)
 {
     alarm(15);
     test_multiplex_and_rst();
     test_window_credit_and_goaway();
     test_packet_up_streams();
+    test_split_upload_response();
+    test_download_recovery();
     puts("test_h2mux ok");
     return 0;
 }
