@@ -76,6 +76,11 @@ typedef struct {
     struct sockaddr_storage local, remote;
     ngtcp2_path path;
     int fd;
+    int prev_fd;
+    int prev_gro;
+    uint64_t prev_fd_deadline;
+    uint64_t next_hop_ns;
+    uint16_t cur_port;
     enum { HANDSHAKE, AUTH, READY } state;
     uint64_t deadline;
     int udp;
@@ -312,13 +317,122 @@ static int receive_udp(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data,
     return 0;
 }
 
+static uint32_t hy2_port_count(const nk_outbound *ob)
+{
+    uint32_t total = 0;
+    for (size_t i = 0; i < ob->nhy2_ports; i++)
+        total += (uint32_t)(ob->hy2_ports[i].to - ob->hy2_ports[i].from) + 1u;
+    return total;
+}
+
+static uint16_t hy2_port_at(const nk_outbound *ob, uint32_t idx)
+{
+    for (size_t i = 0; i < ob->nhy2_ports; i++) {
+        uint32_t span = (uint32_t)(ob->hy2_ports[i].to - ob->hy2_ports[i].from) + 1u;
+        if (idx < span)
+            return (uint16_t)(ob->hy2_ports[i].from + idx);
+        idx -= span;
+    }
+    return (uint16_t)ob->port;
+}
+
+static uint16_t pick_hy2_port(const nk_outbound *ob, uint16_t exclude)
+{
+    uint32_t total = hy2_port_count(ob);
+    if (total == 0)
+        return (uint16_t)ob->port;
+    uint32_t rnd = 0;
+    (void)nk_rand_bytes((uint8_t *)&rnd, sizeof(rnd));
+    uint32_t idx = rnd % total;
+    uint16_t port = hy2_port_at(ob, idx);
+    if (total > 1 && port == exclude)
+        port = hy2_port_at(ob, (idx + 1u) % total);
+    return port;
+}
+
+static void schedule_next_hop(nk_hy2 *c, uint64_t ts)
+{
+    session *s = &c->s;
+    if (hy2_port_count(c->ob) <= 1) {
+        s->next_hop_ns = 0;
+        return;
+    }
+    int secs = c->ob->hy2_hop_interval_s > 0 ? c->ob->hy2_hop_interval_s : 30;
+    uint64_t base = (uint64_t)secs * NGTCP2_SECONDS;
+    if (secs >= 5) {
+        uint32_t rnd = 0;
+        (void)nk_rand_bytes((uint8_t *)&rnd, sizeof(rnd));
+        uint64_t span = base / 4u; /* +-12.5% jitter */
+        base = base - span / 2u + (rnd % (span + 1u));
+    }
+    s->next_hop_ns = ts + base;
+}
+
+static int open_hop_socket(nk_hy2 *c, const struct sockaddr_storage *peer, socklen_t peer_len,
+                           uint16_t port, int *gro_out)
+{
+    struct sockaddr_storage dst = *peer;
+    if (dst.ss_family == AF_INET)
+        ((struct sockaddr_in *)&dst)->sin_port = htons(port);
+    else if (dst.ss_family == AF_INET6)
+        ((struct sockaddr_in6 *)&dst)->sin6_port = htons(port);
+    else
+        return -1;
+    int fd = socket(dst.ss_family, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    if (nk_protect_fd(fd) != 0 || nk_set_nonblock(fd, 1) != 0 ||
+        connect(fd, (struct sockaddr *)&dst, peer_len) != 0) {
+        close(fd);
+        return -1;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
+    *gro_out = 0;
+#ifdef NK_MMSG
+    const char *gro = getenv("NEKOCORE_UDP_GRO");
+    if (c->batch == BATCH_MAX && !c->mask && gro && !strcmp(gro, "1")) {
+        int one = 1;
+        *gro_out = !setsockopt(fd, IPPROTO_UDP, NK_UDP_GRO, &one, sizeof(one));
+    }
+#endif
+    return fd;
+}
+
+static void hop_port(nk_hy2 *c, uint64_t ts)
+{
+    session *s = &c->s;
+    uint16_t next_port = pick_hy2_port(c->ob, s->cur_port);
+    int ngro = 0;
+    int nfd = open_hop_socket(c, &s->remote, s->path.remote.addrlen, next_port, &ngro);
+    if (nfd < 0) {
+        schedule_next_hop(c, ts);
+        return;
+    }
+    if (c->mask)
+        nk_udpmask_send_noise(c->mask, nfd);
+    if (s->prev_fd >= 0)
+        close(s->prev_fd);
+    s->prev_fd = s->fd;
+    s->prev_gro = s->gro;
+    s->prev_fd_deadline = ts + 2ULL * NGTCP2_SECONDS;
+    s->fd = nfd;
+    s->gro = ngro;
+    s->cur_port = next_port;
+    schedule_next_hop(c, ts);
+    NK_LOGD("hy2: hopped UDP port -> %u", (unsigned)next_port);
+}
+
 static int start(nk_hy2 *c)
 {
     session *s = &c->s;
     const nk_outbound *ob = c->ob;
-    s->fd = nk_udp_connect(ob->addr, ob->port);
+    uint16_t init_port = ob->nhy2_ports > 0 ? pick_hy2_port(ob, 0) : (uint16_t)ob->port;
+    s->prev_fd = -1;
+    s->fd = nk_udp_connect(ob->addr, (int)init_port);
     if (s->fd < 0 || !nk_mbed_rng())
         return -1;
+    s->cur_port = init_port;
     setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
     setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &c->udp_sockbuf, sizeof(c->udp_sockbuf));
     socklen_t local = sizeof(s->local), remote = sizeof(s->remote);
@@ -338,6 +452,7 @@ static int start(nk_hy2 *c)
     s->path.remote.addrlen = remote;
     if (c->mask)
         nk_udpmask_send_noise(c->mask, s->fd);
+    schedule_next_hop(c, now());
     ngtcp2_callbacks callbacks = {
         .client_initial = ngtcp2_crypto_client_initial_cb,
         .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
@@ -417,10 +532,13 @@ static void reset(nk_hy2 *c)
     hy2_tls_dispose(&s->tls);
     if (s->fd >= 0)
         close(s->fd);
+    if (s->prev_fd >= 0)
+        close(s->prev_fd);
     for (unsigned i = 0; i < c->max_flows; ++i)
         release_flow(s, &c->slots[i]);
     memset(s, 0, sizeof(*s));
     s->fd = -1;
+    s->prev_fd = -1;
 }
 
 static int accept_flow(nk_hy2 *c, const request *req)
@@ -484,7 +602,7 @@ static int read_packet(nk_hy2 *c, const uint8_t *wire, size_t n, uint64_t ts)
 
 #ifdef NK_MMSG
 /* A GRO receive may span 64 KiB. Reuse the entire normal batch buffer. */
-static int receive_gro(nk_hy2 *c, uint64_t ts)
+static int receive_gro(nk_hy2 *c, int fd, uint64_t ts)
 {
     union { struct cmsghdr align; uint8_t bytes[CMSG_SPACE(sizeof(int))]; } control;
     struct iovec vec = {c->wire, WIRE_SIZE * BATCH_MAX};
@@ -493,7 +611,7 @@ static int receive_gro(nk_hy2 *c, uint64_t ts)
     m.msg_iovlen = 1;
     m.msg_control = control.bytes;
     m.msg_controllen = sizeof(control.bytes);
-    ssize_t n = recvmsg(c->s.fd, &m, MSG_DONTWAIT);
+    ssize_t n = recvmsg(fd, &m, MSG_DONTWAIT);
     if (n < 0)
         return -1;
     if (!n || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
@@ -513,24 +631,26 @@ static int receive_gro(nk_hy2 *c, uint64_t ts)
 }
 #endif
 
-static int receive_packets(nk_hy2 *c)
+static int receive_packets_fd(nk_hy2 *c, int fd, int gro)
 {
     uint64_t ts = now();
 #ifdef NK_MMSG
     struct mmsghdr msgs[BATCH_MAX] = {0};
     struct iovec vec[BATCH_MAX];
-    if (!c->no_mmsg && !c->s.gro) {
+    if (!c->no_mmsg && !gro) {
         for (unsigned i = 0; i < c->batch; ++i) {
             vec[i] = (struct iovec){c->wire + i * WIRE_SIZE, WIRE_SIZE};
             msgs[i].msg_hdr.msg_iov = &vec[i];
             msgs[i].msg_hdr.msg_iovlen = 1;
         }
     }
+#else
+    (void)gro;
 #endif
     for (unsigned seen = 0; seen < c->budget;) {
 #ifdef NK_MMSG
-        if (c->s.gro) {
-            int n = receive_gro(c, ts);
+        if (gro) {
+            int n = receive_gro(c, fd, ts);
             if (n == -2)
                 return -1;
             if (n > 0) {
@@ -538,7 +658,7 @@ static int receive_packets(nk_hy2 *c)
                 continue;
             }
         } else if (!c->no_mmsg) {
-            int n = recvmmsg(c->s.fd, msgs, c->batch, MSG_DONTWAIT, NULL);
+            int n = recvmmsg(fd, msgs, c->batch, MSG_DONTWAIT, NULL);
             if (n >= 0) {
                 for (int i = 0; i < n; i++)
                     if (!(msgs[i].msg_hdr.msg_flags & MSG_TRUNC) &&
@@ -556,7 +676,7 @@ static int receive_packets(nk_hy2 *c)
         } else
 #endif
         {
-            ssize_t n = recv(c->s.fd, c->wire, WIRE_SIZE, 0);
+            ssize_t n = recv(fd, c->wire, WIRE_SIZE, 0);
             if (n >= 0) {
                 if (read_packet(c, c->wire, (size_t)n, ts))
                     return -1;
@@ -861,12 +981,14 @@ static void service_flow(session *s, flow *f, int events)
 static int tick(nk_hy2 *c)
 {
     session *s = &c->s;
-    struct pollfd p[FLOW_COUNT + 2];
+    struct pollfd p[FLOW_COUNT + 3];
     memset(p, 0, sizeof(p));
     p[0].fd = c->control[1];
     p[0].events = POLLIN;
     p[1].fd = s->fd;
     p[1].events = POLLIN;
+    p[2].fd = s->prev_fd;
+    p[2].events = s->prev_fd >= 0 ? POLLIN : 0;
     int wait = -1;
     if (s->more_io) {
         wait = 0;
@@ -875,20 +997,24 @@ static int tick(nk_hy2 *c)
         uint64_t ts = now(), due = ngtcp2_conn_get_expiry2(s->conn);
         if (s->state != READY && s->deadline < due)
             due = s->deadline;
+        if (s->state == READY && s->next_hop_ns && s->next_hop_ns < due)
+            due = s->next_hop_ns;
+        if (s->prev_fd >= 0 && s->prev_fd_deadline && s->prev_fd_deadline < due)
+            due = s->prev_fd_deadline;
         wait = due <= ts ? 0 : due - ts > NGTCP2_SECONDS ? 1000 :
                (int)((due - ts + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS);
     }
     for (unsigned i = 0; i < c->max_flows; ++i) {
         flow *f = &c->slots[i];
-        p[i + 2].fd = f->req.fd;
+        p[i + 3].fd = f->req.fd;
         if ((f->udp && !f->udp->len) ||
             (f->tcp && !f->tcp->rx_fin && f->tcp->tx_state == TX_OPEN &&
              f->tcp->end - f->tcp->ack < f->tcp->tx_cap))
-            p[i + 2].events |= POLLIN;
+            p[i + 3].events |= POLLIN;
         if (f->tcp && f->tcp->ready && f->tcp->rx_len)
-            p[i + 2].events |= POLLOUT;
+            p[i + 3].events |= POLLOUT;
     }
-    if (poll(p, c->max_flows + 2, wait) < 0)
+    if (poll(p, c->max_flows + 3, wait) < 0)
         return errno == EINTR ? 0 : -1;
     if (p[0].revents) {
         request req;
@@ -903,9 +1029,26 @@ static int tick(nk_hy2 *c)
     }
     if (!s->conn)
         return 0;
-    if (p[1].revents && receive_packets(c))
+    if (p[1].revents && receive_packets_fd(c, s->fd, s->gro))
         return -1;
+    if (s->prev_fd >= 0 && p[2].revents) {
+        if ((p[2].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+            receive_packets_fd(c, s->prev_fd, s->prev_gro) != 0) {
+            close(s->prev_fd);
+            s->prev_fd = -1;
+            s->prev_gro = 0;
+            s->prev_fd_deadline = 0;
+        }
+    }
     uint64_t ts = now();
+    if (s->prev_fd >= 0 && ts >= s->prev_fd_deadline) {
+        close(s->prev_fd);
+        s->prev_fd = -1;
+        s->prev_gro = 0;
+        s->prev_fd_deadline = 0;
+    }
+    if (s->state == READY && s->next_hop_ns && ts >= s->next_hop_ns)
+        hop_port(c, ts);
     if ((s->state != READY && ts >= s->deadline) ||
         (ts >= ngtcp2_conn_get_expiry2(s->conn) && ngtcp2_conn_handle_expiry(s->conn, ts)))
         return -1;
@@ -913,7 +1056,7 @@ static int tick(nk_hy2 *c)
         return -1;
     for (unsigned i = 0; i < c->max_flows; i++)
         if (c->slots[i].req.fd >= 0)
-            service_flow(s, &c->slots[i], p[i + 2].revents);
+            service_flow(s, &c->slots[i], p[i + 3].revents);
     return transmit(c);
 }
 
@@ -973,6 +1116,7 @@ nk_hy2 *nk_hy2_new(const nk_outbound *ob, const char *ca_file, int max_conns,
     c->pair_buf = low_mem ? INIT_RX_BUF : (256 * 1024);
     c->max_flows = low_mem ? 32 : FLOW_COUNT;
     c->s.fd = -1;
+    c->s.prev_fd = -1;
     for (unsigned i = 0; i < FLOW_COUNT; ++i)
         c->slots[i].req.fd = -1;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, c->control)) {

@@ -1010,6 +1010,84 @@ static int parse_dnstt_json(nk_outbound *ob, nk_arena *a, const nk_json *o, int 
     return 0;
 }
 
+static int parse_port_ranges_str(nk_outbound *ob, nk_arena *a, const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    size_t count = 1;
+    for (const char *p = s; *p; p++) {
+        if (*p == ',')
+            count++;
+    }
+    nk_port_range *arr = (nk_port_range *)nk_arena_alloc(
+        a, (ob->nhy2_ports + count) * sizeof(*arr));
+    if (!arr)
+        return -1;
+    if (ob->nhy2_ports)
+        memcpy(arr, ob->hy2_ports, ob->nhy2_ports * sizeof(*arr));
+    size_t idx = ob->nhy2_ports;
+    const char *p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        char *end = NULL;
+        unsigned long lo = strtoul(p, &end, 10);
+        if (end == p || lo < 1 || lo > 65535)
+            return -1;
+        unsigned long hi = lo;
+        if (*end == '-') {
+            char *e2 = NULL;
+            hi = strtoul(end + 1, &e2, 10);
+            if (e2 == end + 1 || hi < lo || hi > 65535)
+                return -1;
+            end = e2;
+        }
+        while (*end == ' ' || *end == '\t')
+            end++;
+        if (*end != '\0' && *end != ',')
+            return -1;
+        arr[idx].from = (uint16_t)lo;
+        arr[idx].to = (uint16_t)hi;
+        idx++;
+        p = (*end == ',') ? end + 1 : end;
+        if (*end == ',' && !*p)
+            return -1;
+    }
+    ob->hy2_ports = arr;
+    ob->nhy2_ports = idx;
+    return 0;
+}
+
+static int parse_hop_interval_str(const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    char *end = NULL;
+    long n = strtol(s, &end, 10);
+    if (end == s || n <= 0)
+        return -1;
+    int scale = (!*end || !strcmp(end, "s")) ? 1 : !strcmp(end, "m") ? 60 :
+                !strcmp(end, "h") ? 3600 : 0;
+    if (!scale || n > 3600 / scale)
+        return 3600;
+    return (int)(n * scale);
+}
+
+static int parse_hop_interval_json(const nk_json *v)
+{
+    if (!v || v->type == NK_JSON_NULL)
+        return 0;
+    if (v->type == NK_JSON_NUMBER) {
+        int n = nk_json_int(v, 0);
+        if (n <= 0)
+            return -1;
+        return n > 3600 ? 3600 : n;
+    }
+    if (v->type == NK_JSON_STRING)
+        return parse_hop_interval_str(nk_json_string(v, NULL));
+    return -1;
+}
+
 static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
 {
     const nk_json *settings = nk_json_get(o, "settings");
@@ -1059,6 +1137,49 @@ static int parse_hy2_json(nk_outbound *ob, nk_arena *a, const nk_json *o)
 
     if (parse_finalmask_udp(ob, a, nk_json_get(ss, "finalmask")) != 0)
         return -1;
+    {
+        const nk_json *pv = nk_json_get(settings, "ports");
+        if (!pv)
+            pv = nk_json_get(hs, "ports");
+        if (!pv)
+            pv = nk_json_get(hs, "mport");
+        if (pv && pv->type == NK_JSON_STRING) {
+            if (parse_port_ranges_str(ob, a, nk_json_string(pv, NULL)) != 0)
+                return -1;
+        } else if (pv && pv->type == NK_JSON_ARRAY) {
+            for (size_t i = 0; i < pv->u.array.count; i++) {
+                const nk_json *it = nk_json_at(pv, i);
+                if (it && it->type == NK_JSON_STRING) {
+                    if (parse_port_ranges_str(ob, a, nk_json_string(it, NULL)) != 0)
+                        return -1;
+                } else if (it && it->type == NK_JSON_NUMBER) {
+                    int pn = nk_json_int(it, 0);
+                    char pb[16];
+                    if (pn < 1 || pn > 65535)
+                        return -1;
+                    snprintf(pb, sizeof(pb), "%d", pn);
+                    if (parse_port_ranges_str(ob, a, pb) != 0)
+                        return -1;
+                } else {
+                    return -1;
+                }
+            }
+        }
+        const nk_json *hv = nk_json_get(hs, "hopInterval");
+        if (!hv)
+            hv = nk_json_get(hs, "hop_interval");
+        if (!hv)
+            hv = nk_json_get(settings, "hopInterval");
+        if (!hv)
+            hv = nk_json_get(settings, "hop_interval");
+        int hi = parse_hop_interval_json(hv);
+        if (hi < 0)
+            return -1;
+        if (hi > 0)
+            ob->hy2_hop_interval_s = hi;
+        if (ob->nhy2_ports > 0 && ob->port <= 0)
+            ob->port = ob->hy2_ports[0].from;
+    }
     {
         const nk_json *qp = nk_json_get(nk_json_get(ss, "finalmask"), "quicParams");
         const char *qcc = jstr(qp, "congestion");
@@ -1523,6 +1644,22 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         char *qcc = query_get(a, u.query, "congestion");
         if (qcc && nk_tcp_cc_valid(qcc))
             ob->hy2_congestion = qcc;
+        char *mport = query_get(a, u.query, "mport");
+        if (mport && *mport) {
+            if (parse_port_ranges_str(ob, a, mport) != 0)
+                return -1;
+            if (ob->port <= 0 && ob->nhy2_ports > 0)
+                ob->port = ob->hy2_ports[0].from;
+        }
+        char *hop_q = query_get(a, u.query, "hopInterval");
+        if (!hop_q)
+            hop_q = query_get(a, u.query, "hop_interval");
+        if (hop_q && *hop_q) {
+            int hi = parse_hop_interval_str(hop_q);
+            if (hi < 0)
+                return -1;
+            ob->hy2_hop_interval_s = hi;
+        }
         if (query_get(a, u.query, "pinSHA256") ||
             (insecure && strcmp(insecure, "0") && strcmp(insecure, "false")))
             return -1;

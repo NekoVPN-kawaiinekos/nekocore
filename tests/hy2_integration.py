@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import selectors
 import socket
 import socketserver
 import struct
@@ -161,6 +162,144 @@ def run(binary, path, server_bin=None):
                     else:
                         reject(proc, http, tcp.server_address[1])
                 print("hy2", case, "ok", flush=True)
+
+        if server_bin:
+            run_salamander_and_hopping(binary, path, server_bin, tcp, udp)
+
+
+class MultiPortUdpRelay:
+    """Emulates nftables/iptables DNAT + conntrack across multiple UDP ports."""
+
+    def __init__(self, target_port, count=3):
+        self.target = (LOCAL, target_port)
+        self.sel = selectors.DefaultSelector()
+        self.front = []
+        self.ports = []
+        self.flows = {}  # (front_port, client_addr) -> upstream_sock
+        self.seen_ports = set()
+        self._stop = threading.Event()
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind((LOCAL, 0))
+            s.setblocking(False)
+            p = s.getsockname()[1]
+            self.front.append(s)
+            self.ports.append(p)
+            self.sel.register(s, selectors.EVENT_READ, ("front", p))
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            for key, _ in self.sel.select(timeout=0.05):
+                kind = key.data[0]
+                if kind == "front":
+                    front_port = key.data[1]
+                    try:
+                        data, caddr = key.fileobj.recvfrom(4096)
+                    except OSError:
+                        continue
+                    self.seen_ports.add(front_port)
+                    fkey = (front_port, caddr)
+                    up = self.flows.get(fkey)
+                    if up is None:
+                        up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        up.bind((LOCAL, 0))
+                        up.setblocking(False)
+                        self.flows[fkey] = up
+                        self.sel.register(up, selectors.EVENT_READ, ("up", key.fileobj, caddr))
+                    try:
+                        up.sendto(data, self.target)
+                    except OSError:
+                        pass
+                else:
+                    front_sock, caddr = key.data[1], key.data[2]
+                    try:
+                        data, _ = key.fileobj.recvfrom(4096)
+                        front_sock.sendto(data, caddr)
+                    except OSError:
+                        pass
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        for s in list(self.front) + list(self.flows.values()):
+            try:
+                self.sel.unregister(s)
+            except Exception:
+                pass
+            s.close()
+        self.sel.close()
+
+
+def run_salamander_and_hopping(binary, path, server_bin, tcp, udp):
+    addr = (LOCAL, 0)
+    with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket() as b, socket.socket() as d:
+        for sock in (a, b, d):
+            sock.bind(addr)
+        port, http, socks = (sock.getsockname()[1] for sock in (a, b, d))
+    password = "test+pass:word"
+    sal_pw = "salamander-test-secret"
+    server = {"inbounds": [
+        {"protocol": "hysteria", "listen": LOCAL, "port": port,
+         "settings": {"clients": [{"auth": password}]},
+         "streamSettings": {
+             "network": "hysteria", "security": "tls",
+             "hysteriaSettings": {"version": 2, "obfs": {"type": "salamander",
+                                                         "salamander": {"password": sal_pw}}},
+             "finalmask": {"udp": [{"type": "header-dtls"}]},
+             "tlsSettings": {"certificateFile": "test.pem", "keyFile": "test.key"}}}],
+        "outbounds": [{"protocol": "freedom"}]}
+    (path / "server-sal.json").write_text(json.dumps(server))
+
+    with process([server_bin, "run", "-c", "server-sal.json"], path) as peer:
+        wait_udp(peer, port)
+        relay = MultiPortUdpRelay(port, count=3)
+        try:
+            ports_spec = ",".join(str(p) for p in relay.ports)
+            stream_ok = {
+                "network": "hysteria", "security": "tls",
+                "hysteriaSettings": {
+                    "version": 2, "auth": password, "hopInterval": 1,
+                    "obfs": {"type": "salamander", "salamander": {"password": sal_pw}},
+                },
+                "finalmask": {"udp": [{"type": "header-dtls"}]},
+                "tlsSettings": {"serverName": "localhost"},
+            }
+            client_ok = {
+                "inbounds": [
+                    {"listen": LOCAL, "port": http, "protocol": "http"},
+                    {"listen": LOCAL, "port": socks, "protocol": "socks", "settings": {"udp": True}}],
+                "outbounds": [{"protocol": "hysteria", "streamSettings": stream_ok,
+                               "settings": {"address": LOCAL, "port": relay.ports[0],
+                                            "ports": ports_spec, "version": 2}}]}
+            (path / "client-sal.json").write_text(json.dumps(client_ok))
+            with process([binary, "run", "-c", "client-sal.json", "--ca", "test.pem", "-v"], path) as proc:
+                half_close(proc, http, b"sal-half-close")
+                for i in range(6):
+                    transfer(proc, http, tcp.server_address[1])
+                    udp_transfer(proc, socks, udp.server_address[1])
+                    if i < 5:
+                        time.sleep(0.45)
+                assert len(relay.seen_ports) >= 2, f"expected port hop across >=2 ports, saw {relay.seen_ports}"
+                print(f"hy2 salamander + header-dtls + port-hopping ok (ports={sorted(relay.seen_ports)})", flush=True)
+
+            # Wrong Salamander password must fail cleanly without disrupting server.
+            stream_bad = dict(stream_ok)
+            stream_bad["hysteriaSettings"] = {
+                "version": 2, "auth": password,
+                "obfs": {"type": "salamander", "salamander": {"password": "wrong-salamander-pw"}},
+            }
+            client_bad = {
+                "inbounds": [{"listen": LOCAL, "port": http, "protocol": "http"}],
+                "outbounds": [{"protocol": "hysteria", "streamSettings": stream_bad,
+                               "settings": {"address": LOCAL, "port": port, "version": 2}}]}
+            (path / "client-sal-bad.json").write_text(json.dumps(client_bad))
+            with process([binary, "run", "-c", "client-sal-bad.json", "--ca", "test.pem"], path) as proc:
+                reject(proc, http, tcp.server_address[1])
+            print("hy2 salamander wrong-password rejected ok", flush=True)
+        finally:
+            relay.close()
 
 
 if __name__ == "__main__":

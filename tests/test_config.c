@@ -679,16 +679,35 @@ int main(void)
 
         const char *hy_json_cc =
             "{\"outbounds\":[{\"tag\":\"hy-cc\",\"protocol\":\"hysteria\","
-            "\"settings\":{\"version\":2,\"address\":\"1.2.3.4\",\"port\":443},"
+            "\"settings\":{\"version\":2,\"address\":\"1.2.3.4\",\"port\":443,\"ports\":\"25000-25010\"},"
             "\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\","
-            "\"hysteriaSettings\":{\"version\":2,\"auth\":\"secret\"},"
+            "\"hysteriaSettings\":{\"version\":2,\"auth\":\"secret\",\"hopInterval\":\"1m\"},"
             "\"tlsSettings\":{\"serverName\":\"hy.test\"},"
             "\"finalmask\":{\"quicParams\":{\"congestion\":\"reno\"}}}}]}";
         c = nk_config_load_string(hy_json_cc, strlen(hy_json_cc), &err);
         CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
         if (c && nk_config_outbound_count(c, 0) == 1) {
-            CHECK(c->profiles[0].outbounds[0].hy2_congestion &&
-                  !strcmp(c->profiles[0].outbounds[0].hy2_congestion, "reno"));
+            nk_outbound *ob = &c->profiles[0].outbounds[0];
+            CHECK(ob->hy2_congestion && !strcmp(ob->hy2_congestion, "reno"));
+            CHECK(ob->nhy2_ports == 1 && ob->hy2_ports[0].from == 25000 &&
+                  ob->hy2_ports[0].to == 25010 && ob->hy2_hop_interval_s == 60);
+        }
+        nk_config_free(c);
+
+        const char *hy_mport =
+            "hy2://pass@1.2.3.4:443/?sni=hy.test&mport=20000-20010,20050,30000-30005&hopInterval=15s#Hop\n"
+            "hy2://pass@1.2.3.4:443/?sni=hy.test&mport=30000-20000#BadOrder\n"
+            "hy2://pass@1.2.3.4:443/?sni=hy.test&mport=0-10#BadZero\n"
+            "hy2://pass@1.2.3.4:443/?sni=hy.test&mport=abc#BadText\n";
+        c = nk_config_load_string(hy_mport, strlen(hy_mport), &err);
+        CHECK(c != NULL && nk_config_outbound_count(c, 0) == 1);
+        if (c && nk_config_outbound_count(c, 0) == 1) {
+            nk_outbound *ob = &c->profiles[0].outbounds[0];
+            CHECK(ob->nhy2_ports == 3 &&
+                  ob->hy2_ports[0].from == 20000 && ob->hy2_ports[0].to == 20010 &&
+                  ob->hy2_ports[1].from == 20050 && ob->hy2_ports[1].to == 20050 &&
+                  ob->hy2_ports[2].from == 30000 && ob->hy2_ports[2].to == 30005 &&
+                  ob->hy2_hop_interval_s == 15);
         }
         nk_config_free(c);
 #endif

@@ -126,6 +126,8 @@ typedef struct {
 
     /* Hysteria 2 settings */
     char *hy2_congestion;
+    nk_udp_mask_spec *udp_masks;
+    size_t nudp_masks;
 
     /* Runtime state (initialized on server start) */
     int listen_fd;

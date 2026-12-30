@@ -96,6 +96,7 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
 #define HY2_MAX_SCIDS 8
 #define HY2_QUIC_MAX_PKT 1500
 #define HY2_QUIC_TX_MTU 1350
+#define HY2_WIRE_MAX 2048
 #define HY2_STREAM_TX_CAP (256 * 1024)
 #define HY2_STREAM_UP_CAP (64 * 1024)
 #define HY2_AUTH_TX_CAP 1024
@@ -108,6 +109,9 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
 #define HY2_BATCH_MAX 32
 #if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
 #define HY2_HAS_MMSG 1
+#define NK_UDP_SEGMENT 103
+#define NK_UDP_GRO 104
+#define HY2_GRO_BUF_SZ 65536
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -805,6 +809,9 @@ struct hy2_server {
     struct sockaddr_storage local;
     socklen_t local_len;
     int wake_pipe[2];
+    nk_udpmask *mask;
+    int no_gso;
+    int gro;
 
     uint64_t next_seq;
     hy2_conn *conns;
@@ -1869,12 +1876,16 @@ static hy2_conn *accept_quic_conn(hy2_server *srv, const ngtcp2_version_cid *vc,
     cbs.stream_close = cb_stream_close;
     cbs.recv_datagram = cb_recv_datagram;
 
+    size_t mask_oh = nk_udpmask_overhead(srv->mask);
+    size_t tx_mtu = HY2_QUIC_TX_MTU > mask_oh + 1200 ? HY2_QUIC_TX_MTU - mask_oh : 1200;
+    size_t rx_mtu = HY2_QUIC_MAX_PKT > mask_oh + 1200 ? HY2_QUIC_MAX_PKT - mask_oh : 1200;
+
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = ts;
     settings.handshake_timeout = 10 * NGTCP2_SECONDS;
     settings.cc_algo = (ngtcp2_cc_algo)srv->ctx->cc_algo;
-    settings.max_tx_udp_payload_size = HY2_QUIC_TX_MTU;
+    settings.max_tx_udp_payload_size = tx_mtu;
 
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
@@ -1885,7 +1896,7 @@ static hy2_conn *accept_quic_conn(hy2_server *srv, const ngtcp2_version_cid *vc,
     params.initial_max_streams_bidi = 128;
     params.initial_max_streams_uni = 8;
     params.max_idle_timeout = 60 * NGTCP2_SECONDS;
-    params.max_udp_payload_size = HY2_QUIC_MAX_PKT;
+    params.max_udp_payload_size = rx_mtu;
     params.max_datagram_frame_size = HY2_MAX_DGRAM_FRAME;
     params.original_dcid = c->orig_dcid;
     params.original_dcid_present = 1;
@@ -1943,13 +1954,92 @@ static hy2_conn *accept_quic_conn(hy2_server *srv, const ngtcp2_version_cid *vc,
 /* Flush QUIC TX packets for a single connection                       */
 /* ------------------------------------------------------------------ */
 
+#ifdef HY2_HAS_MMSG
+static int sockaddr_same(const struct sockaddr_storage *a, socklen_t alen,
+                         const struct sockaddr_storage *b, socklen_t blen)
+{
+    return alen == blen && memcmp(a, b, alen) == 0;
+}
+
+static void hy2_flush_tx_batch(hy2_server *srv, struct iovec *iov,
+                               struct sockaddr_storage *dst, struct mmsghdr *msgs,
+                               unsigned count)
+{
+    for (unsigned i = 0; i < count;) {
+        if (!srv->no_gso && i + 1 < count && iov[i].iov_len > 0 && iov[i].iov_len <= 65535 &&
+            sockaddr_same(&dst[i], msgs[i].msg_hdr.msg_namelen,
+                          &dst[i + 1], msgs[i + 1].msg_hdr.msg_namelen)) {
+            size_t seg = iov[i].iov_len;
+            unsigned end = i + 1;
+            while (end < count &&
+                   sockaddr_same(&dst[i], msgs[i].msg_hdr.msg_namelen,
+                                 &dst[end], msgs[end].msg_hdr.msg_namelen) &&
+                   iov[end].iov_len == seg) {
+                end++;
+            }
+            if (end < count &&
+                sockaddr_same(&dst[i], msgs[i].msg_hdr.msg_namelen,
+                              &dst[end], msgs[end].msg_hdr.msg_namelen) &&
+                iov[end].iov_len > 0 && iov[end].iov_len < seg) {
+                end++;
+            }
+            if (end - i >= 2) {
+                uint16_t gso = (uint16_t)seg;
+                union {
+                    struct cmsghdr align;
+                    uint8_t bytes[CMSG_SPACE(sizeof(gso))];
+                } ctrl;
+                memset(&ctrl, 0, sizeof(ctrl));
+                struct msghdr m;
+                memset(&m, 0, sizeof(m));
+                m.msg_name = &dst[i];
+                m.msg_namelen = msgs[i].msg_hdr.msg_namelen;
+                m.msg_iov = &iov[i];
+                m.msg_iovlen = end - i;
+                m.msg_control = ctrl.bytes;
+                m.msg_controllen = sizeof(ctrl.bytes);
+                struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+                h->cmsg_level = IPPROTO_UDP;
+                h->cmsg_type = NK_UDP_SEGMENT;
+                h->cmsg_len = CMSG_LEN(sizeof(gso));
+                memcpy(CMSG_DATA(h), &gso, sizeof(gso));
+                if (sendmsg(srv->udp_fd, &m, NK_MSG_NOSIGNAL | MSG_DONTWAIT) >= 0) {
+                    i = end;
+                    continue;
+                }
+                if (errno == EINVAL || errno == ENOPROTOOPT || errno == EOPNOTSUPP ||
+                    errno == EIO) {
+                    srv->no_gso = 1;
+                }
+            }
+        }
+        if (count - i == 1) {
+            (void)sendto(srv->udp_fd, iov[i].iov_base, iov[i].iov_len,
+                         NK_MSG_NOSIGNAL | MSG_DONTWAIT,
+                         (struct sockaddr *)&dst[i], msgs[i].msg_hdr.msg_namelen);
+            i++;
+        } else {
+            int n = sendmmsg(srv->udp_fd, msgs + i, count - i,
+                             NK_MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n > 0)
+                i += (unsigned)n;
+            else
+                break;
+        }
+    }
+}
+#endif
+
 static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
 {
     ngtcp2_path_storage ps;
     ngtcp2_pkt_info pi;
+    size_t mask_oh = nk_udpmask_overhead(srv->mask);
+    size_t max_pkt = HY2_QUIC_MAX_PKT > mask_oh + 1200 ? HY2_QUIC_MAX_PKT - mask_oh : 1200;
+    uint8_t qpkt[HY2_QUIC_MAX_PKT];
 
 #ifdef HY2_HAS_MMSG
-    uint8_t tx_bufs[HY2_BATCH_MAX][HY2_QUIC_MAX_PKT];
+    uint8_t tx_bufs[HY2_BATCH_MAX][HY2_WIRE_MAX];
     struct iovec tx_iov[HY2_BATCH_MAX];
     struct sockaddr_storage tx_dst[HY2_BATCH_MAX];
     struct mmsghdr tx_msgs[HY2_BATCH_MAX];
@@ -1958,23 +2048,24 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
     #define HY2_TX_FLUSH()                                                             \
         do {                                                                           \
             if (tx_n > 0) {                                                            \
-                if (tx_n == 1) {                                                       \
-                    sendto(srv->udp_fd, tx_iov[0].iov_base, tx_iov[0].iov_len,         \
-                           NK_MSG_NOSIGNAL | MSG_DONTWAIT,                             \
-                           (struct sockaddr *)&tx_dst[0], tx_msgs[0].msg_hdr.msg_namelen); \
-                } else {                                                               \
-                    (void)sendmmsg(srv->udp_fd, tx_msgs, tx_n,                         \
-                                   NK_MSG_NOSIGNAL | MSG_DONTWAIT);                    \
-                }                                                                      \
+                hy2_flush_tx_batch(srv, tx_iov, tx_dst, tx_msgs, tx_n);                \
                 tx_n = 0;                                                              \
             }                                                                          \
         } while (0)
 
     #define HY2_TX_QUEUE(len_val, path_ref)                                            \
         do {                                                                           \
+            size_t wire_len_ = (size_t)(len_val);                                      \
+            if (srv->mask) {                                                           \
+                ssize_t enc_ = nk_udpmask_encode(srv->mask, qpkt, wire_len_,           \
+                                                 tx_bufs[tx_n], HY2_WIRE_MAX);         \
+                if (enc_ <= 0)                                                         \
+                    break;                                                             \
+                wire_len_ = (size_t)enc_;                                              \
+            }                                                                          \
             memcpy(&tx_dst[tx_n], (path_ref).remote.addr, (path_ref).remote.addrlen);  \
             tx_iov[tx_n].iov_base = tx_bufs[tx_n];                                     \
-            tx_iov[tx_n].iov_len = (size_t)(len_val);                                  \
+            tx_iov[tx_n].iov_len = wire_len_;                                          \
             memset(&tx_msgs[tx_n], 0, sizeof(tx_msgs[tx_n]));                          \
             tx_msgs[tx_n].msg_hdr.msg_name = &tx_dst[tx_n];                            \
             tx_msgs[tx_n].msg_hdr.msg_namelen = (path_ref).remote.addrlen;             \
@@ -1985,19 +2076,29 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
                 HY2_TX_FLUSH();                                                        \
         } while (0)
 #else
-    uint8_t pkt_single[HY2_QUIC_MAX_PKT];
+    uint8_t pkt_single[HY2_WIRE_MAX];
     #define HY2_TX_FLUSH() do { } while (0)
     #define HY2_TX_QUEUE(len_val, path_ref)                                            \
-        sendto(srv->udp_fd, pkt_single, (size_t)(len_val),                             \
-               NK_MSG_NOSIGNAL | MSG_DONTWAIT,                                         \
-               (path_ref).remote.addr, (path_ref).remote.addrlen)
+        do {                                                                           \
+            size_t wire_len_ = (size_t)(len_val);                                      \
+            if (srv->mask) {                                                           \
+                ssize_t enc_ = nk_udpmask_encode(srv->mask, qpkt, wire_len_,           \
+                                                 pkt_single, HY2_WIRE_MAX);            \
+                if (enc_ <= 0)                                                         \
+                    break;                                                             \
+                wire_len_ = (size_t)enc_;                                              \
+            }                                                                          \
+            (void)sendto(srv->udp_fd, pkt_single, wire_len_,                           \
+                         NK_MSG_NOSIGNAL | MSG_DONTWAIT,                               \
+                         (path_ref).remote.addr, (path_ref).remote.addrlen);           \
+        } while (0)
 #endif
 
     for (int budget = 0; budget < 64 && !c->dead; budget++) {
 #ifdef HY2_HAS_MMSG
-        uint8_t *pkt = tx_bufs[tx_n];
+        uint8_t *pkt = srv->mask ? qpkt : tx_bufs[tx_n];
 #else
-        uint8_t *pkt = pkt_single;
+        uint8_t *pkt = srv->mask ? qpkt : pkt_single;
 #endif
         ngtcp2_path_storage_zero(&ps);
         ngtcp2_ssize nwrite = 0;
@@ -2006,7 +2107,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
         if (c->ctrl_stream >= 0 && c->ctrl_sent < c->ctrl_len) {
             ngtcp2_vec v = { c->ctrl_buf + c->ctrl_sent, c->ctrl_len - c->ctrl_sent };
             ngtcp2_ssize wdatalen = 0;
-            nwrite = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, pkt, HY2_QUIC_MAX_PKT,
+            nwrite = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, pkt, max_pkt,
                                                &wdatalen, NGTCP2_WRITE_STREAM_FLAG_NONE,
                                                c->ctrl_stream, &v, 1, ts);
             if (wdatalen > 0)
@@ -2030,7 +2131,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
             ngtcp2_vec v = { dg->data, dg->len };
             int accepted = 0;
             ngtcp2_path_storage_zero(&ps);
-            nwrite = ngtcp2_conn_writev_datagram(c->conn, &ps.path, &pi, pkt, HY2_QUIC_MAX_PKT,
+            nwrite = ngtcp2_conn_writev_datagram(c->conn, &ps.path, &pi, pkt, max_pkt,
                                                  &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE,
                                                  0, &v, 1, ts);
             if (accepted) {
@@ -2087,7 +2188,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
 
             ngtcp2_ssize wdatalen = 0;
             ngtcp2_path_storage_zero(&ps);
-            nwrite = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, pkt, HY2_QUIC_MAX_PKT,
+            nwrite = ngtcp2_conn_writev_stream(c->conn, &ps.path, &pi, pkt, max_pkt,
                                                &wdatalen, sflags, st->id, vecs, vcnt, ts);
             if (wdatalen > 0)
                 st->tx_sent += (uint64_t)wdatalen;
@@ -2116,7 +2217,7 @@ static void conn_write_packets(hy2_server *srv, hy2_conn *c, uint64_t ts)
 
         /* 4. Flush QUIC handshake / ACK / control packets */
         ngtcp2_path_storage_zero(&ps);
-        nwrite = ngtcp2_conn_write_pkt(c->conn, &ps.path, &pi, pkt, HY2_QUIC_MAX_PKT, ts);
+        nwrite = ngtcp2_conn_write_pkt(c->conn, &ps.path, &pi, pkt, max_pkt, ts);
         if (nwrite > 0) {
             HY2_TX_QUEUE(nwrite, ps.path);
             continue;
@@ -2188,6 +2289,48 @@ typedef struct {
     void *obj;
 } poll_tag;
 
+static void hy2_handle_wire_pkt(hy2_server *srv, const uint8_t *wire, size_t wlen,
+                                const struct sockaddr_storage *peer, socklen_t peer_len,
+                                uint64_t ts)
+{
+    uint8_t dec[HY2_WIRE_MAX];
+    if (wlen == 0 || wlen > HY2_WIRE_MAX)
+        return;
+    const uint8_t *rbuf = wire;
+    size_t r = wlen;
+    if (srv->mask) {
+        ssize_t n = nk_udpmask_decode(srv->mask, wire, wlen, dec, sizeof(dec));
+        if (n <= 0)
+            return;
+        rbuf = dec;
+        r = (size_t)n;
+    }
+    ngtcp2_version_cid vc;
+    if (ngtcp2_pkt_decode_version_cid(&vc, rbuf, r, HY2_SCID_LEN) != 0)
+        return;
+    hy2_conn *c = find_conn_by_dcid(srv, vc.dcid, vc.dcidlen);
+    if (!c) {
+        if ((rbuf[0] & 0x80u) && vc.version == NGTCP2_PROTO_VER_V1 && vc.dcidlen >= 8)
+            c = accept_quic_conn(srv, &vc, peer, peer_len, ts);
+        if (!c)
+            return;
+    }
+    c->remote = *peer;
+    c->remote_len = peer_len;
+    ngtcp2_path path = {
+        .local = { .addr = (struct sockaddr *)&srv->local, .addrlen = srv->local_len },
+        .remote = { .addr = (struct sockaddr *)peer, .addrlen = peer_len },
+    };
+    ngtcp2_pkt_info pi;
+    memset(&pi, 0, sizeof(pi));
+    int rc = ngtcp2_conn_read_pkt(c->conn, &path, &pi, rbuf, r, ts);
+    if (rc != 0) {
+        if (rc != NGTCP2_ERR_DRAINING && rc != NGTCP2_ERR_CLOSING)
+            NK_LOGD("[%s] hy2 read_pkt err=%d (%s)", srv->inb->tag, rc, ngtcp2_strerror(rc));
+        c->dead = 1;
+    }
+}
+
 void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, volatile int *stop)
 {
     hy2_server srv;
@@ -2200,16 +2343,36 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
     srv.udp_fd = -1;
     srv.wake_pipe[0] = srv.wake_pipe[1] = -1;
 
+    if (inb->nudp_masks > 0) {
+        srv.mask = nk_udpmask_new(inb->udp_masks, inb->nudp_masks);
+        if (!srv.mask) {
+            NK_LOGE("[%s] failed to initialize UDP finalmask", inb->tag);
+            return;
+        }
+    }
+
     char err[256] = { 0 };
     srv.udp_fd = bind_udp_socket(inb->listen, inb->port, &srv.local, &srv.local_len,
                                  err, sizeof(err));
     if (srv.udp_fd < 0) {
         NK_LOGE("[%s] %s", inb->tag, err);
+        nk_udpmask_free(srv.mask);
         return;
     }
+#ifdef HY2_HAS_MMSG
+    {
+        const char *gro_env = getenv("NEKOCORE_UDP_GRO");
+        if (!gro_env || strcmp(gro_env, "0") != 0) {
+            int one = 1;
+            if (setsockopt(srv.udp_fd, IPPROTO_UDP, NK_UDP_GRO, &one, sizeof(one)) == 0)
+                srv.gro = 1;
+        }
+    }
+#endif
     if (pipe(srv.wake_pipe) != 0) {
         NK_LOGE("[%s] pipe failed: %s", inb->tag, strerror(errno));
         close(srv.udp_fd);
+        nk_udpmask_free(srv.mask);
         return;
     }
     nk_set_nonblock(srv.wake_pipe[0], 1);
@@ -2218,22 +2381,25 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
     struct pollfd *pfds = (struct pollfd *)malloc(pf_cap * sizeof(*pfds));
     poll_tag *ptags = (poll_tag *)malloc(pf_cap * sizeof(*ptags));
 #ifdef HY2_HAS_MMSG
-    uint8_t (*rx_bufs)[HY2_QUIC_MAX_PKT] =
-        (uint8_t (*)[HY2_QUIC_MAX_PKT])malloc(HY2_BATCH_MAX * HY2_QUIC_MAX_PKT);
+    uint8_t *gro_buf = srv.gro ? (uint8_t *)malloc(HY2_GRO_BUF_SZ) : NULL;
+    uint8_t (*rx_bufs)[HY2_WIRE_MAX] =
+        srv.gro ? NULL : (uint8_t (*)[HY2_WIRE_MAX])malloc(HY2_BATCH_MAX * HY2_WIRE_MAX);
 #endif
     if (!pfds || !ptags
 #ifdef HY2_HAS_MMSG
-        || !rx_bufs
+        || (srv.gro ? !gro_buf : !rx_bufs)
 #endif
     ) {
         free(pfds);
         free(ptags);
 #ifdef HY2_HAS_MMSG
+        free(gro_buf);
         free(rx_bufs);
 #endif
         close(srv.wake_pipe[0]);
         close(srv.wake_pipe[1]);
         close(srv.udp_fd);
+        nk_udpmask_free(srv.mask);
         return;
     }
 
@@ -2341,65 +2507,72 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
             continue;
         ts = now_ns();
 
-        /* 1. Drain UDP listening socket (batched via recvmmsg on Linux) */
+        /* 1. Drain UDP listening socket (UDP GRO or batched recvmmsg on Linux) */
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
 #ifdef HY2_HAS_MMSG
-            struct sockaddr_storage rx_peers[HY2_BATCH_MAX];
-            struct iovec rx_iov[HY2_BATCH_MAX];
-            struct mmsghdr rx_msgs[HY2_BATCH_MAX];
-            for (int round = 0; round < 4; round++) {
-                for (unsigned k = 0; k < HY2_BATCH_MAX; k++) {
-                    rx_iov[k].iov_base = rx_bufs[k];
-                    rx_iov[k].iov_len = HY2_QUIC_MAX_PKT;
-                    memset(&rx_msgs[k], 0, sizeof(rx_msgs[k]));
-                    rx_msgs[k].msg_hdr.msg_name = &rx_peers[k];
-                    rx_msgs[k].msg_hdr.msg_namelen = sizeof(rx_peers[k]);
-                    rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
-                    rx_msgs[k].msg_hdr.msg_iovlen = 1;
+            if (srv.gro) {
+                for (int round = 0; round < 32; round++) {
+                    struct sockaddr_storage peer;
+                    union {
+                        struct cmsghdr align;
+                        uint8_t bytes[CMSG_SPACE(sizeof(int))];
+                    } ctrl;
+                    struct iovec iov = { gro_buf, HY2_GRO_BUF_SZ };
+                    struct msghdr m;
+                    memset(&m, 0, sizeof(m));
+                    m.msg_name = &peer;
+                    m.msg_namelen = sizeof(peer);
+                    m.msg_iov = &iov;
+                    m.msg_iovlen = 1;
+                    m.msg_control = ctrl.bytes;
+                    m.msg_controllen = sizeof(ctrl.bytes);
+                    ssize_t r = recvmsg(srv.udp_fd, &m, MSG_DONTWAIT);
+                    if (r <= 0)
+                        break;
+                    if (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+                        continue;
+                    int seg = (int)r;
+                    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+                        if (h->cmsg_level == IPPROTO_UDP && h->cmsg_type == NK_UDP_GRO &&
+                            h->cmsg_len >= CMSG_LEN(sizeof(seg)))
+                            memcpy(&seg, CMSG_DATA(h), sizeof(seg));
+                    }
+                    if (seg <= 0 || seg > HY2_WIRE_MAX)
+                        continue;
+                    for (ssize_t off = 0; off < r; off += seg) {
+                        size_t plen = (size_t)(r - off < seg ? r - off : seg);
+                        hy2_handle_wire_pkt(&srv, gro_buf + off, plen, &peer, m.msg_namelen, ts);
+                    }
                 }
-                int got = recvmmsg(srv.udp_fd, rx_msgs, HY2_BATCH_MAX, MSG_DONTWAIT, NULL);
-                if (got <= 0)
-                    break;
-                for (int k = 0; k < got; k++) {
-                    size_t r = rx_msgs[k].msg_len;
-                    if (r == 0)
-                        continue;
-                    uint8_t *rbuf = rx_bufs[k];
-                    struct sockaddr_storage *peer = &rx_peers[k];
-                    socklen_t peer_len = rx_msgs[k].msg_hdr.msg_namelen;
-                    ngtcp2_version_cid vc;
-                    if (ngtcp2_pkt_decode_version_cid(&vc, rbuf, r, HY2_SCID_LEN) != 0)
-                        continue;
-                    hy2_conn *c = find_conn_by_dcid(&srv, vc.dcid, vc.dcidlen);
-                    if (!c) {
-                        if ((rbuf[0] & 0x80u) && vc.version == NGTCP2_PROTO_VER_V1 &&
-                            vc.dcidlen >= 8) {
-                            c = accept_quic_conn(&srv, &vc, peer, peer_len, ts);
-                        }
-                        if (!c)
+            } else {
+                struct sockaddr_storage rx_peers[HY2_BATCH_MAX];
+                struct iovec rx_iov[HY2_BATCH_MAX];
+                struct mmsghdr rx_msgs[HY2_BATCH_MAX];
+                for (int round = 0; round < 4; round++) {
+                    for (unsigned k = 0; k < HY2_BATCH_MAX; k++) {
+                        rx_iov[k].iov_base = rx_bufs[k];
+                        rx_iov[k].iov_len = HY2_WIRE_MAX;
+                        memset(&rx_msgs[k], 0, sizeof(rx_msgs[k]));
+                        rx_msgs[k].msg_hdr.msg_name = &rx_peers[k];
+                        rx_msgs[k].msg_hdr.msg_namelen = sizeof(rx_peers[k]);
+                        rx_msgs[k].msg_hdr.msg_iov = &rx_iov[k];
+                        rx_msgs[k].msg_hdr.msg_iovlen = 1;
+                    }
+                    int got = recvmmsg(srv.udp_fd, rx_msgs, HY2_BATCH_MAX, MSG_DONTWAIT, NULL);
+                    if (got <= 0)
+                        break;
+                    for (int k = 0; k < got; k++) {
+                        if (rx_msgs[k].msg_hdr.msg_flags & MSG_TRUNC)
                             continue;
+                        hy2_handle_wire_pkt(&srv, rx_bufs[k], rx_msgs[k].msg_len,
+                                            &rx_peers[k], rx_msgs[k].msg_hdr.msg_namelen, ts);
                     }
-                    c->remote = *peer;
-                    c->remote_len = peer_len;
-                    ngtcp2_path path = {
-                        .local = { .addr = (struct sockaddr *)&srv.local, .addrlen = srv.local_len },
-                        .remote = { .addr = (struct sockaddr *)peer, .addrlen = peer_len },
-                    };
-                    ngtcp2_pkt_info pi;
-                    memset(&pi, 0, sizeof(pi));
-                    int rc = ngtcp2_conn_read_pkt(c->conn, &path, &pi, rbuf, r, ts);
-                    if (rc != 0) {
-                        if (rc != NGTCP2_ERR_DRAINING && rc != NGTCP2_ERR_CLOSING)
-                            NK_LOGD("[%s] hy2 read_pkt err=%d (%s)", inb->tag, rc,
-                                    ngtcp2_strerror(rc));
-                        c->dead = 1;
-                    }
+                    if (got < HY2_BATCH_MAX)
+                        break;
                 }
-                if (got < HY2_BATCH_MAX)
-                    break;
             }
 #else
-            uint8_t rbuf[HY2_QUIC_MAX_PKT];
+            uint8_t rbuf[HY2_WIRE_MAX];
             for (int n = 0; n < 128; n++) {
                 struct sockaddr_storage peer;
                 socklen_t peer_len = sizeof(peer);
@@ -2407,33 +2580,7 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
                                      (struct sockaddr *)&peer, &peer_len);
                 if (r <= 0)
                     break;
-                ngtcp2_version_cid vc;
-                if (ngtcp2_pkt_decode_version_cid(&vc, rbuf, (size_t)r, HY2_SCID_LEN) != 0)
-                    continue;
-                hy2_conn *c = find_conn_by_dcid(&srv, vc.dcid, vc.dcidlen);
-                if (!c) {
-                    if ((rbuf[0] & 0x80u) && vc.version == NGTCP2_PROTO_VER_V1 &&
-                        vc.dcidlen >= 8) {
-                        c = accept_quic_conn(&srv, &vc, &peer, peer_len, ts);
-                    }
-                    if (!c)
-                        continue;
-                }
-                c->remote = peer;
-                c->remote_len = peer_len;
-                ngtcp2_path path = {
-                    .local = { .addr = (struct sockaddr *)&srv.local, .addrlen = srv.local_len },
-                    .remote = { .addr = (struct sockaddr *)&peer, .addrlen = peer_len },
-                };
-                ngtcp2_pkt_info pi;
-                memset(&pi, 0, sizeof(pi));
-                int rc = ngtcp2_conn_read_pkt(c->conn, &path, &pi, rbuf, (size_t)r, ts);
-                if (rc != 0) {
-                    if (rc != NGTCP2_ERR_DRAINING && rc != NGTCP2_ERR_CLOSING)
-                        NK_LOGD("[%s] hy2 read_pkt err=%d (%s)", inb->tag, rc,
-                                ngtcp2_strerror(rc));
-                    c->dead = 1;
-                }
+                hy2_handle_wire_pkt(&srv, rbuf, (size_t)r, &peer, peer_len, ts);
             }
 #endif
         }
@@ -2562,11 +2709,13 @@ void nk_srv_hy2_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, int *active_conns, v
     free(pfds);
     free(ptags);
 #ifdef HY2_HAS_MMSG
+    free(gro_buf);
     free(rx_bufs);
 #endif
     close(srv.wake_pipe[0]);
     close(srv.wake_pipe[1]);
     close(srv.udp_fd);
+    nk_udpmask_free(srv.mask);
 }
 
 #endif /* NK_HY2 */

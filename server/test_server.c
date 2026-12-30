@@ -245,7 +245,8 @@ static void test_hy2_auth_and_config(void)
         "    \"streamSettings\": {"
         "      \"network\": \"hysteria\","
         "      \"security\": \"tls\","
-        "      \"finalmask\": {\"quicParams\": {\"congestion\": \"bbr\"}},"
+        "      \"hysteriaSettings\": {\"version\": 2, \"obfs\": {\"type\": \"salamander\", \"salamander\": {\"password\": \"sal-secret\"}}},"
+        "      \"finalmask\": {\"quicParams\": {\"congestion\": \"bbr\"}, \"udp\": [{\"type\": \"header-dtls\"}, {\"type\": \"noise\"}]},"
         "      \"tlsSettings\": {\"certificates\": [{\"certificateFile\": \"c.pem\", \"keyFile\": \"k.pem\"}]}"
         "    }"
         "  }]"
@@ -257,6 +258,11 @@ static void test_hy2_auth_and_config(void)
     assert(cfg->ninbounds == 1);
     assert(cfg->inbounds[0].protocol == NK_SRV_PROTO_HY2);
     assert(cfg->inbounds[0].port == 443);
+    assert(cfg->inbounds[0].nudp_masks == 3);
+    assert(cfg->inbounds[0].udp_masks[0].type == NK_UDP_MASK_SALAMANDER);
+    assert(strcmp(cfg->inbounds[0].udp_masks[0].password, "sal-secret") == 0);
+    assert(cfg->inbounds[0].udp_masks[1].type == NK_UDP_MASK_HEADER_DTLS);
+    assert(cfg->inbounds[0].udp_masks[2].type == NK_UDP_MASK_NOISE);
     assert(nk_srv_hy2_auth(&cfg->inbounds[0], "p1", email) == 1);
     assert(strcmp(email, "u1") == 0);
     nk_srv_config_free(cfg);

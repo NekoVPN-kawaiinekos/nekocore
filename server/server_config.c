@@ -78,6 +78,128 @@ static int parse_network(const char *s)
     return -1;
 }
 
+static int push_srv_udp_mask(nk_srv_inbound *inb, nk_arena *a, const nk_udp_mask_spec *spec)
+{
+    nk_udp_mask_spec *arr = (nk_udp_mask_spec *)nk_arena_alloc(
+        a, (inb->nudp_masks + 1) * sizeof(*arr));
+    if (!arr)
+        return -1;
+    if (inb->nudp_masks)
+        memcpy(arr, inb->udp_masks, inb->nudp_masks * sizeof(*arr));
+    arr[inb->nudp_masks++] = *spec;
+    inb->udp_masks = arr;
+    return 0;
+}
+
+static int parse_srv_hy2_obfs(nk_srv_inbound *inb, nk_arena *a, const nk_json *parent)
+{
+    const nk_json *obfs = nk_json_get(parent, "obfs");
+    if (!obfs || obfs->type == NK_JSON_NULL)
+        return 0;
+    const char *otype = NULL, *opw = NULL;
+    if (obfs->type == NK_JSON_OBJECT) {
+        otype = jstr(obfs, "type");
+        const nk_json *sal = nk_json_get(obfs, "salamander");
+        opw = jstr(sal, "password");
+        if (!opw)
+            opw = jstr(obfs, "password");
+    } else if (obfs->type == NK_JSON_STRING) {
+        otype = obfs->u.string.ptr;
+        opw = jstr(parent, "obfsPassword");
+    }
+    if (!otype || strcasecmp(otype, "salamander") || !opw || strlen(opw) < 4)
+        return -1;
+    nk_udp_mask_spec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.type = NK_UDP_MASK_SALAMANDER;
+    spec.password = nk_arena_strdup(a, opw);
+    return push_srv_udp_mask(inb, a, &spec);
+}
+
+static int parse_srv_finalmask_udp(nk_srv_inbound *inb, nk_arena *a, const nk_json *fm)
+{
+    const nk_json *udp = nk_json_get(fm, "udp");
+    if (!udp || udp->type == NK_JSON_NULL)
+        return 0;
+    if (udp->type != NK_JSON_ARRAY)
+        return -1;
+    for (size_t i = 0; i < udp->u.array.count; i++) {
+        const nk_json *m = nk_json_at(udp, i);
+        if (!m || m->type != NK_JSON_OBJECT)
+            return -1;
+        const char *type = jstr(m, "type");
+        const nk_json *st = nk_json_get(m, "settings");
+        if (!type || !*type)
+            return -1;
+        nk_udp_mask_spec spec;
+        memset(&spec, 0, sizeof(spec));
+        if (!strcasecmp(type, "salamander")) {
+            const char *pw = jstr(st, "password");
+            if (!pw || strlen(pw) < 4)
+                return -1;
+            spec.type = NK_UDP_MASK_SALAMANDER;
+            spec.password = nk_arena_strdup(a, pw);
+        } else if (!strcasecmp(type, "mkcp-legacy")) {
+            const char *hdr = jstr(st, "header");
+            const char *val = jstr(st, "value");
+            if (!hdr || !*hdr) {
+                if (!val || !*val) {
+                    spec.type = NK_UDP_MASK_MKCP_ORIG;
+                } else {
+                    spec.type = NK_UDP_MASK_MKCP_AES128GCM;
+                    spec.password = nk_arena_strdup(a, val);
+                }
+            } else if (!strcasecmp(hdr, "dns")) {
+                spec.type = NK_UDP_MASK_HEADER_DNS;
+                spec.domain = nk_arena_strdup(a, val && *val ? val : "www.baidu.com");
+            } else if (!strcasecmp(hdr, "dtls")) {
+                spec.type = NK_UDP_MASK_HEADER_DTLS;
+            } else if (!strcasecmp(hdr, "srtp")) {
+                spec.type = NK_UDP_MASK_HEADER_SRTP;
+            } else if (!strcasecmp(hdr, "utp")) {
+                spec.type = NK_UDP_MASK_HEADER_UTP;
+            } else if (!strcasecmp(hdr, "wechat") || !strcasecmp(hdr, "wechat-video")) {
+                spec.type = NK_UDP_MASK_HEADER_WECHAT;
+            } else if (!strcasecmp(hdr, "wireguard")) {
+                spec.type = NK_UDP_MASK_HEADER_WG;
+            } else {
+                return -1;
+            }
+        } else if (!strcasecmp(type, "mkcp-original")) {
+            spec.type = NK_UDP_MASK_MKCP_ORIG;
+        } else if (!strcasecmp(type, "mkcp-aes128gcm")) {
+            const char *pw = jstr(st, "password");
+            if (!pw)
+                pw = jstr(st, "value");
+            spec.type = NK_UDP_MASK_MKCP_AES128GCM;
+            spec.password = nk_arena_strdup(a, pw ? pw : "");
+        } else if (!strcasecmp(type, "header-dns")) {
+            const char *dom = jstr(st, "domain");
+            if (!dom)
+                dom = jstr(st, "value");
+            spec.type = NK_UDP_MASK_HEADER_DNS;
+            spec.domain = nk_arena_strdup(a, dom && *dom ? dom : "www.baidu.com");
+        } else if (!strcasecmp(type, "header-dtls")) {
+            spec.type = NK_UDP_MASK_HEADER_DTLS;
+        } else if (!strcasecmp(type, "header-srtp")) {
+            spec.type = NK_UDP_MASK_HEADER_SRTP;
+        } else if (!strcasecmp(type, "header-utp")) {
+            spec.type = NK_UDP_MASK_HEADER_UTP;
+        } else if (!strcasecmp(type, "header-wechat")) {
+            spec.type = NK_UDP_MASK_HEADER_WECHAT;
+        } else if (!strcasecmp(type, "header-wireguard")) {
+            spec.type = NK_UDP_MASK_HEADER_WG;
+        } else if (!strcasecmp(type, "noise")) {
+            spec.type = NK_UDP_MASK_NOISE;
+        } else {
+            return -1;
+        }
+        if (push_srv_udp_mask(inb, a, &spec) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk_error *err)
 {
     memset(inb, 0, sizeof(*inb));
@@ -155,7 +277,18 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
             nk_srv_inbound_free_clients(inb);
             return -1;
         }
+        const nk_json *hs = nk_json_get(ss, "hysteriaSettings");
+        if (parse_srv_hy2_obfs(inb, a, hs) != 0 || parse_srv_hy2_obfs(inb, a, settings) != 0) {
+            nk_err_set(err, "inbound '%s': invalid hysteria obfs settings", inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
         const nk_json *fm = nk_json_get(ss, "finalmask");
+        if (parse_srv_finalmask_udp(inb, a, fm) != 0) {
+            nk_err_set(err, "inbound '%s': invalid finalmask.udp settings", inb->tag);
+            nk_srv_inbound_free_clients(inb);
+            return -1;
+        }
         const nk_json *qp = nk_json_get(fm, "quicParams");
         inb->hy2_congestion = jstr_dup(a, qp, "congestion");
         inb->security = NK_SEC_TLS;

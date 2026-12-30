@@ -392,6 +392,11 @@ typedef struct {
 } nk_noise_item;
 
 typedef struct {
+    uint16_t from;
+    uint16_t to;
+} nk_port_range;
+
+typedef struct {
     int type;
     char *password;
     char *domain;
@@ -499,6 +504,9 @@ struct nk_outbound {
     int tcp_window_clamp; /* streamSettings.sockopt.tcpWindowClamp */
     char *tcp_cc; /* streamSettings.sockopt.tcpCongestion */
     char *hy2_congestion; /* streamSettings.finalmask.quicParams.congestion */
+    nk_port_range *hy2_ports; /* Hysteria 2 port hopping ranges (mport / ports) */
+    size_t nhy2_ports;
+    int hy2_hop_interval_s; /* seconds between port hops (0 = default 30s) */
 
     /* wireguard / amneziawg */
     char *wg_privkey;
