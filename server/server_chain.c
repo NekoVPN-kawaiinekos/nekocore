@@ -62,6 +62,7 @@ int nk_srv_chain_prepare_outbound(nk_srv_outbound *ob, char *err, size_t errlen)
 
     ob->vless_tls.verify = !v->allow_insecure;
     ob->vless_tls.max_tls12 = v->tls_max12;
+    ob->vless_tls.ech_config = v->ech_config;
 
     if (v->network == NK_NET_GRPC) {
         ob->vless_h2 = 1;

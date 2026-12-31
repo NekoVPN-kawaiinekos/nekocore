@@ -11,8 +11,11 @@ struct nk_tls {
     } u;
 };
 
-nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
+nk_tls *nk_tls_connect_ex(int fd, const nk_tls_cfg *cfg, int *ech_retry,
+                          char *err, size_t errlen)
 {
+    if (ech_retry)
+        *ech_retry = 0;
     nk_tls *t = (nk_tls *)calloc(1, sizeof(*t));
     if (!t) {
         snprintf(err, errlen, "out of memory");
@@ -25,6 +28,13 @@ nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
             free(t);
             return NULL;
         }
+    } else if (cfg->ech_config && *cfg->ech_config) {
+        t->is_reality = 1;
+        t->u.reality = nk_tls13_ech_connect(fd, cfg, ech_retry, err, errlen);
+        if (!t->u.reality) {
+            free(t);
+            return NULL;
+        }
     } else {
         t->u.lib = nk_tls_lib_connect(fd, cfg, err, errlen);
         if (!t->u.lib) {
@@ -33,6 +43,11 @@ nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
         }
     }
     return t;
+}
+
+nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen)
+{
+    return nk_tls_connect_ex(fd, cfg, NULL, err, errlen);
 }
 
 ssize_t nk_tls_read(nk_tls *t, void *buf, size_t len)

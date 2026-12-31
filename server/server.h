@@ -34,6 +34,7 @@ typedef struct {
 } nk_srv_shortid;
 
 typedef struct nk_srv_tls_ctx nk_srv_tls_ctx;
+typedef struct nk_srv_ech_ctx nk_srv_ech_ctx;
 typedef struct nk_srv_reality_ctx nk_srv_reality_ctx;
 typedef struct nk_srv_xhttp_hub nk_srv_xhttp_hub;
 typedef struct nk_srv_hy2_ctx nk_srv_hy2_ctx;
@@ -111,6 +112,7 @@ typedef struct {
     char *cert_file;
     char *key_file;
     char *alpn;
+    char *ech_keys; /* optional ECHServerKeys (base64 or PEM) */
 
     /* REALITY settings */
     char *dest_host;
@@ -139,6 +141,7 @@ typedef struct {
     /* Runtime state (initialized on server start) */
     int listen_fd;
     nk_srv_tls_ctx *tls_ctx;
+    nk_srv_ech_ctx *ech_ctx;
     nk_srv_reality_ctx *reality_ctx;
     nk_srv_xhttp_hub *xhttp_hub;
     nk_srv_hy2_ctx *hy2_ctx;
@@ -196,7 +199,8 @@ typedef struct nk_srv_active_conn {
 enum {
     NK_SRV_STREAM_PLAIN = 0,
     NK_SRV_STREAM_TLS,
-    NK_SRV_STREAM_REALITY
+    NK_SRV_STREAM_REALITY,
+    NK_SRV_STREAM_ECH
 };
 
 typedef struct nk_srv_stream nk_srv_stream;
@@ -260,6 +264,12 @@ void nk_srv_tls_ctx_free(nk_srv_tls_ctx *ctx);
 nk_srv_stream *nk_srv_tls_accept(nk_srv_tls_ctx *ctx, int fd, int timeout_ms,
                                  char *err, size_t errlen);
 nk_srv_stream *nk_srv_plain_wrap(int fd);
+
+/* TLS 1.3 ECH server (server_ech.c) */
+nk_srv_ech_ctx *nk_srv_ech_ctx_new(const nk_srv_inbound *inb, char *err, size_t errlen);
+void nk_srv_ech_ctx_free(nk_srv_ech_ctx *ctx);
+nk_srv_stream *nk_srv_ech_accept(nk_srv_ech_ctx *ctx, int fd, int timeout_ms,
+                                 char *err, size_t errlen);
 
 /* ------------------------------------------------------------------ */
 /* REALITY TLS 1.3 server (server_reality.c)                           */

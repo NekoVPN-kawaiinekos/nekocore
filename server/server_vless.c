@@ -1238,6 +1238,7 @@ static void nk_srv_vless_serve_inner(nk_srv_cfg *cfg, nk_srv_inbound *inb,
 
     int use_vision = req.is_vision && vs->raw_stream &&
                      (vs->raw_stream->kind == NK_SRV_STREAM_REALITY ||
+                      vs->raw_stream->kind == NK_SRV_STREAM_ECH ||
                       vs->raw_stream->kind == NK_SRV_STREAM_TLS);
     if (req.is_vision && !use_vision) {
         NK_LOGD("[%s] vless: vision requires raw TLS/REALITY transport",

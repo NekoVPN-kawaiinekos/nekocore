@@ -202,6 +202,7 @@ typedef struct {
     const uint8_t *reality_pubkey; /* 32 bytes, enables REALITY when set */
     const uint8_t *reality_shortid;
     size_t reality_shortid_len;
+    const char *ech_config;        /* ECHConfigList (base64/PEM) or "auto" / "domain[+https://...]" */
     const nk_tcp_frag_spec *tcp_frag;
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
@@ -230,14 +231,22 @@ int nk_tls_lib_is_tls13(const nk_tls_impl *t);
 void nk_tls_lib_suppress_close_notify(nk_tls_impl *t);
 void nk_tls_lib_close(nk_tls_impl *t);
 const char *nk_tls_lib_backend(void);
+int nk_x509_verify_chain_and_sig(const uint8_t **certs, const size_t *cert_lens, size_t ncerts,
+                                 const char *sni, const char *ca_file, int verify,
+                                 uint16_t sig_alg, const uint8_t *msg, size_t msg_len,
+                                 const uint8_t *sig, size_t sig_len, char *err, size_t errlen);
 
-/* REALITY TLS 1.3 client (tls13.c) */
+/* REALITY & TLS 1.3 ECH client (tls13.c) */
 nk_reality *nk_reality_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
+nk_reality *nk_tls13_ech_connect(int fd, const nk_tls_cfg *cfg, int *ech_retry,
+                                 char *err, size_t errlen);
 ssize_t nk_reality_read(nk_reality *t, void *buf, size_t len);
 ssize_t nk_reality_write(nk_reality *t, const void *buf, size_t len);
 int nk_reality_pending(const nk_reality *t);
 size_t nk_reality_drain_raw(nk_reality *t, void *buf, size_t len);
 void nk_reality_close(nk_reality *t);
+nk_tls *nk_tls_connect_ex(int fd, const nk_tls_cfg *cfg, int *ech_retry,
+                          char *err, size_t errlen);
 
 /* ---------- HTTP/1.1 client connection ---------- */
 
@@ -437,6 +446,7 @@ struct nk_outbound {
     int allow_insecure;
     int tls_max12;
     char *fingerprint;
+    char *ech_config; /* ECHConfigList (base64/PEM) or "auto" / "domain[+https://...]" */
 
     /* xhttp */
     char *xp_host;
@@ -1124,6 +1134,75 @@ int nk_wg_mtu(const nk_wg *wg);
 void nk_wg_stop(nk_wg *wg);
 void nk_wg_free(nk_wg *wg);
 int nk_wg_test_self_check(void);
+
+/* ---------- ECH (RFC 9849) & HPKE (RFC 9180) (ech.c) ---------- */
+
+#define NK_ECH_EXT_TYPE       0xfe0du
+#define NK_ECH_OUTER_EXT_TYPE 0xfd00u
+#define NK_HPKE_KEM_X25519    0x0020u
+#define NK_HPKE_KDF_SHA256    0x0001u
+#define NK_HPKE_AEAD_AES128   0x0001u
+#define NK_HPKE_AEAD_AES256   0x0002u
+#define NK_HPKE_AEAD_CHACHA20 0x0003u
+
+typedef struct {
+    uint16_t aead_id;
+    int aead_alg;
+    size_t key_len;
+    uint8_t key[32];
+    uint8_t base_nonce[12];
+    uint64_t seq;
+} nk_hpke_ctx;
+
+typedef struct {
+    uint8_t raw[1024];
+    size_t raw_len;
+    uint8_t config_id;
+    uint16_t kem_id;
+    uint8_t pub[32];
+    uint16_t kdf_id;
+    uint16_t aead_id;
+    uint8_t max_name_len;
+    char public_name[256];
+} nk_ech_config;
+
+typedef struct {
+    uint8_t priv[32];
+    nk_ech_config cfg;
+} nk_ech_server_key;
+
+int nk_hpke_setup_base_s_derand(nk_hpke_ctx *ctx, uint16_t aead_id, const uint8_t pk_r[32],
+                                const uint8_t *info, size_t info_len, const uint8_t sk_e[32],
+                                uint8_t enc[32]);
+int nk_hpke_setup_base_s(nk_hpke_ctx *ctx, uint16_t aead_id, const uint8_t pk_r[32],
+                         const uint8_t *info, size_t info_len, uint8_t enc[32]);
+int nk_hpke_setup_base_r(nk_hpke_ctx *ctx, uint16_t aead_id, const uint8_t enc[32],
+                         const uint8_t sk_r[32], const uint8_t pk_r[32],
+                         const uint8_t *info, size_t info_len);
+int nk_hpke_seal(nk_hpke_ctx *ctx, const uint8_t *aad, size_t aad_len,
+                 const uint8_t *pt, size_t pt_len, uint8_t *ct, size_t *ct_len);
+int nk_hpke_open(nk_hpke_ctx *ctx, const uint8_t *aad, size_t aad_len,
+                 const uint8_t *ct, size_t ct_len, uint8_t *pt, size_t *pt_len);
+
+int nk_ech_decode_config_list(const char *text, size_t text_len, uint8_t *out, size_t cap,
+                              size_t *out_len);
+int nk_ech_select_config(const uint8_t *list, size_t list_len, nk_ech_config *out);
+int nk_ech_decode_server_keys(const char *text, size_t text_len,
+                              nk_ech_server_key *out, size_t max_keys, size_t *nkeys,
+                              uint8_t *retry_list, size_t retry_cap, size_t *retry_len);
+int nk_ech_keygen(const char *public_name, uint8_t config_id,
+                  char *config_b64, size_t config_b64_cap,
+                  char *keys_b64, size_t keys_b64_cap);
+int nk_ech_parse_dns_https(const uint8_t *pkt, size_t pkt_len,
+                           uint8_t *ech_out, size_t ech_cap, size_t *ech_len,
+                           uint32_t *ttl_out);
+int nk_ech_build_dns_https_query(const char *domain, uint16_t txid,
+                                 uint8_t *out, size_t cap, size_t *out_len);
+int nk_ech_resolve(const char *spec, const char *sni, const char *ca_file, int verify,
+                   uint8_t *out, size_t cap, size_t *out_len, char *err, size_t errlen);
+void nk_ech_cache_update(const char *spec, const char *sni,
+                         const uint8_t *retry_list, size_t retry_len);
+void nk_ech_cache_clear(void);
 
 #ifdef MSG_NOSIGNAL
 #define NK_MSG_NOSIGNAL MSG_NOSIGNAL

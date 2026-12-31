@@ -296,11 +296,11 @@ static int read_record(nk_reality *t, int epoch, uint8_t *type, uint8_t *out, si
             return -1;
         }
         if (hdr[0] == 20) { /* ChangeCipherSpec (RFC 8446 §5 middlebox compat) */
-            if (epoch == EPOCH_AP_S2C || t->ccs_seen || len != 1 || t->rec[0] != 1) {
+            if (epoch == EPOCH_AP_S2C || t->ccs_seen >= 2 || len != 1 || t->rec[0] != 1) {
                 snprintf(err, errlen, "reality: unexpected ChangeCipherSpec");
                 return -1;
             }
-            t->ccs_seen = 1;
+            t->ccs_seen++;
             continue;
         }
 
@@ -1430,4 +1430,930 @@ void nk_reality_close(nk_reality *t)
     free(t->transcript);
     nk_memzero(t, sizeof(*t));
     free(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* Standard TLS 1.3 Client with RFC 9849 Encrypted Client Hello (ECH)  */
+/* ------------------------------------------------------------------ */
+
+static void ext_ech_sig_algs(wbuf *w)
+{
+#if defined(NK_TLS_OPENSSL)
+    static const uint16_t algs[] = {
+        0x0403, /* ecdsa_secp256r1_sha256 */
+        0x0503, /* ecdsa_secp384r1_sha384 */
+        0x0804, /* rsa_pss_rsae_sha256 */
+        0x0805, /* rsa_pss_rsae_sha384 */
+        0x0806, /* rsa_pss_rsae_sha512 */
+        0x0807  /* ed25519 */
+    };
+#else
+    static const uint16_t algs[] = {
+        0x0403, /* ecdsa_secp256r1_sha256 */
+        0x0503, /* ecdsa_secp384r1_sha384 */
+        0x0804, /* rsa_pss_rsae_sha256 */
+        0x0805, /* rsa_pss_rsae_sha384 */
+        0x0806  /* rsa_pss_rsae_sha512 */
+    };
+#endif
+    w_u16(w, 0x000d);
+    w_u16(w, (uint16_t)(2 + sizeof(algs)));
+    w_u16(w, (uint16_t)sizeof(algs));
+    for (size_t i = 0; i < sizeof(algs) / sizeof(algs[0]); i++)
+        w_u16(w, algs[i]);
+}
+
+static void ext_cookie(wbuf *w, const uint8_t *cookie, size_t cookie_len)
+{
+    if (!cookie || !cookie_len || cookie_len > 65530u)
+        return;
+    w_u16(w, 0x002c);
+    w_u16(w, (uint16_t)(cookie_len + 2));
+    w_u16(w, (uint16_t)cookie_len);
+    w_bytes(w, cookie, cookie_len);
+}
+
+/* Build either ClientHelloInner (with 4-byte hs header + legacy_sid) or
+ * EncodedClientHelloInner (no 4-byte hs header, 0-length legacy_sid). */
+static int build_ech_inner_ch(const uint8_t random[32], const uint8_t *sid, size_t sid_len,
+                              int with_hs_hdr, const char *sni, const char *alpn,
+                              int no_pq, const uint8_t *mlkem_ek, const uint8_t pub[32],
+                              const uint8_t *cookie, size_t cookie_len,
+                              uint8_t *out, size_t cap, size_t *out_len)
+{
+    wbuf w = { out, 0, cap, 0 };
+    if (with_hs_hdr) {
+        w_u8(&w, 1);
+        w_u24(&w, 0);
+    }
+    w_u16(&w, 0x0303);
+    w_bytes(&w, random, 32);
+    w_u8(&w, (uint8_t)sid_len);
+    if (sid_len)
+        w_bytes(&w, sid, sid_len);
+
+    w_u16(&w, 4);
+    int aes = nk_prefer_aes();
+    w_u16(&w, aes ? 0x1301 : 0x1303);
+    w_u16(&w, aes ? 0x1303 : 0x1301);
+    w_u8(&w, 1);
+    w_u8(&w, 0);
+
+    size_t extlen_at = w.len;
+    w_u16(&w, 0);
+
+    if (sni && *sni && !nk_ip_is_literal(sni)) {
+        if (strlen(sni) > 255)
+            return -1;
+        ext_server_name(&w, sni);
+    }
+    ext_supported_groups(&w, no_pq);
+    ext_ech_sig_algs(&w);
+    ext_supported_versions(&w);
+    ext_key_share(&w, no_pq, mlkem_ek, pub);
+    if (alpn && *alpn)
+        ext_alpn(&w, alpn);
+    ext_psk_modes(&w);
+    if (cookie && cookie_len)
+        ext_cookie(&w, cookie, cookie_len);
+    /* RFC 9849 §5.1: ECH inner extension = type 0xfe0d, data { 0x01 (inner) } */
+    w_u16(&w, NK_ECH_EXT_TYPE);
+    w_u16(&w, 1);
+    w_u8(&w, 1);
+
+    if (w.ovf)
+        return -1;
+    patch_u16(out + extlen_at, w.len - extlen_at - 2);
+    if (with_hs_hdr) {
+        out[1] = (uint8_t)((w.len - 4) >> 16);
+        out[2] = (uint8_t)((w.len - 4) >> 8);
+        out[3] = (uint8_t)(w.len - 4);
+    }
+    *out_len = w.len;
+    return 0;
+}
+
+/* Build ClientHelloOuter with placeholder zeros for ECH payload, returning
+ * payload_off so the caller can compute ClientHelloOuterAAD = out[4..len]
+ * and then seal the HPKE ciphertext straight into out[payload_off..]. */
+static int build_ech_outer_ch(const uint8_t outer_random[32], const uint8_t sid[32],
+                              const nk_ech_config *ech, const char *alpn,
+                              const uint8_t outer_pub[32],
+                              const uint8_t *enc, size_t enc_len, size_t payload_len,
+                              const uint8_t *cookie, size_t cookie_len,
+                              uint8_t *out, size_t cap, size_t *out_len, size_t *payload_off)
+{
+    wbuf w = { out, 0, cap, 0 };
+    w_u8(&w, 1);
+    w_u24(&w, 0);
+    w_u16(&w, 0x0303);
+    w_bytes(&w, outer_random, 32);
+    w_u8(&w, 32);
+    w_bytes(&w, sid, 32);
+
+    w_u16(&w, 4);
+    int aes = nk_prefer_aes();
+    w_u16(&w, aes ? 0x1301 : 0x1303);
+    w_u16(&w, aes ? 0x1303 : 0x1301);
+    w_u8(&w, 1);
+    w_u8(&w, 0);
+
+    size_t extlen_at = w.len;
+    w_u16(&w, 0);
+
+    ext_server_name(&w, ech->public_name);
+    ext_supported_groups(&w, 1); /* compact X25519 for outer */
+    ext_ech_sig_algs(&w);
+    ext_supported_versions(&w);
+    ext_key_share(&w, 1, NULL, outer_pub);
+    if (alpn && *alpn)
+        ext_alpn(&w, alpn);
+    ext_psk_modes(&w);
+    if (cookie && cookie_len)
+        ext_cookie(&w, cookie, cookie_len);
+
+    /* RFC 9849 §5.1: ECH outer extension */
+    size_t ech_ext_len = 1 + 2 + 2 + 1 + 2 + enc_len + 2 + payload_len;
+    if (ech_ext_len > 0xffffu)
+        return -1;
+    w_u16(&w, NK_ECH_EXT_TYPE);
+    w_u16(&w, (uint16_t)ech_ext_len);
+    w_u8(&w, 0); /* ECHClientHelloType.outer */
+    w_u16(&w, ech->kdf_id);
+    w_u16(&w, ech->aead_id);
+    w_u8(&w, ech->config_id);
+    w_u16(&w, (uint16_t)enc_len);
+    if (enc_len)
+        w_bytes(&w, enc, enc_len);
+    w_u16(&w, (uint16_t)payload_len);
+    *payload_off = w.len;
+    if (w.len + payload_len > w.cap)
+        return -1;
+    memset(w.p + w.len, 0, payload_len);
+    w.len += payload_len;
+
+    if (w.ovf)
+        return -1;
+    patch_u16(out + extlen_at, w.len - extlen_at - 2);
+    out[1] = (uint8_t)((w.len - 4) >> 16);
+    out[2] = (uint8_t)((w.len - 4) >> 8);
+    out[3] = (uint8_t)(w.len - 4);
+    *out_len = w.len;
+    return 0;
+}
+
+static size_t ech_padded_inner_len(size_t enc_len, const char *sni, uint8_t max_name_len)
+{
+    size_t pad = 0;
+    if (sni && *sni && !nk_ip_is_literal(sni)) {
+        size_t slen = strlen(sni);
+        if (max_name_len > slen)
+            pad = (size_t)max_name_len - slen;
+    } else {
+        pad = (size_t)max_name_len + 9u;
+    }
+    size_t total = enc_len + pad;
+    if (total > 0)
+        total += 31u - ((total - 1u) % 32u);
+    return total;
+}
+
+/* Compute RFC 9849 §7.2 / §7.2.1 8-byte ECH accept confirmation. */
+static int ech_compute_confirmation(const uint8_t inner_random[32], const char *label,
+                                    const uint8_t *tr, size_t tr_len,
+                                    const uint8_t *msg_zeroed, size_t msg_len,
+                                    uint8_t out[8])
+{
+    size_t full = tr_len + msg_len;
+    uint8_t *buf = (uint8_t *)malloc(full);
+    if (!buf)
+        return -1;
+    memcpy(buf, tr, tr_len);
+    memcpy(buf + tr_len, msg_zeroed, msg_len);
+    uint8_t th[32], ext_secret[32];
+    int rc = nk_sha256(buf, full, th);
+    free(buf);
+    if (rc == 0)
+        rc = nk_hkdf_extract_sha256(NULL, 0, inner_random, 32, ext_secret);
+    if (rc == 0)
+        rc = expand_label(ext_secret, label, th, 32, out, 8);
+    nk_memzero(ext_secret, sizeof(ext_secret));
+    return rc;
+}
+
+static int parse_hrr_body(const uint8_t *body, size_t len,
+                          uint16_t *selected_group,
+                          uint8_t *cookie, size_t cookie_cap, size_t *cookie_len,
+                          int *has_ech_conf, size_t *ech_conf_off, uint8_t ech_conf[8],
+                          char *err, size_t errlen)
+{
+    *selected_group = 0;
+    *cookie_len = 0;
+    *has_ech_conf = 0;
+    *ech_conf_off = 0;
+    if (len < 2 + 32 + 1 + 2 + 1 + 2) {
+        snprintf(err, errlen, "ech: short HelloRetryRequest");
+        return -1;
+    }
+    const uint8_t *p = body + 2 + 32;
+    size_t sid = *p++;
+    if (sid > 32 || (size_t)(body + len - p) < sid + 2 + 1 + 2) {
+        snprintf(err, errlen, "ech: malformed HelloRetryRequest");
+        return -1;
+    }
+    p += sid;
+    uint16_t suite = rd_u16(p);
+    if ((suite != 0x1301 && suite != 0x1303) || p[2] != 0) {
+        snprintf(err, errlen, "ech: unsupported HelloRetryRequest cipher 0x%04x", suite);
+        return -1;
+    }
+    p += 3;
+    size_t extlen = rd_u16(p);
+    p += 2;
+    if ((size_t)(body + len - p) != extlen) {
+        snprintf(err, errlen, "ech: malformed HelloRetryRequest extensions");
+        return -1;
+    }
+    int have_v = 0;
+    const uint8_t *ep = p;
+    const uint8_t *ee = p + extlen;
+    while (ep < ee) {
+        if ((size_t)(ee - ep) < 4)
+            return -1;
+        uint16_t et = rd_u16(ep);
+        size_t el = rd_u16(ep + 2);
+        ep += 4;
+        if ((size_t)(ee - ep) < el)
+            return -1;
+        if (et == 0x002b) {
+            if (el != 2 || rd_u16(ep) != 0x0304) {
+                snprintf(err, errlen, "ech: HRR did not select TLS 1.3");
+                return -1;
+            }
+            have_v = 1;
+        } else if (et == 0x0033) {
+            if (el != 2) {
+                snprintf(err, errlen, "ech: malformed HRR key_share");
+                return -1;
+            }
+            *selected_group = rd_u16(ep);
+        } else if (et == 0x002c) {
+            if (el < 2)
+                return -1;
+            size_t cl = rd_u16(ep);
+            if (cl + 2 != el || cl > cookie_cap) {
+                snprintf(err, errlen, "ech: malformed HRR cookie");
+                return -1;
+            }
+            memcpy(cookie, ep + 2, cl);
+            *cookie_len = cl;
+        } else if (et == NK_ECH_EXT_TYPE) {
+            if (el != 8) {
+                snprintf(err, errlen, "ech: invalid HRR ECH extension length (%zu)", el);
+                return -1;
+            }
+            *has_ech_conf = 1;
+            *ech_conf_off = (size_t)(ep - body);
+            memcpy(ech_conf, ep, 8);
+        }
+        ep += el;
+    }
+    if (!have_v) {
+        snprintf(err, errlen, "ech: HRR missing supported_versions");
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_ee_ech_retry(const uint8_t *body, size_t len, int *has_ech_ext,
+                              uint8_t *retry_out, size_t retry_cap, size_t *retry_len)
+{
+    *has_ech_ext = 0;
+    *retry_len = 0;
+    if (len < 2)
+        return -1;
+    size_t elen = rd_u16(body);
+    if (elen + 2 != len)
+        return -1;
+    const uint8_t *ep = body + 2;
+    const uint8_t *ee = ep + elen;
+    while (ep < ee) {
+        if ((size_t)(ee - ep) < 4)
+            return -1;
+        uint16_t et = rd_u16(ep);
+        size_t l = rd_u16(ep + 2);
+        ep += 4;
+        if ((size_t)(ee - ep) < l)
+            return -1;
+        if (et == NK_ECH_EXT_TYPE) {
+            *has_ech_ext = 1;
+            if (l > 0 && l <= retry_cap) {
+                memcpy(retry_out, ep, l);
+                *retry_len = l;
+            }
+        }
+        ep += l;
+    }
+    return 0;
+}
+
+/* Parse TLS 1.3 Certificate message into borrowed pointers to DER certs. */
+static int parse_tls13_cert_chain(const uint8_t *body, size_t len,
+                                  const uint8_t **certs, size_t *cert_lens,
+                                  size_t max_certs, size_t *ncerts,
+                                  char *err, size_t errlen)
+{
+    if (len < 4) {
+        snprintf(err, errlen, "ech: truncated Certificate message");
+        return -1;
+    }
+    size_t ctx_len = body[0];
+    if (1 + ctx_len + 3 > len) {
+        snprintf(err, errlen, "ech: malformed Certificate context");
+        return -1;
+    }
+    const uint8_t *p = body + 1 + ctx_len;
+    size_t list_len = rd_u24(p);
+    p += 3;
+    if ((size_t)(body + len - p) != list_len) {
+        snprintf(err, errlen, "ech: malformed Certificate list length");
+        return -1;
+    }
+    const uint8_t *end = p + list_len;
+    size_t n = 0;
+    while (p < end) {
+        if ((size_t)(end - p) < 3) {
+            snprintf(err, errlen, "ech: truncated Certificate entry");
+            return -1;
+        }
+        size_t clen = rd_u24(p);
+        p += 3;
+        if (clen == 0 || (size_t)(end - p) < clen + 2) {
+            snprintf(err, errlen, "ech: malformed Certificate entry length");
+            return -1;
+        }
+        if (n < max_certs) {
+            certs[n] = p;
+            cert_lens[n] = clen;
+            n++;
+        }
+        p += clen;
+        size_t exlen = rd_u16(p);
+        p += 2;
+        if ((size_t)(end - p) < exlen) {
+            snprintf(err, errlen, "ech: malformed Certificate entry extensions");
+            return -1;
+        }
+        p += exlen;
+    }
+    if (n == 0) {
+        snprintf(err, errlen, "ech: empty Certificate list");
+        return -1;
+    }
+    *ncerts = n;
+    return 0;
+}
+
+nk_reality *nk_tls13_ech_connect(int fd, const nk_tls_cfg *cfg, int *ech_retry,
+                                 char *err, size_t errlen)
+{
+    if (ech_retry)
+        *ech_retry = 0;
+    if (!cfg || !cfg->ech_config || !*cfg->ech_config) {
+        snprintf(err, errlen, "ech: missing ECH configuration");
+        return NULL;
+    }
+
+    const char *inner_sni = (cfg->sni && *cfg->sni) ? cfg->sni : "";
+    uint8_t ech_list[2048];
+    size_t ech_list_len = 0;
+    if (nk_ech_resolve(cfg->ech_config, inner_sni, cfg->ca_file, cfg->verify,
+                       ech_list, sizeof(ech_list), &ech_list_len, err, errlen) != 0)
+        return NULL;
+
+    nk_ech_config ech;
+    if (nk_ech_select_config(ech_list, ech_list_len, &ech) != 0) {
+        snprintf(err, errlen, "ech: no supported ECHConfig in list");
+        return NULL;
+    }
+
+    nk_reality *t = (nk_reality *)calloc(1, sizeof(*t));
+    if (!t) {
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    if (pthread_mutex_init(&t->writer, NULL)) {
+        free(t);
+        snprintf(err, errlen, "ech: cannot initialize writer");
+        return NULL;
+    }
+    t->fd = fd;
+    t->no_pq = cfg->no_pq ? 1 : 0;
+    if (cfg->tcp_frag && cfg->tcp_frag->enabled) {
+        t->frag = *cfg->tcp_frag;
+        t->has_frag = 1;
+    }
+
+    uint8_t *hs_body = NULL;
+    uint8_t *cert_copy = NULL;
+    uint8_t *outer_tr = NULL;
+    size_t outer_tr_len = 0;
+    uint8_t *ch_inner = NULL, *enc_inner = NULL, *ch_outer = NULL;
+    uint8_t outer_priv[32], outer_pub[32], outer_random[32], legacy_sid[32];
+    nk_hpke_ctx hpke;
+    memset(&hpke, 0, sizeof(hpke));
+
+    const size_t HS_MAX = 24576u;
+    const size_t CH_CAP = 6144u;
+    hs_body = (uint8_t *)malloc(HS_MAX);
+    ch_inner = (uint8_t *)malloc(CH_CAP);
+    enc_inner = (uint8_t *)malloc(CH_CAP);
+    ch_outer = (uint8_t *)malloc(CH_CAP);
+    outer_tr = (uint8_t *)malloc(CH_CAP * 2 + 4096);
+    if (!hs_body || !ch_inner || !enc_inner || !ch_outer || !outer_tr) {
+        snprintf(err, errlen, "out of memory");
+        goto fail;
+    }
+
+    if (nk_x25519_keypair(t->client_pub, t->client_priv) != 0 ||
+        (!t->no_pq && nk_mlkem768_keypair(t->mlkem_ek, t->mlkem_dk) != 0) ||
+        nk_x25519_keypair(outer_pub, outer_priv) != 0 ||
+        nk_rand_bytes(t->random, 32) != 0 ||
+        nk_rand_bytes(outer_random, 32) != 0 ||
+        nk_rand_bytes(legacy_sid, 32) != 0) {
+        snprintf(err, errlen, "ech: key generation failed");
+        goto fail;
+    }
+
+    uint8_t hpke_info[8 + sizeof(ech.raw)];
+    memcpy(hpke_info, "tls ech\0", 8);
+    memcpy(hpke_info + 8, ech.raw, ech.raw_len);
+    uint8_t hpke_enc[32];
+    if (nk_hpke_setup_base_s(&hpke, ech.aead_id, ech.pub, hpke_info, 8 + ech.raw_len,
+                             hpke_enc) != 0) {
+        snprintf(err, errlen, "ech: HPKE setup failed");
+        goto fail;
+    }
+
+    int inner_no_pq = t->no_pq;
+    uint8_t cookie[512];
+    size_t cookie_len = 0;
+    int ech_accepted = 1; /* provisionally until HRR/SH confirmation check */
+    int did_hrr = 0;
+
+    hs_reader r;
+    memset(&r, 0, sizeof(r));
+    r.t = t;
+    r.epoch = EPOCH_PLAIN;
+
+    uint8_t server_share[NK_MLKEM768_CT + 32];
+    size_t share_len = 0;
+    int share_group = 0;
+
+    for (;;) {
+        size_t ch_inner_len = 0, enc_inner_len = 0, ch_outer_len = 0, payload_off = 0;
+        if (build_ech_inner_ch(t->random, legacy_sid, 32, 1, inner_sni, cfg->alpn,
+                               inner_no_pq, t->mlkem_ek, t->client_pub,
+                               cookie_len ? cookie : NULL, cookie_len,
+                               ch_inner, CH_CAP, &ch_inner_len) != 0 ||
+            build_ech_inner_ch(t->random, NULL, 0, 0, inner_sni, cfg->alpn,
+                               inner_no_pq, t->mlkem_ek, t->client_pub,
+                               cookie_len ? cookie : NULL, cookie_len,
+                               enc_inner, CH_CAP, &enc_inner_len) != 0) {
+            snprintf(err, errlen, "ech: ClientHelloInner build failed");
+            goto fail;
+        }
+        size_t padded_len = ech_padded_inner_len(enc_inner_len, inner_sni, ech.max_name_len);
+        if (padded_len > CH_CAP) {
+            snprintf(err, errlen, "ech: padded ClientHelloInner too large");
+            goto fail;
+        }
+        if (padded_len > enc_inner_len)
+            memset(enc_inner + enc_inner_len, 0, padded_len - enc_inner_len);
+        size_t payload_len = padded_len + 16u;
+
+        if (build_ech_outer_ch(outer_random, legacy_sid, &ech, cfg->alpn, outer_pub,
+                               did_hrr ? NULL : hpke_enc, did_hrr ? 0 : 32, payload_len,
+                               cookie_len ? cookie : NULL, cookie_len,
+                               ch_outer, CH_CAP, &ch_outer_len, &payload_off) != 0) {
+            snprintf(err, errlen, "ech: ClientHelloOuter build failed");
+            goto fail;
+        }
+        size_t sealed_len = 0;
+        if (nk_hpke_seal(&hpke, ch_outer + 4, ch_outer_len - 4,
+                         enc_inner, padded_len,
+                         ch_outer + payload_off, &sealed_len) != 0 ||
+            sealed_len != payload_len) {
+            snprintf(err, errlen, "ech: HPKE seal failed");
+            goto fail;
+        }
+
+        if (transcript_append(t, ch_inner, ch_inner_len) != 0) {
+            snprintf(err, errlen, "ech: inner transcript overflow");
+            goto fail;
+        }
+        if (outer_tr_len + ch_outer_len > CH_CAP * 2 + 4096) {
+            snprintf(err, errlen, "ech: outer transcript overflow");
+            goto fail;
+        }
+        memcpy(outer_tr + outer_tr_len, ch_outer, ch_outer_len);
+        outer_tr_len += ch_outer_len;
+
+        if (write_record(t, EPOCH_PLAIN, 22, ch_outer, ch_outer_len, err, errlen) != 0)
+            goto fail;
+
+        uint8_t type = 0;
+        size_t blen = 0;
+        if (hsr_msg(&r, &type, hs_body, HS_MAX, &blen, err, errlen) != 0)
+            goto fail;
+        if (type != 2) {
+            snprintf(err, errlen, "ech: expected ServerHello, got %u", type);
+            goto fail;
+        }
+        if (r.pos != r.len) {
+            snprintf(err, errlen, "ech: trailing plaintext after ServerHello");
+            goto fail;
+        }
+
+        int hrr = 0;
+        if (parse_server_hello(t, hs_body, blen, server_share, &share_len, &share_group,
+                               &hrr, err, errlen) != 0)
+            goto fail;
+
+        uint8_t sh_hdr[4] = { 2, (uint8_t)(blen >> 16), (uint8_t)(blen >> 8), (uint8_t)blen };
+        if (hrr) {
+            if (did_hrr) {
+                snprintf(err, errlen, "ech: duplicate HelloRetryRequest");
+                goto fail;
+            }
+            did_hrr = 1;
+            uint16_t sel_grp = 0;
+            int has_hrr_ech = 0;
+            size_t hrr_ech_off = 0;
+            uint8_t hrr_ech_conf[8];
+            if (parse_hrr_body(hs_body, blen, &sel_grp, cookie, sizeof(cookie), &cookie_len,
+                               &has_hrr_ech, &hrr_ech_off, hrr_ech_conf, err, errlen) != 0)
+                goto fail;
+            if (sel_grp && sel_grp != 29 && (sel_grp != 4588 || t->no_pq)) {
+                snprintf(err, errlen, "ech: HRR selected unsupported group %u", sel_grp);
+                goto fail;
+            }
+            if (sel_grp == 29)
+                inner_no_pq = 1;
+
+            /* RFC 8446 §4.4.1 synthetic message_hash replaces CH1 in both transcripts */
+            uint8_t h_in[32], h_out[32];
+            if (nk_sha256(t->transcript, t->transcript_len, h_in) != 0 ||
+                nk_sha256(outer_tr, outer_tr_len, h_out) != 0) {
+                snprintf(err, errlen, "ech: HRR transcript hash failed");
+                goto fail;
+            }
+            uint8_t mh_in[36] = { 254, 0, 0, 32 };
+            uint8_t mh_out[36] = { 254, 0, 0, 32 };
+            memcpy(mh_in + 4, h_in, 32);
+            memcpy(mh_out + 4, h_out, 32);
+            t->transcript_len = 0;
+            if (transcript_append(t, mh_in, 36) != 0) {
+                snprintf(err, errlen, "ech: HRR message_hash append failed");
+                goto fail;
+            }
+            memcpy(outer_tr, mh_out, 36);
+            outer_tr_len = 36;
+
+            /* Verify HRR ECH acceptance confirmation */
+            if (has_hrr_ech) {
+                uint8_t *hrr_z = (uint8_t *)malloc(4 + blen);
+                if (!hrr_z) {
+                    snprintf(err, errlen, "out of memory");
+                    goto fail;
+                }
+                memcpy(hrr_z, sh_hdr, 4);
+                memcpy(hrr_z + 4, hs_body, blen);
+                memset(hrr_z + 4 + hrr_ech_off, 0, 8);
+                uint8_t expect[8];
+                int crc = ech_compute_confirmation(t->random, "hrr ech accept confirmation",
+                                                   t->transcript, t->transcript_len,
+                                                   hrr_z, 4 + blen, expect);
+                free(hrr_z);
+                if (crc != 0) {
+                    snprintf(err, errlen, "ech: HRR confirmation compute failed");
+                    goto fail;
+                }
+                ech_accepted = (nk_ct_memcmp(expect, hrr_ech_conf, 8) == 0);
+            } else {
+                ech_accepted = 0;
+            }
+
+            if (transcript_append(t, sh_hdr, 4) != 0 || transcript_append(t, hs_body, blen) != 0) {
+                snprintf(err, errlen, "ech: HRR transcript append failed");
+                goto fail;
+            }
+            if (outer_tr_len + 4 + blen > CH_CAP * 2 + 4096) {
+                snprintf(err, errlen, "ech: HRR outer transcript overflow");
+                goto fail;
+            }
+            memcpy(outer_tr + outer_tr_len, sh_hdr, 4);
+            memcpy(outer_tr + outer_tr_len + 4, hs_body, blen);
+            outer_tr_len += 4 + blen;
+            continue;
+        }
+
+        /* Non-HRR ServerHello: verify RFC 9849 §7.2 accept_confirmation */
+        if (ech_accepted) {
+            uint8_t *sh_z = (uint8_t *)malloc(4 + blen);
+            if (!sh_z) {
+                snprintf(err, errlen, "out of memory");
+                goto fail;
+            }
+            memcpy(sh_z, sh_hdr, 4);
+            memcpy(sh_z + 4, hs_body, blen);
+            memset(sh_z + 4 + 2 + 24, 0, 8);
+            uint8_t expect[8];
+            int crc = ech_compute_confirmation(t->random, "ech accept confirmation",
+                                               t->transcript, t->transcript_len,
+                                               sh_z, 4 + blen, expect);
+            free(sh_z);
+            if (crc != 0) {
+                snprintf(err, errlen, "ech: accept confirmation compute failed");
+                goto fail;
+            }
+            ech_accepted = (nk_ct_memcmp(expect, hs_body + 2 + 24, 8) == 0);
+        }
+
+        if (ech_accepted) {
+            if (transcript_append(t, sh_hdr, 4) != 0 || transcript_append(t, hs_body, blen) != 0) {
+                snprintf(err, errlen, "ech: ServerHello transcript append failed");
+                goto fail;
+            }
+            NK_LOGD("ech: accepted (outer=%s, inner=%s)", ech.public_name, inner_sni);
+        } else {
+            /* Switch active transcript to outer so we can verify public_name cert
+             * and safely extract retry_configs from EncryptedExtensions. */
+            t->transcript_len = 0;
+            if (transcript_append(t, outer_tr, outer_tr_len) != 0 ||
+                transcript_append(t, sh_hdr, 4) != 0 ||
+                transcript_append(t, hs_body, blen) != 0) {
+                snprintf(err, errlen, "ech: outer transcript append failed");
+                goto fail;
+            }
+            NK_LOGD("ech: rejected by server (outer=%s), checking retry_configs", ech.public_name);
+        }
+        break;
+    }
+
+    /* Key schedule using inner keys if accepted, outer keys if rejected */
+    {
+        uint8_t shared[64];
+        size_t shared_len = 0;
+        if (share_group == 4588) {
+            if (!ech_accepted || inner_no_pq) {
+                snprintf(err, errlen, "ech: unexpected hybrid key share");
+                goto fail;
+            }
+            uint8_t mss[32], xss[32];
+            int krc = nk_mlkem768_decaps(mss, server_share, t->mlkem_dk) != 0 ||
+                      nk_x25519_shared(xss, t->client_priv, server_share + NK_MLKEM768_CT) != 0;
+            if (!krc) {
+                memcpy(shared, mss, 32);
+                memcpy(shared + 32, xss, 32);
+                shared_len = 64;
+            }
+            nk_memzero(mss, sizeof(mss));
+            nk_memzero(xss, sizeof(xss));
+            if (krc) {
+                nk_memzero(shared, sizeof(shared));
+                snprintf(err, errlen, "ech: hybrid key agreement failed");
+                goto fail;
+            }
+        } else {
+            const uint8_t *priv = ech_accepted ? t->client_priv : outer_priv;
+            if (nk_x25519_shared(shared, priv, server_share) != 0) {
+                nk_memzero(shared, sizeof(shared));
+                snprintf(err, errlen, "ech: shared secret failed");
+                goto fail;
+            }
+            shared_len = 32;
+        }
+        uint8_t zeros[32] = { 0 };
+        uint8_t early[32], derived[32], empty_hash[32], th[32];
+        int ksrc = nk_sha256("", 0, empty_hash) != 0 ||
+                   nk_hkdf_extract_sha256(NULL, 0, zeros, 32, early) != 0 ||
+                   derive_secret_th(early, "derived", empty_hash, derived) != 0 ||
+                   nk_hkdf_extract_sha256(derived, 32, shared, shared_len, t->hs_secret) != 0 ||
+                   transcript_hash(t, th) != 0 ||
+                   derive_secret_th(t->hs_secret, "c hs traffic", th, t->c_hs_secret) != 0 ||
+                   derive_secret_th(t->hs_secret, "s hs traffic", th, t->s_hs_secret) != 0 ||
+                   derive_key_iv(t->c_hs_secret, t->key_len, t->c_hs_key, t->c_hs_iv) != 0 ||
+                   derive_key_iv(t->s_hs_secret, t->key_len, t->s_hs_key, t->s_hs_iv) != 0;
+        nk_memzero(shared, sizeof(shared));
+        nk_memzero(early, sizeof(early));
+        nk_memzero(derived, sizeof(derived));
+        if (ksrc) {
+            snprintf(err, errlen, "ech: handshake key derivation failed");
+            goto fail;
+        }
+        t->hs_read_active = 1;
+        t->hs_write_active = 1;
+        t->c_hs_seq = t->s_hs_seq = 0;
+    }
+
+    /* EncryptedExtensions -> Certificate -> CertificateVerify -> Finished */
+    r.epoch = EPOCH_HS_S2C;
+    int state = 0;
+    const uint8_t *certs[16];
+    size_t cert_lens[16];
+    size_t ncerts = 0;
+    uint8_t retry_configs[2048];
+    size_t retry_len = 0;
+    const char *verify_sni = ech_accepted ? inner_sni : ech.public_name;
+
+    while (state < 4) {
+        uint8_t type = 0;
+        size_t blen = 0;
+        if (hsr_msg(&r, &type, hs_body, HS_MAX, &blen, err, errlen) != 0)
+            goto fail;
+        uint8_t mhdr[4] = { type, (uint8_t)(blen >> 16), (uint8_t)(blen >> 8), (uint8_t)blen };
+
+        if (type == 8 && state == 0) { /* EncryptedExtensions */
+            int has_ech_ext = 0;
+            if (parse_ee_ech_retry(hs_body, blen, &has_ech_ext, retry_configs,
+                                   sizeof(retry_configs), &retry_len) != 0) {
+                snprintf(err, errlen, "ech: malformed EncryptedExtensions");
+                goto fail;
+            }
+            if (ech_accepted && has_ech_ext) {
+                snprintf(err, errlen, "ech: unexpected ECH extension in accepted EncryptedExtensions");
+                goto fail;
+            }
+            if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, hs_body, blen) != 0)
+                goto fail;
+            state = 1;
+        } else if (type == 11 && state == 1) { /* Certificate */
+            cert_copy = (uint8_t *)malloc(blen);
+            if (!cert_copy) {
+                snprintf(err, errlen, "out of memory");
+                goto fail;
+            }
+            memcpy(cert_copy, hs_body, blen);
+            if (parse_tls13_cert_chain(cert_copy, blen, certs, cert_lens, 16, &ncerts,
+                                       err, errlen) != 0)
+                goto fail;
+            if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, hs_body, blen) != 0)
+                goto fail;
+            state = 2;
+        } else if (type == 15 && state == 2) { /* CertificateVerify */
+            if (blen < 4) {
+                snprintf(err, errlen, "ech: truncated CertificateVerify");
+                goto fail;
+            }
+            uint16_t sig_alg = rd_u16(hs_body);
+            size_t sig_len = rd_u16(hs_body + 2);
+            if (4 + sig_len != blen) {
+                snprintf(err, errlen, "ech: malformed CertificateVerify");
+                goto fail;
+            }
+            uint8_t th[32], cv_in[64 + 34 + 32];
+            memset(cv_in, 0x20, 64);
+            memcpy(cv_in + 64, "TLS 1.3, server CertificateVerify", 34);
+            if (transcript_hash(t, th) != 0) {
+                snprintf(err, errlen, "ech: transcript hash failed");
+                goto fail;
+            }
+            memcpy(cv_in + 64 + 34, th, 32);
+            if (nk_x509_verify_chain_and_sig(certs, cert_lens, ncerts, verify_sni,
+                                             cfg->ca_file, cfg->verify,
+                                             sig_alg, cv_in, sizeof(cv_in),
+                                             hs_body + 4, sig_len, err, errlen) != 0)
+                goto fail;
+            if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, hs_body, blen) != 0)
+                goto fail;
+            state = 3;
+        } else if (type == 20 && state == 3) { /* Finished */
+            uint8_t th[32], fk[32], want[32];
+            int fok = transcript_hash(t, th) == 0 &&
+                      expand_label(t->s_hs_secret, "finished", NULL, 0, fk, 32) == 0 &&
+                      nk_hmac_sha256(fk, 32, th, 32, want) == 0 && blen == 32 &&
+                      nk_ct_memcmp(want, hs_body, 32) == 0;
+            nk_memzero(fk, sizeof(fk));
+            nk_memzero(want, sizeof(want));
+            if (!fok) {
+                snprintf(err, errlen, "ech: server Finished verification failed");
+                goto fail;
+            }
+            if (r.pos != r.len) {
+                snprintf(err, errlen, "ech: trailing handshake data after Finished");
+                goto fail;
+            }
+            if (transcript_append(t, mhdr, 4) != 0 || transcript_append(t, hs_body, blen) != 0)
+                goto fail;
+            state = 4;
+        } else {
+            snprintf(err, errlen, "ech: unexpected handshake message %u (state %d)", type, state);
+            goto fail;
+        }
+    }
+
+    /* RFC 9849 §6.1.6: if ECH was rejected, outer cert+Finished are now verified.
+     * Cache retry_configs if present and abort without leaking inner data! */
+    if (!ech_accepted) {
+        if (retry_len > 0) {
+            nk_ech_config probe;
+            if (nk_ech_select_config(retry_configs, retry_len, &probe) == 0) {
+                nk_ech_cache_update(cfg->ech_config, inner_sni, retry_configs, retry_len);
+                if (ech_retry)
+                    *ech_retry = 1;
+                snprintf(err, errlen, "ech: rejected, received valid retry_configs");
+                goto fail;
+            }
+        }
+        snprintf(err, errlen, "ech: rejected by server without retry_configs");
+        goto fail;
+    }
+
+    /* Application traffic secrets */
+    {
+        uint8_t zeros[32] = { 0 };
+        uint8_t empty_hash[32], derived[32], th[32];
+        if (nk_sha256("", 0, empty_hash) != 0 ||
+            derive_secret_th(t->hs_secret, "derived", empty_hash, derived) != 0 ||
+            nk_hkdf_extract_sha256(derived, 32, zeros, 32, t->master) != 0 ||
+            transcript_hash(t, th) != 0 ||
+            derive_secret_th(t->master, "c ap traffic", th, t->c_ap_secret) != 0 ||
+            derive_secret_th(t->master, "s ap traffic", th, t->s_ap_secret) != 0 ||
+            derive_key_iv(t->c_ap_secret, t->key_len, t->c_ap_key, t->c_ap_iv) != 0 ||
+            derive_key_iv(t->s_ap_secret, t->key_len, t->s_ap_key, t->s_ap_iv) != 0) {
+            snprintf(err, errlen, "ech: application key derivation failed");
+            goto fail;
+        }
+    }
+
+    /* Optional middlebox-compat CCS + client Finished */
+    {
+        uint8_t ccs[1] = { 1 };
+        (void)write_record(t, EPOCH_PLAIN, 20, ccs, 1, err, errlen);
+        uint8_t th[32], fk[32], verify[32];
+        int crc = transcript_hash(t, th) != 0 ||
+                  expand_label(t->c_hs_secret, "finished", NULL, 0, fk, 32) != 0 ||
+                  nk_hmac_sha256(fk, 32, th, 32, verify) != 0;
+        nk_memzero(fk, sizeof(fk));
+        if (crc) {
+            nk_memzero(verify, sizeof(verify));
+            snprintf(err, errlen, "ech: client Finished failed");
+            goto fail;
+        }
+        uint8_t msg[36] = { 20, 0, 0, 32 };
+        memcpy(msg + 4, verify, 32);
+        nk_memzero(verify, sizeof(verify));
+        if (write_record(t, EPOCH_HS_C2S, 22, msg, sizeof(msg), err, errlen) != 0)
+            goto fail;
+    }
+
+    t->c_ap_ctx = nk_aead_ctx_new(t->aead, t->c_ap_key);
+    t->s_ap_ctx = nk_aead_ctx_new(t->aead, t->s_ap_key);
+    if (!t->c_ap_ctx || !t->s_ap_ctx) {
+        snprintf(err, errlen, "ech: aead context init failed");
+        goto fail;
+    }
+
+    free(t->transcript);
+    t->transcript = NULL;
+    t->transcript_len = t->transcript_cap = 0;
+
+    nk_memzero(t->client_priv, sizeof(t->client_priv));
+    nk_memzero(t->mlkem_dk, sizeof(t->mlkem_dk));
+    nk_memzero(t->hs_secret, sizeof(t->hs_secret));
+    nk_memzero(t->master, sizeof(t->master));
+    nk_memzero(t->c_hs_secret, sizeof(t->c_hs_secret));
+    nk_memzero(t->s_hs_secret, sizeof(t->s_hs_secret));
+    nk_memzero(t->c_hs_key, sizeof(t->c_hs_key));
+    nk_memzero(t->s_hs_key, sizeof(t->s_hs_key));
+    nk_memzero(t->c_hs_iv, sizeof(t->c_hs_iv));
+    nk_memzero(t->s_hs_iv, sizeof(t->s_hs_iv));
+    nk_memzero(outer_priv, sizeof(outer_priv));
+    nk_memzero(&hpke, sizeof(hpke));
+    t->hs_read_active = 0;
+    t->hs_write_active = 0;
+    t->ap_read_active = 1;
+    t->ap_write_active = 1;
+    t->c_ap_seq = t->s_ap_seq = 0;
+
+    free(hs_body);
+    free(cert_copy);
+    free(outer_tr);
+    free(ch_inner);
+    free(enc_inner);
+    free(ch_outer);
+    return t;
+
+fail:
+    nk_memzero(outer_priv, sizeof(outer_priv));
+    nk_memzero(&hpke, sizeof(hpke));
+    free(hs_body);
+    free(cert_copy);
+    free(outer_tr);
+    free(ch_inner);
+    free(enc_inner);
+    free(ch_outer);
+    nk_reality_close(t);
+    return NULL;
 }

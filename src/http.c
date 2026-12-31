@@ -29,24 +29,31 @@ static int open_stream(nk_hconn *c, const char *host, int port, const nk_tls_cfg
     c->body_left = -1;
     snprintf(c->host, sizeof(c->host), "%s", host);
 
-    int fd = nk_tcp_connect_http(host, port, 10000, err, errlen);
-    if (fd < 0)
-        return -1;
-    if (tls && tls->tcp_window_clamp > 0)
-        nk_set_tcp_window_clamp(fd, tls->tcp_window_clamp);
-    c->fd = fd;
-    /* Bound TLS / HTTP2 handshake against stalled middleboxes, then clear. */
-    struct timeval hs_tv = { 10, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
-    if (tls) {
-        c->tls = nk_tls_connect(fd, tls, err, errlen);
-        if (!c->tls) {
-            close(fd);
-            c->fd = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = nk_tcp_connect_http(host, port, 10000, err, errlen);
+        if (fd < 0)
             return -1;
+        if (tls && tls->tcp_window_clamp > 0)
+            nk_set_tcp_window_clamp(fd, tls->tcp_window_clamp);
+        c->fd = fd;
+        /* Bound TLS / HTTP2 handshake against stalled middleboxes, then clear. */
+        struct timeval hs_tv = { 10, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
+        if (tls) {
+            int ech_retry = 0;
+            c->tls = nk_tls_connect_ex(fd, tls, &ech_retry, err, errlen);
+            if (!c->tls) {
+                close(fd);
+                c->fd = -1;
+                if (ech_retry && attempt == 0)
+                    continue;
+                return -1;
+            }
         }
+        break;
     }
+    int fd = c->fd;
     if (h2 && nk_h2_init(c, err, errlen) < 0) {
         nk_hconn_close(c);
         return -1;

@@ -8,12 +8,18 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Internal REALITY stream hooks implemented in server_reality.c */
+/* Internal REALITY & ECH stream hooks */
 ssize_t nk_srv_reality_stream_read(nk_srv_stream *s, void *buf, size_t len);
 int nk_srv_reality_stream_write(nk_srv_stream *s, const void *buf, size_t len);
 int nk_srv_reality_stream_pending(const nk_srv_stream *s);
 size_t nk_srv_reality_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len);
 void nk_srv_reality_stream_free(nk_srv_stream *s);
+
+ssize_t nk_srv_ech_stream_read(nk_srv_stream *s, void *buf, size_t len);
+int nk_srv_ech_stream_write(nk_srv_stream *s, const void *buf, size_t len);
+int nk_srv_ech_stream_pending(const nk_srv_stream *s);
+size_t nk_srv_ech_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len);
+void nk_srv_ech_stream_free(nk_srv_stream *s);
 
 #if defined(NK_TLS_MBEDTLS)
 
@@ -626,6 +632,8 @@ ssize_t nk_srv_stream_read(nk_srv_stream *s, void *buf, size_t len)
     }
     if (s->kind == NK_SRV_STREAM_REALITY)
         return nk_srv_reality_stream_read(s, buf, len);
+    if (s->kind == NK_SRV_STREAM_ECH)
+        return nk_srv_ech_stream_read(s, buf, len);
     if (s->kind == NK_SRV_STREAM_TLS)
         return tls_stream_read(s, buf, len);
     for (;;) {
@@ -648,6 +656,8 @@ int nk_srv_stream_write_all(nk_srv_stream *s, const void *buf, size_t len)
     int rc;
     if (s->kind == NK_SRV_STREAM_REALITY)
         rc = nk_srv_reality_stream_write(s, buf, len);
+    else if (s->kind == NK_SRV_STREAM_ECH)
+        rc = nk_srv_ech_stream_write(s, buf, len);
     else
         rc = nk_write_all(s->fd, buf, len);
     pthread_mutex_unlock(&s->wlock);
@@ -662,6 +672,8 @@ int nk_srv_stream_pending(const nk_srv_stream *s)
         return 1;
     if (s->kind == NK_SRV_STREAM_REALITY)
         return nk_srv_reality_stream_pending(s);
+    if (s->kind == NK_SRV_STREAM_ECH)
+        return nk_srv_ech_stream_pending(s);
     if (s->kind == NK_SRV_STREAM_TLS)
         return tls_stream_pending(s);
     return 0;
@@ -673,6 +685,8 @@ size_t nk_srv_stream_drain_raw(nk_srv_stream *s, void *buf, size_t len)
         return 0;
     if (s->kind == NK_SRV_STREAM_REALITY)
         return nk_srv_reality_stream_drain_raw(s, buf, len);
+    if (s->kind == NK_SRV_STREAM_ECH)
+        return nk_srv_ech_stream_drain_raw(s, buf, len);
     return 0;
 }
 
@@ -688,6 +702,8 @@ void nk_srv_stream_close(nk_srv_stream *s)
         return;
     if (s->kind == NK_SRV_STREAM_REALITY)
         nk_srv_reality_stream_free(s);
+    else if (s->kind == NK_SRV_STREAM_ECH)
+        nk_srv_ech_stream_free(s);
     else if (s->kind == NK_SRV_STREAM_TLS)
         tls_stream_free(s);
     if (s->fd >= 0) {

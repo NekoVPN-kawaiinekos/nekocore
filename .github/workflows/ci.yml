@@ -59,6 +59,7 @@ jobs:
               make -j"$(nproc)" TLS=openssl QUIC=1 LTO=1 server build-lto/openssl-hy2/test_server
             ./build-lto/openssl-hy2/test_server
             python3 tests/server_integration.py build/openssl/nekocore build-lto/openssl-hy2/nekoserver
+            python3 tests/ech_integration.py build/openssl/nekocore build-lto/openssl-hy2/nekoserver
             test "$(nm build/openssl/nekocore | grep -c " nk_srv_" || true)" -eq 0
             test "$(nm build-lto/openssl-hy2/nekoserver | grep -c " nk_wg_" || true)" -eq 0
           '

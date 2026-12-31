@@ -5,7 +5,11 @@
 #include <limits.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -626,4 +630,139 @@ void nk_tls_lib_close(nk_tls_impl *t)
 const char *nk_tls_lib_backend(void)
 {
     return "openssl/" OPENSSL_VERSION_TEXT;
+}
+
+int nk_x509_verify_chain_and_sig(const uint8_t **certs, const size_t *cert_lens, size_t ncerts,
+                                 const char *sni, const char *ca_file, int verify,
+                                 uint16_t sig_alg, const uint8_t *msg, size_t msg_len,
+                                 const uint8_t *sig, size_t sig_len, char *err, size_t errlen)
+{
+    if (!certs || !cert_lens || ncerts == 0 || !msg || !sig) {
+        snprintf(err, errlen, "tls13: missing certificate or signature");
+        return -1;
+    }
+
+    int rc = -1;
+    X509 *leaf = NULL;
+    STACK_OF(X509) *untrusted = NULL;
+    X509_STORE *store = NULL;
+    X509_STORE_CTX *sctx = NULL;
+    EVP_PKEY *pkey = NULL;
+    EVP_MD_CTX *mctx = NULL;
+
+    const unsigned char *p = certs[0];
+    leaf = d2i_X509(NULL, &p, (long)cert_lens[0]);
+    if (!leaf) {
+        snprintf(err, errlen, "tls13: cannot parse leaf certificate");
+        goto done;
+    }
+
+    if (verify) {
+        store = X509_STORE_new();
+        if (!store) {
+            snprintf(err, errlen, "tls13: out of memory");
+            goto done;
+        }
+        if (ca_file && *ca_file) {
+            if (X509_STORE_load_locations(store, ca_file, NULL) != 1) {
+                snprintf(err, errlen, "tls13: cannot load CA file %s", ca_file);
+                goto done;
+            }
+        } else if (X509_STORE_set_default_paths(store) != 1) {
+            snprintf(err, errlen, "tls13: cannot load system CA store");
+            goto done;
+        }
+        untrusted = sk_X509_new_null();
+        if (!untrusted) {
+            snprintf(err, errlen, "tls13: out of memory");
+            goto done;
+        }
+        for (size_t i = 1; i < ncerts; i++) {
+            const unsigned char *cp = certs[i];
+            X509 *ic = d2i_X509(NULL, &cp, (long)cert_lens[i]);
+            if (!ic || !sk_X509_push(untrusted, ic)) {
+                X509_free(ic);
+                snprintf(err, errlen, "tls13: cannot parse intermediate certificate");
+                goto done;
+            }
+        }
+        sctx = X509_STORE_CTX_new();
+        if (!sctx || X509_STORE_CTX_init(sctx, store, leaf, untrusted) != 1) {
+            snprintf(err, errlen, "tls13: X509_STORE_CTX init failed");
+            goto done;
+        }
+        X509_STORE_CTX_set_purpose(sctx, X509_PURPOSE_SSL_SERVER);
+        if (sni && *sni) {
+            X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(sctx);
+            int hok = nk_ip_is_literal(sni)
+                          ? X509_VERIFY_PARAM_set1_ip_asc(param, sni)
+                          : X509_VERIFY_PARAM_set1_host(param, sni, strlen(sni));
+            if (hok != 1) {
+                snprintf(err, errlen, "tls13: cannot configure hostname check");
+                goto done;
+            }
+        }
+        if (X509_verify_cert(sctx) != 1) {
+            int verr = X509_STORE_CTX_get_error(sctx);
+            snprintf(err, errlen, "tls13: certificate verify failed (%s)",
+                     X509_verify_cert_error_string(verr));
+            goto done;
+        }
+    }
+
+    pkey = X509_get_pubkey(leaf);
+    if (!pkey) {
+        snprintf(err, errlen, "tls13: certificate has no public key");
+        goto done;
+    }
+    mctx = EVP_MD_CTX_new();
+    if (!mctx) {
+        snprintf(err, errlen, "tls13: out of memory");
+        goto done;
+    }
+
+    if (sig_alg == 0x0807) { /* ed25519 */
+        if (EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) != 1 ||
+            EVP_DigestVerify(mctx, sig, sig_len, msg, msg_len) != 1) {
+            snprintf(err, errlen, "tls13: Ed25519 CertificateVerify failed");
+            goto done;
+        }
+    } else if (sig_alg == 0x0403 || sig_alg == 0x0503) { /* ECDSA P-256 / P-384 */
+        const EVP_MD *md = sig_alg == 0x0403 ? EVP_sha256() : EVP_sha384();
+        int want_bits = sig_alg == 0x0403 ? 256 : 384;
+        if (EVP_PKEY_base_id(pkey) != EVP_PKEY_EC || EVP_PKEY_bits(pkey) != want_bits ||
+            EVP_DigestVerifyInit(mctx, NULL, md, NULL, pkey) != 1 ||
+            EVP_DigestVerify(mctx, sig, sig_len, msg, msg_len) != 1) {
+            snprintf(err, errlen, "tls13: ECDSA CertificateVerify failed (0x%04x)", sig_alg);
+            goto done;
+        }
+    } else if (sig_alg == 0x0804 || sig_alg == 0x0805 || sig_alg == 0x0806) { /* RSA-PSS */
+        const EVP_MD *md = sig_alg == 0x0804 ? EVP_sha256()
+                         : sig_alg == 0x0805 ? EVP_sha384()
+                                             : EVP_sha512();
+        EVP_PKEY_CTX *pctx = NULL;
+        if (EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA ||
+            EVP_DigestVerifyInit(mctx, &pctx, md, NULL, pkey) != 1 ||
+            EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) <= 0 ||
+            EVP_DigestVerify(mctx, sig, sig_len, msg, msg_len) != 1) {
+            snprintf(err, errlen, "tls13: RSA-PSS CertificateVerify failed (0x%04x)", sig_alg);
+            goto done;
+        }
+    } else {
+        snprintf(err, errlen, "tls13: unsupported CertificateVerify scheme 0x%04x", sig_alg);
+        goto done;
+    }
+
+    rc = 0;
+
+done:
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+    X509_STORE_CTX_free(sctx);
+    X509_STORE_free(store);
+    sk_X509_pop_free(untrusted, X509_free);
+    X509_free(leaf);
+    return rc;
 }

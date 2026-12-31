@@ -55,6 +55,7 @@ typedef struct {
     int smux_padding;        /* enable sing-mux v1 16-op padding layer */
     const char *tcp_cc;      /* TCP congestion control: "auto" (default), "bbr", "bbr2", "cubic", "reno", "default" */
     const char *quic_cc;     /* QUIC/HY2 congestion control: "bbr" (default), "cubic", "reno" */
+    const char *ech;         /* optional ECH override: base64/PEM config, "auto", or "domain[+https://...]" */
     int test_only;           /* validate config & geofiles without opening sockets or spawning threads */
 } nk_run_opts;
 

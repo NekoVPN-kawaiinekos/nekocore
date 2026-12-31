@@ -142,6 +142,79 @@ static int parse_finalmask_tcp(nk_outbound *ob, const nk_json *fm);
 static void parse_tls_frag_fields(nk_tcp_frag_spec *f, const nk_json *obj);
 static int vless_security(const char *sec);
 
+static void parse_tls_ech(nk_outbound *ob, nk_arena *a, const nk_json *ts)
+{
+    if (!ts || ts->type != NK_JSON_OBJECT)
+        return;
+    const char *ecl = jstr(ts, "echConfigList");
+    if (ecl && *ecl) {
+        ob->ech_config = nk_arena_strdup(a, ecl);
+        return;
+    }
+    const nk_json *ech = nk_json_get(ts, "ech");
+    if (ech && ech->type == NK_JSON_OBJECT && nk_json_bool(nk_json_get(ech, "enabled"), 1)) {
+        const nk_json *cj = nk_json_get(ech, "config");
+        const char *cp = jstr(ech, "config_path");
+        const char *qsn = jstr(ech, "query_server_name");
+        if (cj && cj->type == NK_JSON_STRING) {
+            const char *s = jstr(ech, "config");
+            if (s && *s) {
+                ob->ech_config = nk_arena_strdup(a, s);
+                return;
+            }
+        } else if (cj && cj->type == NK_JSON_ARRAY && cj->u.array.count > 0) {
+            size_t tot = 0;
+            for (size_t i = 0; i < cj->u.array.count; i++) {
+                size_t l = 0;
+                if (nk_json_string(nk_json_at(cj, i), &l))
+                    tot += l + 1;
+            }
+            char *joined = (char *)nk_arena_alloc(a, tot + 1);
+            if (joined) {
+                size_t o = 0;
+                for (size_t i = 0; i < cj->u.array.count; i++) {
+                    size_t l = 0;
+                    const char *s = nk_json_string(nk_json_at(cj, i), &l);
+                    if (s) {
+                        memcpy(joined + o, s, l);
+                        o += l;
+                        joined[o++] = '\n';
+                    }
+                }
+                joined[o] = '\0';
+                ob->ech_config = joined;
+                return;
+            }
+        } else if (cp && *cp) {
+            FILE *cf = fopen(cp, "rb");
+            if (cf) {
+                fseek(cf, 0, SEEK_END);
+                long sz = ftell(cf);
+                rewind(cf);
+                if (sz > 0 && sz <= 65536) {
+                    char *buf = (char *)nk_arena_alloc(a, (size_t)sz + 1);
+                    if (buf) {
+                        size_t got = fread(buf, 1, (size_t)sz, cf);
+                        buf[got] = '\0';
+                        ob->ech_config = buf;
+                    }
+                }
+                fclose(cf);
+                if (ob->ech_config)
+                    return;
+            }
+        }
+        if (qsn && *qsn && !nk_has_ctl_or_space(qsn))
+            ob->ech_config = nk_arena_strdup(a, qsn);
+        else
+            ob->ech_config = nk_arena_strdup(a, "auto");
+        return;
+    }
+    const char *fq = jstr(ts, "echForceQuery");
+    if (fq && (!strcasecmp(fq, "full") || !strcasecmp(fq, "half")))
+        ob->ech_config = nk_arena_strdup(a, "auto");
+}
+
 static int parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json *ds, nk_error *err)
 {
     if (ds->type != NK_JSON_OBJECT)
@@ -179,6 +252,7 @@ static int parse_download_settings(nk_outbound *ob, nk_arena *a, const nk_json *
         if (mv && (!strcmp(mv, "1.2") || !strcasecmp(mv, "TLS1.2") || !strcasecmp(mv, "TLSv1.2")))
             dl->tls_max12 = 1;
         dl->fingerprint = jstr_dup(a, ts, "fingerprint");
+        parse_tls_ech(dl, a, ts);
     }
     const nk_json *rs = nk_json_get(ds, "realitySettings");
     if (rs && rs->type == NK_JSON_OBJECT) {
@@ -1396,6 +1470,7 @@ static int parse_vless_json(nk_outbound *ob, nk_arena *a, const nk_json *o, nk_e
         if (mv && (!strcmp(mv, "1.2") || !strcasecmp(mv, "TLS1.2") || !strcasecmp(mv, "TLSv1.2")))
             ob->tls_max12 = 1;
         ob->fingerprint = jstr_dup(a, ts, "fingerprint");
+        parse_tls_ech(ob, a, ts);
     }
     const nk_json *rs = nk_json_get(ss, "realitySettings");
     if (rs) {
@@ -1821,6 +1896,7 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
     ob->sni = query_get(a, u.query, "sni");
     ob->alpn = query_get(a, u.query, "alpn");
     ob->fingerprint = query_get(a, u.query, "fp");
+    ob->ech_config = query_get(a, u.query, "ech");
     ob->xp_host = query_get(a, u.query, "host");
     ob->xp_path = query_get(a, u.query, "path");
     ob->xp_mode = query_get(a, u.query, "mode");

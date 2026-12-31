@@ -4,9 +4,13 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <mbedtls/ecp.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
+#include <mbedtls/md.h>
 #include <mbedtls/net_sockets.h>
+#include <mbedtls/oid.h>
+#include <mbedtls/pk.h>
 #if (defined(__ANDROID__) && __ANDROID_API__ < 21) || defined(NK_ANDROID_MUSL)
 #include <mbedtls/platform.h>
 #endif
@@ -741,4 +745,118 @@ void nk_tls_lib_close(nk_tls_impl *t)
 const char *nk_tls_lib_backend(void)
 {
     return "mbedtls/" MBEDTLS_VERSION_STRING;
+}
+
+int nk_x509_verify_chain_and_sig(const uint8_t **certs, const size_t *cert_lens, size_t ncerts,
+                                 const char *sni, const char *ca_file, int verify,
+                                 uint16_t sig_alg, const uint8_t *msg, size_t msg_len,
+                                 const uint8_t *sig, size_t sig_len, char *err, size_t errlen)
+{
+    if (!certs || !cert_lens || ncerts == 0 || !msg || !sig) {
+        snprintf(err, errlen, "tls13: missing certificate or signature");
+        return -1;
+    }
+
+    int rc = -1;
+    mbedtls_x509_crt chain;
+    mbedtls_x509_crt custom;
+    mbedtls_x509_crt_init(&chain);
+    mbedtls_x509_crt_init(&custom);
+
+    for (size_t i = 0; i < ncerts; i++) {
+        if (mbedtls_x509_crt_parse_der(&chain, certs[i], cert_lens[i]) != 0) {
+            snprintf(err, errlen, "tls13: cannot parse certificate #%zu", i);
+            goto done;
+        }
+    }
+
+    if (verify) {
+        mbedtls_x509_crt *roots = NULL;
+        if (ca_file && *ca_file) {
+            if (mbedtls_x509_crt_parse_file(&custom, ca_file) < 0 || !custom.raw.p) {
+                snprintf(err, errlen, "tls13: cannot load CA file %s", ca_file);
+                goto done;
+            }
+            roots = &custom;
+        } else {
+            roots = nk_mbed_system_ca();
+            if (!roots) {
+                snprintf(err, errlen, "tls13: no system CA bundle found");
+                goto done;
+            }
+        }
+        uint32_t flags = 0;
+        const char *cn = (sni && *sni) ? sni : NULL;
+        if (mbedtls_x509_crt_check_key_usage(&chain, MBEDTLS_X509_KU_DIGITAL_SIGNATURE) != 0 ||
+            mbedtls_x509_crt_check_extended_key_usage(&chain, MBEDTLS_OID_SERVER_AUTH,
+                                                      MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH)) != 0 ||
+            mbedtls_x509_crt_verify(&chain, roots, NULL, cn, &flags, NULL, NULL) != 0) {
+            snprintf(err, errlen, "tls13: certificate verify failed (flags 0x%x)", (unsigned)flags);
+            goto done;
+        }
+    }
+
+    mbedtls_md_type_t md_type = MBEDTLS_MD_NONE;
+    int is_ecdsa = 0;
+    int is_pss = 0;
+    mbedtls_ecp_group_id want_grp = MBEDTLS_ECP_DP_NONE;
+    if (sig_alg == 0x0403) {
+        md_type = MBEDTLS_MD_SHA256;
+        is_ecdsa = 1;
+        want_grp = MBEDTLS_ECP_DP_SECP256R1;
+    } else if (sig_alg == 0x0503) {
+        md_type = MBEDTLS_MD_SHA384;
+        is_ecdsa = 1;
+        want_grp = MBEDTLS_ECP_DP_SECP384R1;
+    } else if (sig_alg == 0x0804) {
+        md_type = MBEDTLS_MD_SHA256;
+        is_pss = 1;
+    } else if (sig_alg == 0x0805) {
+        md_type = MBEDTLS_MD_SHA384;
+        is_pss = 1;
+    } else if (sig_alg == 0x0806) {
+        md_type = MBEDTLS_MD_SHA512;
+        is_pss = 1;
+    } else {
+        snprintf(err, errlen, "tls13: unsupported CertificateVerify scheme 0x%04x", sig_alg);
+        goto done;
+    }
+
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(md_type);
+    unsigned char hash[MBEDTLS_MD_MAX_SIZE];
+    if (!info || mbedtls_md(info, msg, msg_len, hash) != 0) {
+        snprintf(err, errlen, "tls13: CertificateVerify hash failed");
+        goto done;
+    }
+    size_t hlen = mbedtls_md_get_size(info);
+
+    if (is_ecdsa) {
+        if (!mbedtls_pk_can_do(&chain.pk, MBEDTLS_PK_ECDSA)) {
+            snprintf(err, errlen, "tls13: leaf cert key is not ECDSA");
+            goto done;
+        }
+        mbedtls_ecp_group grp;
+        mbedtls_ecp_group_init(&grp);
+        int grc = mbedtls_ecp_export(mbedtls_pk_ec(chain.pk), &grp, NULL, NULL);
+        int match = (grc == 0 && grp.id == want_grp);
+        mbedtls_ecp_group_free(&grp);
+        if (!match || mbedtls_pk_verify(&chain.pk, md_type, hash, hlen, sig, sig_len) != 0) {
+            snprintf(err, errlen, "tls13: ECDSA CertificateVerify failed (0x%04x)", sig_alg);
+            goto done;
+        }
+    } else if (is_pss) {
+        mbedtls_pk_rsassa_pss_options opts = { md_type, (int)hlen };
+        if (mbedtls_pk_verify_ext(MBEDTLS_PK_RSASSA_PSS, &opts, &chain.pk, md_type,
+                                  hash, hlen, sig, sig_len) != 0) {
+            snprintf(err, errlen, "tls13: RSA-PSS CertificateVerify failed (0x%04x)", sig_alg);
+            goto done;
+        }
+    }
+
+    rc = 0;
+
+done:
+    mbedtls_x509_crt_free(&custom);
+    mbedtls_x509_crt_free(&chain);
+    return rc;
 }

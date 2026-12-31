@@ -50,6 +50,7 @@ struct nk_runtime {
     int max_conns;
     int http1;
     int no_pq;
+    const char *ech_override;
     int tcp_window_clamp;
     nk_tcp_frag_spec frag_override;
     nk_tcp_frag_spec direct_frag;
@@ -179,6 +180,10 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     p->tls.verify = !(rt->insecure || ob->allow_insecure);
     p->tls.max_tls12 = ob->tls_max12;
     p->tls.no_pq = rt->no_pq || ob->no_pq;
+    p->tls.ech_config = (ob->security == NK_SEC_TLS)
+                            ? (rt->ech_override && *rt->ech_override ? rt->ech_override
+                                                                     : ob->ech_config)
+                            : NULL;
     p->tls.tcp_window_clamp = rt->tcp_window_clamp > 0 ? rt->tcp_window_clamp : ob->tcp_window_clamp;
     p->tls.ca_file = rt->ca_file;
     return 0;
@@ -1159,6 +1164,7 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
     rt->max_conns = opts->max_conns > 0 ? opts->max_conns : NK_DEFAULT_MAX_CONNS;
     rt->http1 = opts->http1;
     rt->no_pq = opts->no_pq;
+    rt->ech_override = opts->ech;
     rt->tcp_window_clamp = opts->tcp_window_clamp;
     rt->direct_frag = p->direct_frag;
     if (opts->tls_fragment || opts->tls_record_fragment) {

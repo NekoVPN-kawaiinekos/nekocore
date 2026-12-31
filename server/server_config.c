@@ -499,6 +499,64 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
             return -1;
         }
         inb->alpn = srv_join_alpn(a, nk_json_get(ts, "alpn"));
+        {
+            const char *ek = jstr(ts, "echServerKeys");
+            if (ek && *ek) {
+                inb->ech_keys = nk_arena_strdup(a, ek);
+            } else {
+                const nk_json *ech = nk_json_get(ts, "ech");
+                if (ech && ech->type == NK_JSON_OBJECT &&
+                    nk_json_bool(nk_json_get(ech, "enabled"), 1)) {
+                    const nk_json *kj = nk_json_get(ech, "key");
+                    const char *kp = jstr(ech, "key_path");
+                    if (kj && kj->type == NK_JSON_STRING) {
+                        inb->ech_keys = jstr_dup(a, ech, "key");
+                    } else if (kj && kj->type == NK_JSON_ARRAY && kj->u.array.count > 0) {
+                        size_t tot = 0;
+                        for (size_t i = 0; i < kj->u.array.count; i++) {
+                            size_t l = 0;
+                            if (nk_json_string(nk_json_at(kj, i), &l))
+                                tot += l + 1;
+                        }
+                        char *joined = (char *)nk_arena_alloc(a, tot + 1);
+                        if (joined) {
+                            size_t o = 0;
+                            for (size_t i = 0; i < kj->u.array.count; i++) {
+                                size_t l = 0;
+                                const char *s = nk_json_string(nk_json_at(kj, i), &l);
+                                if (s) {
+                                    memcpy(joined + o, s, l);
+                                    o += l;
+                                    joined[o++] = '\n';
+                                }
+                            }
+                            joined[o] = '\0';
+                            inb->ech_keys = joined;
+                        }
+                    } else if (kp && *kp) {
+                        FILE *kf = fopen(kp, "rb");
+                        if (!kf) {
+                            nk_err_set(err, "inbound '%s': cannot open ech key_path '%s'",
+                                       inb->tag, kp);
+                            nk_srv_inbound_free_clients(inb);
+                            return -1;
+                        }
+                        fseek(kf, 0, SEEK_END);
+                        long ksz = ftell(kf);
+                        rewind(kf);
+                        if (ksz > 0 && ksz <= 65536) {
+                            char *kbuf = (char *)nk_arena_alloc(a, (size_t)ksz + 1);
+                            if (kbuf) {
+                                size_t got = fread(kbuf, 1, (size_t)ksz, kf);
+                                kbuf[got] = '\0';
+                                inb->ech_keys = kbuf;
+                            }
+                        }
+                        fclose(kf);
+                    }
+                }
+            }
+        }
         if (inb->network == NK_NET_XHTTP) {
             const nk_json *fm = nk_json_get(ss, "finalmask");
             if (parse_srv_finalmask_udp(inb, a, fm) != 0) {
@@ -717,6 +775,9 @@ static int parse_vless_outbound(nk_arena *a, const nk_json *jo, nk_srv_outbound 
         const char *mv = jstr(ts, "maxVersion");
         if (mv && (!strcmp(mv, "1.2") || !strcasecmp(mv, "TLS1.2") || !strcasecmp(mv, "TLSv1.2")))
             v->tls_max12 = 1;
+        const char *ech = jstr(ts, "echConfigList");
+        if (ech && *ech)
+            v->ech_config = nk_arena_strdup(a, ech);
     }
     const nk_json *rs = nk_json_get(ss, "realitySettings");
     if (rs && rs->type == NK_JSON_OBJECT) {
@@ -1284,6 +1345,7 @@ void nk_srv_config_free(nk_srv_cfg *cfg)
     nk_srv_chain_stop_probes(cfg);
     for (size_t i = 0; i < cfg->ninbounds; i++) {
         nk_srv_tls_ctx_free(cfg->inbounds[i].tls_ctx);
+        nk_srv_ech_ctx_free(cfg->inbounds[i].ech_ctx);
         nk_srv_reality_ctx_free(cfg->inbounds[i].reality_ctx);
         nk_srv_xhttp_hub_free(cfg->inbounds[i].xhttp_hub);
         nk_srv_hy2_ctx_free(cfg->inbounds[i].hy2_ctx);

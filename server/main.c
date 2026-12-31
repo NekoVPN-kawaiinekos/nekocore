@@ -199,7 +199,9 @@ static void *conn_worker(void *arg)
             return NULL;
         }
     } else if (inb->security == NK_SEC_TLS) {
-        s = nk_srv_tls_accept(inb->tls_ctx, fd, cfg->handshake_timeout_ms, err, sizeof(err));
+        s = inb->ech_ctx
+                ? nk_srv_ech_accept(inb->ech_ctx, fd, cfg->handshake_timeout_ms, err, sizeof(err))
+                : nk_srv_tls_accept(inb->tls_ctx, fd, cfg->handshake_timeout_ms, err, sizeof(err));
         if (!s) {
             NK_LOGD("[%s] %s", inb->tag, err);
             __atomic_sub_fetch(active, 1, __ATOMIC_RELEASE);
@@ -431,11 +433,20 @@ int main(int argc, char **argv)
             }
         } else if (inb->security == NK_SEC_TLS) {
             if (!inb_is_h3_only(inb)) {
-                inb->tls_ctx = nk_srv_tls_ctx_new(inb, ierr, sizeof(ierr));
-                if (!inb->tls_ctx) {
-                    fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
-                    nk_srv_config_free(cfg);
-                    return 1;
+                if (inb->ech_keys && *inb->ech_keys) {
+                    inb->ech_ctx = nk_srv_ech_ctx_new(inb, ierr, sizeof(ierr));
+                    if (!inb->ech_ctx) {
+                        fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
+                        nk_srv_config_free(cfg);
+                        return 1;
+                    }
+                } else {
+                    inb->tls_ctx = nk_srv_tls_ctx_new(inb, ierr, sizeof(ierr));
+                    if (!inb->tls_ctx) {
+                        fprintf(stderr, "nekoserver: [%s] %s\n", inb->tag, ierr);
+                        nk_srv_config_free(cfg);
+                        return 1;
+                    }
                 }
             }
             if (inb_has_h3(inb)) {

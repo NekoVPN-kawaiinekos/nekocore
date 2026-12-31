@@ -42,11 +42,12 @@ static void usage(FILE *out)
             "                [--insecure] [--ca <pem>] [--asset-dir <dir>] [--max-conns N]\n"
             "                [--http1] [--tls-fragment] [--tls-record-fragment] [--no-pq]\n"
             "                [--tcp-window-clamp N] [--tcp-cc <algo>] [--quic-cc <algo>]\n"
-            "                [--smux] [--smux-padding] [--gid N]\n"
+            "                [--ech <b64|auto|domain[+https://...]>] [--smux] [--smux-padding] [--gid N]\n"
             "                [--tun <ifname>] [--mtu N] [--mark N] [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
             "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
             "  nekocore list -c <config>\n"
+            "  nekocore ech-keygen [public-name]  (generate ECHConfigList and ECHServerKeys)\n"
             "  nekocore sub  <url> [-o <file>] [-A <user-agent>] [--insecure] [--ca <pem>]\n"
             "  nekocore sub  --android -A <user-agent> --ca <pem> [--connect <ip>] (request on stdin)\n"
             "  nekocore api  --android (request on stdin)\n"
@@ -55,6 +56,21 @@ static void usage(FILE *out)
             "The config may be an Xray JSON subscription/profile dump or a\n"
             "base64 subscription with supported share links.\n",
             NK_VERSION);
+}
+
+static int cmd_ech_keygen(int argc, char **argv)
+{
+    const char *public_name = (argc >= 1 && argv[0][0]) ? argv[0] : "cloudflare-ech.com";
+    char cfg_b64[1024], keys_b64[1024];
+    if (nk_ech_keygen(public_name, 0, cfg_b64, sizeof(cfg_b64),
+                      keys_b64, sizeof(keys_b64)) != 0) {
+        fprintf(stderr, "nekocore: ech-keygen failed (invalid public name '%s'?)\n", public_name);
+        return 1;
+    }
+    printf("publicName:    %s\n", public_name);
+    printf("echConfigList: %s\n", cfg_b64);
+    printf("echServerKeys: %s\n", keys_b64);
+    return 0;
 }
 
 static int cmd_version(void)
@@ -321,6 +337,7 @@ static int cmd_run(int argc, char **argv)
     int tcp_window_clamp = 0;
     const char *tcp_cc = NULL;
     const char *quic_cc = NULL;
+    const char *ech = NULL;
     int smux = 0;
     int smux_padding = 0;
     int test_only = 0;
@@ -391,6 +408,8 @@ static int cmd_run(int argc, char **argv)
                 return 1;
             }
         }
+        else if (!strcmp(argv[i], "--ech") && i + 1 < argc)
+            ech = argv[++i];
         else if (!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test"))
             test_only = 1;
         else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
@@ -480,6 +499,7 @@ static int cmd_run(int argc, char **argv)
     opts.tcp_window_clamp = tcp_window_clamp;
     opts.tcp_cc = tcp_cc;
     opts.quic_cc = quic_cc;
+    opts.ech = ech;
     opts.smux = smux;
     opts.smux_padding = smux_padding;
     opts.gid = gid;
@@ -709,6 +729,8 @@ int main(int argc, char **argv)
         }
         return cmd_list(config);
     }
+    if (!strcmp(cmd, "ech-keygen"))
+        return cmd_ech_keygen(argc - 2, argv + 2);
     if (!strcmp(cmd, "version") || !strcmp(cmd, "--version") || !strcmp(cmd, "-V"))
         return cmd_version();
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) {

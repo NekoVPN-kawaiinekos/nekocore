@@ -1047,31 +1047,37 @@ static h2mux_conn *dial_conn(nk_h2mux *m, char *err, size_t errlen)
         if (m->dial_fn(m->dial_ctx, &fd, &tls, err, errlen) != 0)
             return NULL;
     } else {
-        fd = nk_tcp_connect_http(m->ob->addr, m->ob->port, 10000, err, errlen);
-        if (fd < 0)
-            return NULL;
-        nk_set_tcp_notsent_lowat(fd, 65536);
-        if (m->tls.tcp_window_clamp > 0)
-            nk_set_tcp_window_clamp(fd, m->tls.tcp_window_clamp);
-        struct timeval hs_tv = { 10, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
-        pthread_mutex_lock(&m->lock);
-        if (m->stopped) {
-            pthread_mutex_unlock(&m->lock);
-            close(fd);
-            snprintf(err, errlen, "h2mux: stopped");
-            return NULL;
-        }
-        m->dial_fd = fd;
-        pthread_mutex_unlock(&m->lock);
-        tls = nk_tls_connect(fd, &m->tls, err, errlen);
-        if (!tls) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            fd = nk_tcp_connect_http(m->ob->addr, m->ob->port, 10000, err, errlen);
+            if (fd < 0)
+                return NULL;
+            nk_set_tcp_notsent_lowat(fd, 65536);
+            if (m->tls.tcp_window_clamp > 0)
+                nk_set_tcp_window_clamp(fd, m->tls.tcp_window_clamp);
+            struct timeval hs_tv = { 10, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
             pthread_mutex_lock(&m->lock);
-            m->dial_fd = -1;
+            if (m->stopped) {
+                pthread_mutex_unlock(&m->lock);
+                close(fd);
+                snprintf(err, errlen, "h2mux: stopped");
+                return NULL;
+            }
+            m->dial_fd = fd;
             pthread_mutex_unlock(&m->lock);
-            close(fd);
-            return NULL;
+            int ech_retry = 0;
+            tls = nk_tls_connect_ex(fd, &m->tls, &ech_retry, err, errlen);
+            if (!tls) {
+                pthread_mutex_lock(&m->lock);
+                m->dial_fd = -1;
+                pthread_mutex_unlock(&m->lock);
+                close(fd);
+                if (ech_retry && attempt == 0)
+                    continue;
+                return NULL;
+            }
+            break;
         }
     }
 
