@@ -630,7 +630,7 @@ static int cmd_probe(int argc, char **argv)
     nk_run_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.profile = -1;
-    opts.max_conns = NK_DEFAULT_MAX_CONNS;
+    opts.max_conns = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--tls-fragment"))
             opts.tls_fragment = 1;
