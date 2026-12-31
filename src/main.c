@@ -614,14 +614,31 @@ static int probe_https_self(nk_runtime *rt)
     return ok ? 0 : 1;
 }
 
-static int cmd_probe(const char *arg)
+static int cmd_probe(int argc, char **argv)
 {
+    if (argc < 1)
+        return 1;
+    const char *arg = argv[0];
     int self_https = !strcmp(arg, "--https");
     long port = 0;
     if (!self_https) {
         char *end;
         port = strtol(arg, &end, 10);
         if (*end || port < 1 || port > 65535)
+            return 1;
+    }
+    nk_run_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.profile = -1;
+    opts.max_conns = NK_DEFAULT_MAX_CONNS;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--tls-fragment"))
+            opts.tls_fragment = 1;
+        else if (!strcmp(argv[i], "--tls-record-fragment"))
+            opts.tls_record_fragment = 1;
+        else if (!strcmp(argv[i], "--ech") && i + 1 < argc)
+            opts.ech = argv[++i];
+        else
             return 1;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -649,7 +666,7 @@ static int cmd_probe(const char *arg)
     free(data);
     if (!cfg)
         return 1;
-    nk_runtime *rt = nk_runtime_new(cfg, NULL, &err);
+    nk_runtime *rt = nk_runtime_new(cfg, &opts, &err);
     int rc = 1;
     if (rt) {
         if (self_https) {
@@ -712,8 +729,8 @@ int main(int argc, char **argv)
 #endif
     if (!strcmp(cmd, "run"))
         return cmd_run(argc - 2, argv + 2);
-    if (!strcmp(cmd, "probe") && argc == 3)
-        return cmd_probe(argv[2]);
+    if (!strcmp(cmd, "probe") && argc >= 3)
+        return cmd_probe(argc - 2, argv + 2);
     if (!strcmp(cmd, "sub"))
         return cmd_sub(argc - 2, argv + 2);
     if (!strcmp(cmd, "api"))
