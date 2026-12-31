@@ -86,7 +86,7 @@ all: $(BIN)
 
 # Keep debug and sanitizer choices intact. Only promote size-optimized builds.
 ifneq ($(filter -Os -Oz,$(CFLAGS)),)
-HOT_SRC := src/crypto.c src/x25519.c src/tls13.c src/ech.c src/dnstt_noise.c src/finalmask.c src/wg.c \
+HOT_SRC := src/crypto.c src/x25519.c src/tls13.c src/ech.c src/anytls.c src/dnstt_noise.c src/finalmask.c src/wg.c \
            src/vless_enc.c server/server_reality.c server/server_ech.c server/server_hy2.c \
            third_party/lwip/src/core/inet_chksum.c
 $(HOT_SRC:%.c=$(OUT)/%.o): private override CFLAGS += -O3
@@ -146,7 +146,7 @@ install: $(BIN)
 # no client lwIP/TUN/SOCKS/HY2/DNSTT/runtime.
 COMMON_SRC := src/arena.c src/log.c src/util.c src/json.c src/net.c src/crypto.c \
               src/x25519.c src/mlkem.c src/inflate.c src/geo.c third_party/mlkem/mlkem_native.c \
-              src/tls.c $(TLS_SRC) src/ech.c src/http.c src/h2.c src/h2mux.c src/smux.c src/xhttp.c \
+              src/tls.c $(TLS_SRC) src/ech.c src/anytls.c src/http.c src/h2.c src/h2mux.c src/smux.c src/xhttp.c \
               src/ws.c src/grpc.c src/vless.c src/vless_enc.c src/vision.c src/finalmask.c \
               src/hy2_brutal.c src/h3mux.c $(if $(filter mbedtls,$(TLS)),src/hy2_tls.c)
 COMMON_OBJ := $(patsubst %.c,$(OUT)/%.o,$(COMMON_SRC))
@@ -176,6 +176,8 @@ server-test: $(BIN) $(SERVER_BIN) $(SERVER_TEST_BIN)
 	python3 tests/server_integration.py $(BIN) $(SERVER_BIN)
 	@echo "== tests/ech_integration.py"
 	python3 tests/ech_integration.py $(BIN) $(SERVER_BIN)
+	@echo "== tests/anytls_integration.py"
+	python3 tests/anytls_integration.py $(BIN) $(SERVER_BIN)
 ifeq ($(QUIC),1)
 	@echo "== tests/hy2_integration.py"
 	python3 tests/hy2_integration.py $(BIN) $(SERVER_BIN)

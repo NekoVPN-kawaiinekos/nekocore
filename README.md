@@ -6,12 +6,12 @@ Built for places where Go and Rust cores struggle to fit: 128 MB routers, old An
 
 ## Features
 
-- **Protocols:** VLESS (TCP + UDP, VLESS Encryption `mlkem768x25519plus`, `xtls-rprx-vision`, `sing-mux`/`smux` v2 + padding), Hysteria 2 (`QUIC=1`, 0-RTT resumption, Brutal CC + pacing, BBR/Cubic/Reno, Salamander obfs, port hopping `mport`), WireGuard / AmneziaWG, DNSTT / NoizDNS (UDP DNS TXT or DoH)
+- **Protocols:** VLESS (TCP + UDP, VLESS Encryption `mlkem768x25519plus`, `xtls-rprx-vision`, `sing-mux`/`smux` v2 + padding), AnyTLS v2 (TLS/ECH/REALITY, dynamic padding scheme, multiplexed TCP + UoT v2 UDP), Hysteria 2 (`QUIC=1`, 0-RTT resumption, Brutal CC + pacing, BBR/Cubic/Reno, Salamander obfs, port hopping `mport`), WireGuard / AmneziaWG, DNSTT / NoizDNS (UDP DNS TXT or DoH)
 - **Transports & masking:** Raw TCP, XHTTP (`packet-up`, `stream-up`, `stream-one` with HTTP/2 and HTTP/3/QUIC 0-RTT mux), WebSocket, HTTPUpgrade, gRPC, `finalmask` (UDP mask chains + TCP/TLS `fragment`), automatic Linux TCP BBR (`bbr2` → `bbr`) and `TCP_NOTSENT_LOWAT`
 - **TLS:** OpenSSL or mbedTLS, plus built-in TLS 1.3 REALITY and RFC 9849 ECH (Encrypted Client Hello with HPKE X25519, DNS HTTPS RR / DoH fetching, `retry_configs` recovery, and `X25519MLKEM768`; runtime AES-NI/AESCE detection, ChaCha20-Poly1305 friendly)
 - **Inbounds:** SOCKS5 (TCP + UDP), HTTP proxy, transparent TCP (`TPROXY` / `REDIRECT`), DNS forwarder, and dual-stack `TUN` (lwIP)
 - **Routing & geofiles:** `proxy` / `direct` / `block` rules with TLS SNI & HTTP `Host` sniffing; reads Xray (`geosite.dat`, `geoip.dat`) and sing-box (`.srs` v1–v5, `.json`, `geosite.db`, `geoip.db`)
-- **Subscriptions:** Xray JSON (single profile or array) and base64 `vless://`, `hy2://`, `wireguard://`/`amneziawg://`, `dnstt://`, `noizdns://` share links
+- **Subscriptions:** Xray JSON (single profile or array) and base64 `vless://`, `anytls://`, `hy2://`, `wireguard://`/`amneziawg://`, `dnstt://`, `noizdns://` share links
 
 See [Performance tuning and measurements](PERFORMANCE.md) for build options, runtime switches and reproducible loopback tests.
 
@@ -85,7 +85,7 @@ settings unless it supplies its own. Set `sockopt.tls_fragment` to `"segment"` o
 
 An opt-in, standalone VLESS and Hysteria 2 server lives under `server/` for low-RAM VPS nodes (~1–9 MiB RSS depending on active inbounds, ~940 KB Alpine/musl LTO binary with QUIC). It is never compiled into `nekocore` or `libnekocore.a`, and skips client-only pieces (lwIP, TUN, SOCKS5, WireGuard, DNSTT).
 
-Supports REALITY (`X25519MLKEM768` + fallback), TLS 1.3 ECH (`echServerKeys` / `tls.ech.key` + `retry_configs`), VLESS Encryption (`mlkem768x25519plus` + `0-RTT` ticket cache), standard TLS, plaintext, XTLS-Vision, full multi-target XUDP (Cone NAT across all transports), `sing-mux` (`smux` v2), XHTTP (HTTP/1.1, HTTP/2, and `QUIC=1` HTTP/3 w/ 0-RTT incl. dual-stack `["h3","h2"]`), WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, 0-RTT session tickets, Brutal CC + pacing, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
+Supports REALITY (`X25519MLKEM768` + fallback), TLS 1.3 ECH (`echServerKeys` / `tls.ech.key` + `retry_configs`), AnyTLS v2 (`padding_scheme`, multiplexed TCP + UoT v2 UDP), VLESS Encryption (`mlkem768x25519plus` + `0-RTT` ticket cache), standard TLS, plaintext, XTLS-Vision, full multi-target XUDP (Cone NAT across all transports), `sing-mux` (`smux` v2), XHTTP (HTTP/1.1, HTTP/2, and `QUIC=1` HTTP/3 w/ 0-RTT incl. dual-stack `["h3","h2"]`), WS/HTTPUpgrade/gRPC/raw TCP, Hysteria 2 (`QUIC=1`, 0-RTT session tickets, Brutal CC + pacing, Salamander/UDP `finalmask`, UDP GSO/GRO, BBR/Cubic/Reno), chained VLESS outbounds with `leastPing` balancers, automatic TCP BBR + `TCP_NOTSENT_LOWAT`, and a Unix-domain control API (`--api-socket`).
 
 ```sh
 make server                                # OpenSSL VLESS server

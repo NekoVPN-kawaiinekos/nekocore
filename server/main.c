@@ -216,7 +216,10 @@ static void *conn_worker(void *arg)
     }
 
     snprintf(s->client_ip, sizeof(s->client_ip), "%s", cip);
-    nk_srv_handle_stream(cfg, inb, s, &g_stop);
+    if (inb->protocol == NK_SRV_PROTO_ANYTLS)
+        nk_srv_anytls_serve(cfg, inb, s, &g_stop);
+    else
+        nk_srv_handle_stream(cfg, inb, s, &g_stop);
     nk_srv_stream_close(s);
     __atomic_sub_fetch(active, 1, __ATOMIC_RELEASE);
     return NULL;

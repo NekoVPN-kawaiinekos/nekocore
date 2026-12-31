@@ -38,6 +38,7 @@ struct nk_runtime {
     nk_hy2 *hy2;
     nk_h2mux *h2mux;
     nk_smux_pool *smux;
+    nk_anytls_pool *anytls;
     nk_dnstt *dnstt;
     nk_wg *wg;
     nk_venc_client *venc;
@@ -112,6 +113,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
     p->tls.hy2 = rt->hy2;
     p->tls.h2mux = rt->h2mux;
     p->tls.smux = rt->smux;
+    p->tls.anytls = rt->anytls;
     p->tls.dnstt = rt->dnstt;
     p->tls.wg = rt->wg;
     p->tls.venc = rt->venc;
@@ -151,7 +153,7 @@ static int tls_plan_make(nk_runtime *rt, tls_plan *p, char *err, size_t errlen)
         p->tls.reality_shortid = p->sid;
         p->tls.reality_shortid_len = p->sid_len;
     }
-    if (ob->network == NK_NET_TCP) {
+    if (ob->network == NK_NET_TCP || ob->network == NK_NET_ANYTLS) {
         p->tls.alpn = ob->alpn;
     } else if (ob->network == NK_NET_GRPC) {
         p->h2 = 1;
@@ -1088,7 +1090,7 @@ static int net_supported(int net)
 {
     return net == NK_NET_TCP || net == NK_NET_XHTTP || net == NK_NET_HY2 || net == NK_NET_WS ||
            net == NK_NET_HTTPUPGRADE || net == NK_NET_GRPC || net == NK_NET_DNSTT ||
-           net == NK_NET_WG;
+           net == NK_NET_WG || net == NK_NET_ANYTLS;
 }
 
 nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *err)
@@ -1218,7 +1220,17 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         }
     }
     if (opts->test_only) {
-        if (pick->network == NK_NET_WG) {
+        if (pick->network == NK_NET_ANYTLS) {
+        tls_plan plan;
+        char perr[128] = { 0 };
+        if (tls_plan_make(rt, &plan, perr, sizeof(perr)) != 0 ||
+            !(rt->anytls = nk_anytls_pool_new(pick, &plan.tls, rt->max_conns))) {
+            nk_err_set(err, "%s", perr[0] ? perr : "cannot initialize AnyTLS");
+            nk_runtime_free(rt);
+            return NULL;
+        }
+    }
+    if (pick->network == NK_NET_WG) {
             char werr[256] = { 0 };
             if (nk_wg_validate(pick, werr, sizeof(werr)) != 0) {
                 nk_err_set(err, "%s", werr[0] ? werr : "invalid WireGuard configuration");
@@ -1242,6 +1254,16 @@ nk_runtime *nk_runtime_new(nk_config *cfg, const nk_run_opts *opts, nk_error *er
         nk_err_set(err, "cannot initialize dnstt/noizdns");
         nk_runtime_free(rt);
         return NULL;
+    }
+    if (pick->network == NK_NET_ANYTLS) {
+        tls_plan plan;
+        char perr[128] = { 0 };
+        if (tls_plan_make(rt, &plan, perr, sizeof(perr)) != 0 ||
+            !(rt->anytls = nk_anytls_pool_new(pick, &plan.tls, rt->max_conns))) {
+            nk_err_set(err, "%s", perr[0] ? perr : "cannot initialize AnyTLS");
+            nk_runtime_free(rt);
+            return NULL;
+        }
     }
     if (pick->network == NK_NET_WG) {
         char werr[256] = { 0 };
@@ -1355,7 +1377,7 @@ int nk_runtime_run(nk_runtime *rt)
     char err[256] = {0};
     tls_plan plan;
     uint8_t uuid[16];
-    int need_uuid = !rt->hy2 && !rt->wg && (!rt->dnstt || (rt->ob->uuid && *rt->ob->uuid));
+    int need_uuid = !rt->hy2 && !rt->wg && !rt->anytls && (!rt->dnstt || (rt->ob->uuid && *rt->ob->uuid));
     if ((need_uuid && nk_uuid_parse(rt->ob->uuid, uuid) != 0) ||
         tls_plan_make(rt, &plan, err, sizeof(err)) != 0) {
         NK_LOGE("%s", err[0] ? err : "invalid VLESS UUID");
@@ -1480,6 +1502,8 @@ finish:
         nk_h2mux_stop(rt->h2mux);
     if (rt->smux)
         nk_smux_pool_stop(rt->smux);
+    if (rt->anytls)
+        nk_anytls_pool_stop(rt->anytls);
     if (rt->dnstt)
         nk_dnstt_stop(rt->dnstt);
     if (rt->wg)
@@ -1528,6 +1552,7 @@ void nk_runtime_free(nk_runtime *rt)
 #endif
     nk_h2mux_free(rt->h2mux);
     nk_smux_pool_free(rt->smux);
+    nk_anytls_pool_free(rt->anytls);
     nk_venc_client_free(rt->venc);
     nk_dnstt_free(rt->dnstt);
     nk_wg_free(rt->wg);

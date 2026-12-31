@@ -441,6 +441,153 @@ static void outbound_defaults(nk_outbound *ob)
     }
 }
 
+static int is_anytls_name(const char *proto)
+{
+    return proto && !strcasecmp(proto, "anytls");
+}
+
+static int parse_anytls_duration_s(const nk_json *v)
+{
+    if (!v)
+        return 0;
+    if (v->type == NK_JSON_NUMBER)
+        return (int)v->u.number;
+    if (v->type == NK_JSON_STRING) {
+        const char *s = nk_json_string(v, NULL);
+        if (!s || !*s)
+            return 0;
+        char *end = NULL;
+        long n = strtol(s, &end, 10);
+        if (n <= 0)
+            return 0;
+        if (end && *end == 'm')
+            n *= 60;
+        else if (end && *end == 'h')
+            n *= 3600;
+        return (int)n;
+    }
+    return 0;
+}
+
+static int parse_anytls_json(nk_outbound *ob, nk_arena *a, const nk_json *jo)
+{
+    memset(ob, 0, sizeof(*ob));
+    ob->tag = jstr_dup(a, jo, "tag");
+    if (!ob->tag)
+        ob->tag = nk_arena_strdup(a, "anytls");
+    ob->network = NK_NET_ANYTLS;
+    ob->security = NK_SEC_TLS;
+
+    /* Support both sing-box top-level fields and Xray settings.servers[0] / settings */
+    const nk_json *settings = nk_json_get(jo, "settings");
+    const nk_json *srv = NULL;
+    if (settings && settings->type == NK_JSON_OBJECT) {
+        const nk_json *svs = nk_json_get(settings, "servers");
+        if (!svs)
+            svs = nk_json_get(settings, "vnext");
+        if (svs && svs->type == NK_JSON_ARRAY && svs->u.array.count > 0)
+            srv = nk_json_at(svs, 0);
+        else
+            srv = settings;
+    }
+
+    const char *addr = jstr(jo, "server");
+    if (!addr && srv)
+        addr = jstr(srv, "address");
+    if (!addr && srv)
+        addr = jstr(srv, "server");
+    int port = nk_json_int(nk_json_get(jo, "server_port"), 0);
+    if (port <= 0 && srv)
+        port = nk_json_int(nk_json_get(srv, "port"), 0);
+    const char *pw = jstr(jo, "password");
+    if (!pw && srv)
+        pw = jstr(srv, "password");
+    if (!pw && srv)
+        pw = jstr(srv, "auth");
+    if (!addr || !*addr || nk_has_ctl_or_space(addr) || port < 1 || port > 65535 ||
+        !pw || !*pw || strlen(pw) > 1024)
+        return -1;
+    ob->addr = nk_arena_strdup(a, addr);
+    ob->port = port;
+    ob->auth = nk_arena_strdup(a, pw);
+
+    ob->anytls_idle_timeout_s = parse_anytls_duration_s(nk_json_get(jo, "idle_session_timeout"));
+    if (!ob->anytls_idle_timeout_s && settings)
+        ob->anytls_idle_timeout_s = parse_anytls_duration_s(nk_json_get(settings, "idle_session_timeout"));
+    ob->anytls_min_idle = nk_json_int(nk_json_get(jo, "min_idle_session"), 0);
+    if (!ob->anytls_min_idle && settings)
+        ob->anytls_min_idle = nk_json_int(nk_json_get(settings, "min_idle_session"), 0);
+    ob->anytls_client_meta = jstr_dup(a, jo, "client_metadata");
+    if (!ob->anytls_client_meta && settings)
+        ob->anytls_client_meta = jstr_dup(a, settings, "client_metadata");
+
+    /* sing-box "tls" block */
+    const nk_json *stls = nk_json_get(jo, "tls");
+    if (stls && stls->type == NK_JSON_OBJECT) {
+        if (!nk_json_bool(nk_json_get(stls, "enabled"), 1))
+            ob->security = NK_SEC_NONE;
+        const char *sni = jstr(stls, "server_name");
+        if (!sni)
+            sni = jstr(stls, "serverName");
+        if (sni && *sni && !nk_has_ctl_or_space(sni))
+            ob->sni = nk_arena_strdup(a, sni);
+        ob->alpn = json_join_alpn(a, nk_json_get(stls, "alpn"));
+        ob->allow_insecure = nk_json_bool(nk_json_get(stls, "insecure"), 0) ||
+                             nk_json_bool(nk_json_get(stls, "allowInsecure"), 0);
+        parse_tls_ech(ob, a, stls);
+        const nk_json *r = nk_json_get(stls, "reality");
+        if (r && r->type == NK_JSON_OBJECT && nk_json_bool(nk_json_get(r, "enabled"), 0)) {
+            ob->security = NK_SEC_REALITY;
+            ob->r_pubkey = jstr_dup(a, r, "public_key");
+            ob->r_shortid = jstr_dup(a, r, "short_id");
+        }
+    }
+
+    /* Xray "streamSettings" block */
+    const nk_json *ss = nk_json_get(jo, "streamSettings");
+    if (ss && ss->type == NK_JSON_OBJECT) {
+        const char *sec = jstr(ss, "security");
+        if (sec && !strcasecmp(sec, "none"))
+            ob->security = NK_SEC_NONE;
+        else if (sec && !strcasecmp(sec, "reality"))
+            ob->security = NK_SEC_REALITY;
+        else if (sec && !strcasecmp(sec, "tls"))
+            ob->security = NK_SEC_TLS;
+        const nk_json *ts = nk_json_get(ss, "tlsSettings");
+        if (ts && ts->type == NK_JSON_OBJECT) {
+            const char *sni = jstr(ts, "serverName");
+            if (sni && *sni && !nk_has_ctl_or_space(sni))
+                ob->sni = nk_arena_strdup(a, sni);
+            ob->alpn = json_join_alpn(a, nk_json_get(ts, "alpn"));
+            ob->allow_insecure = nk_json_bool(nk_json_get(ts, "allowInsecure"), 0);
+            parse_tls_ech(ob, a, ts);
+        }
+        const nk_json *rs = nk_json_get(ss, "realitySettings");
+        if (rs && rs->type == NK_JSON_OBJECT) {
+            const char *sni = jstr(rs, "serverName");
+            if (sni && *sni && !nk_has_ctl_or_space(sni))
+                ob->sni = nk_arena_strdup(a, sni);
+            ob->r_pubkey = jstr_dup(a, rs, "publicKey");
+            if (!ob->r_pubkey || !*ob->r_pubkey)
+                ob->r_pubkey = jstr_dup(a, rs, "password");
+            ob->r_shortid = jstr_dup(a, rs, "shortId");
+            ob->alpn = json_join_alpn(a, nk_json_get(rs, "alpn"));
+        }
+        const nk_json *so = nk_json_get(ss, "sockopt");
+        if (so && so->type == NK_JSON_OBJECT) {
+            int mk = nk_json_int(nk_json_get(so, "mark"), 0);
+            if (mk > 0)
+                ob->fwmark = (uint32_t)mk;
+            const char *tcc = jstr(so, "tcpCongestion");
+            if (tcc && nk_tcp_cc_valid(tcc))
+                ob->tcp_cc = nk_arena_strdup(a, tcc);
+            parse_tls_frag_fields(&ob->tcp_frag, so);
+        }
+    }
+    outbound_defaults(ob);
+    return 0;
+}
+
 static int is_hy2(const char *proto)
 {
 #ifdef NK_HY2
@@ -1702,7 +1849,8 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
     char *scheme = u.scheme;
     if (!scheme)
         return -1;
-    if (strcmp(scheme, "vless") && !is_hy2(scheme) && !is_dnstt_name(scheme) && !is_wg_name(scheme)) {
+    if (strcmp(scheme, "vless") && !is_hy2(scheme) && !is_dnstt_name(scheme) &&
+        !is_wg_name(scheme) && !is_anytls_name(scheme)) {
         NK_LOGW("skipping unsupported link scheme %s", scheme);
         return -1;
     }
@@ -1817,6 +1965,24 @@ static int parse_link(nk_arena *a, nk_profile *prof, const char *line, nk_outbou
         char *inner = query_get(a, u.query, "inner");
         if (inner && !strcasecmp(inner, "raw"))
             ob->dnstt_raw = 1;
+        outbound_defaults(ob);
+        goto append;
+    }
+    if (is_anytls_name(scheme)) {
+        ob->network = NK_NET_ANYTLS;
+        ob->security = NK_SEC_TLS;
+        ob->auth = nk_uri_userinfo(a, u.userinfo);
+        ob->sni = query_get(a, u.query, "sni");
+        ob->alpn = query_get(a, u.query, "alpn");
+        ob->fingerprint = query_get(a, u.query, "fp");
+        ob->ech_config = query_get(a, u.query, "ech");
+        const char *insecure = query_get(a, u.query, "insecure");
+        if (insecure && (!strcmp(insecure, "1") || !strcasecmp(insecure, "true")))
+            ob->allow_insecure = 1;
+        if (!ob->addr || !*ob->addr || nk_has_ctl_or_space(ob->addr) ||
+            ob->port < 1 || ob->port > 65535 || !ob->auth || !*ob->auth ||
+            (ob->sni && nk_has_ctl_or_space(ob->sni)))
+            return -1;
         outbound_defaults(ob);
         goto append;
     }
@@ -2095,7 +2261,7 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
         if (!proto)
             proto = jstr(ob, "type");
         if (proto && (!strcmp(proto, "vless") || is_hy2(proto) || is_dnstt_name(proto) ||
-                      is_wg_name(proto)))
+                      is_wg_name(proto) || is_anytls_name(proto)))
             count++;
     }
     for (size_t i = 0; eps && i < eps->u.array.count; i++) {
@@ -2122,6 +2288,11 @@ static void profile_from_json(nk_config *cfg, nk_profile *p, const nk_json *o)
         }
         if (is_dnstt_name(proto)) {
             if (!parse_dnstt_json(&p->outbounds[p->nout], a, ob, !strcasecmp(proto, "noizdns")))
+                p->nout++;
+            continue;
+        }
+        if (is_anytls_name(proto)) {
+            if (!parse_anytls_json(&p->outbounds[p->nout], a, ob))
                 p->nout++;
             continue;
         }

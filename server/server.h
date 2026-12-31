@@ -19,7 +19,8 @@
 
 enum {
     NK_SRV_PROTO_VLESS = 0,
-    NK_SRV_PROTO_HY2 = 1
+    NK_SRV_PROTO_HY2 = 1,
+    NK_SRV_PROTO_ANYTLS = 2
 };
 
 typedef struct {
@@ -137,6 +138,9 @@ typedef struct {
 
     /* VLESS Encryption (mlkem768x25519plus) */
     char *vless_decryption;
+
+    /* AnyTLS settings */
+    char *anytls_padding;
 
     /* Runtime state (initialized on server start) */
     int listen_fd;
@@ -340,6 +344,8 @@ void nk_srv_xhttp_handle_mux_req(nk_srv_cfg *cfg, nk_srv_inbound *inb,
 
 void nk_srv_handle_stream(nk_srv_cfg *cfg, nk_srv_inbound *inb,
                           nk_srv_stream *s, volatile int *stop);
+void nk_srv_anytls_serve(nk_srv_cfg *cfg, nk_srv_inbound *inb, nk_srv_stream *s,
+                         volatile int *stop);
 
 /* ------------------------------------------------------------------ */
 /* VLESS protocol & relay (server_vless.c)                             */

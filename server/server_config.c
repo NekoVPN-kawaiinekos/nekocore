@@ -234,9 +234,12 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
     inb->listen_fd = -1;
 
     const char *proto = jstr(ji, "protocol");
+    if (!proto)
+        proto = jstr(ji, "type");
     const char *tag = jstr(ji, "tag");
     int is_vless = proto && !strcasecmp(proto, "vless");
     int is_hy2 = proto && (!strcasecmp(proto, "hysteria") || !strcasecmp(proto, "hysteria2"));
+    int is_anytls = proto && !strcasecmp(proto, "anytls");
 #ifndef NK_HY2
     if (is_hy2) {
         NK_LOGW("skipping inbound '%s' (protocol=%s; rebuild with QUIC=1 for Hysteria 2)",
@@ -244,19 +247,24 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
         return 1;
     }
 #endif
-    if (!is_vless && !is_hy2) {
+    if (!is_vless && !is_hy2 && !is_anytls) {
         if (proto && strcasecmp(proto, "dokodemo-door") != 0 && strcasecmp(proto, "api") != 0)
             NK_LOGW("skipping unsupported inbound '%s' (protocol=%s)", tag ? tag : "-", proto);
         return 1;
     }
 
-    inb->protocol = is_hy2 ? NK_SRV_PROTO_HY2 : NK_SRV_PROTO_VLESS;
+    inb->protocol = is_hy2 ? NK_SRV_PROTO_HY2
+                  : is_anytls ? NK_SRV_PROTO_ANYTLS
+                              : NK_SRV_PROTO_VLESS;
     inb->tag = tag && *tag ? nk_arena_strdup(a, tag)
-                           : nk_arena_strdup(a, is_hy2 ? "hy2-in" : "vless-in");
+                           : nk_arena_strdup(a, is_hy2 ? "hy2-in"
+                                                       : (is_anytls ? "anytls-in" : "vless-in"));
     inb->listen = jstr_dup(a, ji, "listen");
     if (!inb->listen)
         inb->listen = nk_arena_strdup(a, "0.0.0.0");
     inb->port = nk_json_int(nk_json_get(ji, "port"), 0);
+    if (inb->port <= 0)
+        inb->port = nk_json_int(nk_json_get(ji, "listen_port"), 0);
     if (inb->port <= 0 || inb->port > 65535) {
         nk_err_set(err, "inbound '%s': invalid port %d", inb->tag, inb->port);
         return -1;
@@ -409,22 +417,105 @@ static int parse_inbound(nk_arena *a, const nk_json *ji, nk_srv_inbound *inb, nk
         return 0;
     }
 
-    const nk_json *clients = nk_json_get(settings, "clients");
-    if (clients && clients->type == NK_JSON_ARRAY) {
-        for (size_t i = 0; i < clients->u.array.count; i++) {
-            const nk_json *jc = nk_json_at(clients, i);
-            const char *id = jstr(jc, "id");
-            uint8_t uuid[16];
-            if (!id || nk_uuid_parse(id, uuid) != 0) {
-                nk_err_set(err, "inbound '%s': invalid client uuid #%zu", inb->tag, i);
+    if (is_anytls) {
+        const nk_json *lists[3] = { nk_json_get(settings, "users"),
+                                    nk_json_get(settings, "clients"),
+                                    nk_json_get(ji, "users") };
+        for (int li = 0; li < 3; li++) {
+            const nk_json *cl = lists[li];
+            if (!cl || cl->type != NK_JSON_ARRAY)
+                continue;
+            for (size_t i = 0; i < cl->u.array.count; i++) {
+                const nk_json *jc = nk_json_at(cl, i);
+                const char *pw = jstr(jc, "password");
+                if (!pw || !*pw)
+                    pw = jstr(jc, "auth");
+                if (!pw || !*pw)
+                    continue;
+                const char *email = jstr(jc, "name");
+                if (!email || !*email)
+                    email = jstr(jc, "email");
+                if (nk_srv_inbound_add_auth_client(inb, pw, email) != 0) {
+                    nk_err_set(err, "out of memory");
+                    nk_srv_inbound_free_clients(inb);
+                    return -1;
+                }
+            }
+        }
+        const nk_json *ps = nk_json_get(settings, "padding_scheme");
+        if (!ps)
+            ps = nk_json_get(settings, "paddingScheme");
+        if (!ps)
+            ps = nk_json_get(ji, "padding_scheme");
+        if (ps && ps->type == NK_JSON_STRING) {
+            size_t l = 0;
+            const char *s = nk_json_string(ps, &l);
+            if (s && l > 0)
+                inb->anytls_padding = nk_arena_strndup(a, s, l);
+        } else if (ps && ps->type == NK_JSON_ARRAY && ps->u.array.count > 0) {
+            size_t tot = 0;
+            for (size_t i = 0; i < ps->u.array.count; i++) {
+                size_t l = 0;
+                if (nk_json_string(nk_json_at(ps, i), &l))
+                    tot += l + 1;
+            }
+            char *joined = (char *)nk_arena_alloc(a, tot + 1);
+            if (joined) {
+                size_t o = 0;
+                for (size_t i = 0; i < ps->u.array.count; i++) {
+                    size_t l = 0;
+                    const char *s = nk_json_string(nk_json_at(ps, i), &l);
+                    if (s) {
+                        if (o > 0)
+                            joined[o++] = '\n';
+                        memcpy(joined + o, s, l);
+                        o += l;
+                    }
+                }
+                joined[o] = '\0';
+                inb->anytls_padding = joined;
+            }
+        }
+        /* Support sing-box top-level "tls" object as well as Xray "streamSettings". */
+        const nk_json *stls = nk_json_get(ji, "tls");
+        if (stls && stls->type == NK_JSON_OBJECT && !nk_json_get(ji, "streamSettings")) {
+            inb->network = NK_NET_TCP;
+            inb->security = NK_SEC_TLS;
+            inb->cert_file = jstr_dup(a, stls, "certificate_path");
+            if (!inb->cert_file)
+                inb->cert_file = jstr_dup(a, stls, "certificateFile");
+            inb->key_file = jstr_dup(a, stls, "key_path");
+            if (!inb->key_file)
+                inb->key_file = jstr_dup(a, stls, "keyFile");
+            if (!inb->cert_file || !inb->key_file) {
+                nk_err_set(err, "inbound '%s': anytls tls requires certificate_path and key_path",
+                           inb->tag);
                 nk_srv_inbound_free_clients(inb);
                 return -1;
             }
-            const char *email = jstr(jc, "email");
-            if (nk_srv_inbound_add_client(inb, uuid, email) != 0) {
-                nk_err_set(err, "out of memory");
-                nk_srv_inbound_free_clients(inb);
-                return -1;
+            const char *ek = jstr(stls, "echServerKeys");
+            if (ek && *ek)
+                inb->ech_keys = nk_arena_strdup(a, ek);
+            return 0;
+        }
+    } else {
+        const nk_json *clients = nk_json_get(settings, "clients");
+        if (clients && clients->type == NK_JSON_ARRAY) {
+            for (size_t i = 0; i < clients->u.array.count; i++) {
+                const nk_json *jc = nk_json_at(clients, i);
+                const char *id = jstr(jc, "id");
+                uint8_t uuid[16];
+                if (!id || nk_uuid_parse(id, uuid) != 0) {
+                    nk_err_set(err, "inbound '%s': invalid client uuid #%zu", inb->tag, i);
+                    nk_srv_inbound_free_clients(inb);
+                    return -1;
+                }
+                const char *email = jstr(jc, "email");
+                if (nk_srv_inbound_add_client(inb, uuid, email) != 0) {
+                    nk_err_set(err, "out of memory");
+                    nk_srv_inbound_free_clients(inb);
+                    return -1;
+                }
             }
         }
     }

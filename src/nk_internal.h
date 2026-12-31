@@ -170,6 +170,9 @@ typedef struct nk_smux_pool nk_smux_pool;
 typedef struct nk_venc_client nk_venc_client;
 typedef struct nk_venc_server nk_venc_server;
 typedef struct nk_venc_conn nk_venc_conn;
+typedef struct nk_anytls_session nk_anytls_session;
+typedef struct nk_anytls_stream nk_anytls_stream;
+typedef struct nk_anytls_pool nk_anytls_pool;
 
 typedef struct {
     int enabled;
@@ -210,6 +213,7 @@ typedef struct {
     nk_wg *wg;
     nk_smux_pool *smux;
     nk_venc_client *venc;
+    nk_anytls_pool *anytls;
 } nk_tls_cfg;
 
 nk_tls *nk_tls_connect(int fd, const nk_tls_cfg *cfg, char *err, size_t errlen);
@@ -352,7 +356,8 @@ enum {
     NK_NET_HTTPUPGRADE,
     NK_NET_GRPC,
     NK_NET_DNSTT,
-    NK_NET_WG
+    NK_NET_WG,
+    NK_NET_ANYTLS
 };
 
 typedef struct {
@@ -538,6 +543,11 @@ struct nk_outbound {
     uint8_t wg_reserved[3];
     int wg_has_reserved;
     nk_awg_opts awg;
+
+    /* anytls */
+    int anytls_idle_timeout_s;
+    int anytls_min_idle;
+    char *anytls_client_meta;
 };
 
 enum {
@@ -1203,6 +1213,101 @@ int nk_ech_resolve(const char *spec, const char *sni, const char *ca_file, int v
 void nk_ech_cache_update(const char *spec, const char *sni,
                          const uint8_t *retry_list, size_t retry_len);
 void nk_ech_cache_clear(void);
+
+/* ---------- AnyTLS v2 + UoT v2 (anytls.c) ---------- */
+
+#define NK_ANYTLS_CMD_WASTE          0
+#define NK_ANYTLS_CMD_SYN            1
+#define NK_ANYTLS_CMD_PSH            2
+#define NK_ANYTLS_CMD_FIN            3
+#define NK_ANYTLS_CMD_SETTINGS       4
+#define NK_ANYTLS_CMD_ALERT          5
+#define NK_ANYTLS_CMD_UPDATE_PADDING 6
+#define NK_ANYTLS_CMD_SYNACK         7
+#define NK_ANYTLS_CMD_HEART_REQ      8
+#define NK_ANYTLS_CMD_HEART_RESP     9
+#define NK_ANYTLS_CMD_SERVER_SETTINGS 10
+
+#define NK_UOT_MAGIC_V2 "sp.v2.udp-over-tcp.arpa"
+#define NK_UOT_MAGIC_V1 "sp.udp-over-tcp.arpa"
+
+#define NK_ANYTLS_PAD_MAX_PKTS  32
+#define NK_ANYTLS_PAD_MAX_ITEMS 16
+
+typedef struct {
+    int is_check;
+    uint32_t min;
+    uint32_t max;
+} nk_anytls_pad_item;
+
+typedef struct {
+    nk_anytls_pad_item items[NK_ANYTLS_PAD_MAX_ITEMS];
+    size_t count;
+} nk_anytls_pad_rule;
+
+typedef struct {
+    int stop;
+    nk_anytls_pad_rule rules[NK_ANYTLS_PAD_MAX_PKTS];
+    char raw[2048];
+    size_t raw_len;
+    char md5_hex[33];
+} nk_anytls_padding;
+
+typedef struct {
+    void *ctx;
+    ssize_t (*read)(void *ctx, void *buf, size_t len);
+    int (*write_all)(void *ctx, const void *buf, size_t len);
+    void (*shutdown)(void *ctx);
+    void (*close)(void *ctx);
+} nk_anytls_io;
+
+typedef void (*nk_anytls_padding_cb)(void *user, const char *scheme, size_t len);
+
+typedef struct {
+    int is_server;
+    uint8_t pw_hash[32];
+    const nk_anytls_padding *padding;
+    const char *client_meta;
+    nk_anytls_padding_cb on_padding_update;
+    void *cb_user;
+} nk_anytls_sess_cfg;
+
+void nk_md5(const void *data, size_t len, uint8_t out[16]);
+void nk_md5_hex(const void *data, size_t len, char out[33]);
+void nk_anytls_padding_default(nk_anytls_padding *p);
+int nk_anytls_padding_parse(nk_anytls_padding *p, const char *scheme, size_t len);
+
+size_t nk_anytls_encode_socksaddr(uint8_t *out, size_t cap, const char *host, int port);
+int nk_anytls_read_socksaddr(nk_anytls_stream *st, char host[256], int *port);
+size_t nk_uot_encode_addr(uint8_t *out, size_t cap, const char *host, int port);
+int nk_uot_read_addr(nk_anytls_stream *st, char host[256], int *port);
+size_t nk_uot_encode_req(uint8_t *out, size_t cap, int is_connect, const char *host, int port);
+int nk_uot_read_req(nk_anytls_stream *st, int *is_connect, char host[256], int *port);
+
+nk_anytls_session *nk_anytls_session_new(nk_anytls_io io, const nk_anytls_sess_cfg *cfg);
+int nk_anytls_session_dead(nk_anytls_session *s);
+uint32_t nk_anytls_session_active(nk_anytls_session *s);
+int nk_anytls_session_peer_version(nk_anytls_session *s);
+void nk_anytls_session_wait_close(nk_anytls_session *s);
+void nk_anytls_session_close(nk_anytls_session *s);
+
+nk_anytls_stream *nk_anytls_session_open(nk_anytls_session *s, char *err, size_t errlen);
+nk_anytls_stream *nk_anytls_session_accept(nk_anytls_session *s, int timeout_ms);
+int nk_anytls_stream_send_synack(nk_anytls_stream *st, const char *err_msg);
+int nk_anytls_stream_wait_synack(nk_anytls_stream *st, char *err, size_t errlen);
+ssize_t nk_anytls_stream_read(nk_anytls_stream *st, void *buf, size_t len);
+int nk_anytls_stream_write(nk_anytls_stream *st, const void *data, size_t len,
+                           char *err, size_t errlen);
+void nk_anytls_stream_abort(nk_anytls_stream *st);
+void nk_anytls_stream_close(nk_anytls_stream *st);
+uint32_t nk_anytls_stream_id(const nk_anytls_stream *st);
+
+nk_anytls_pool *nk_anytls_pool_new(const nk_outbound *ob, const nk_tls_cfg *tls, int max_conns);
+nk_anytls_stream *nk_anytls_pool_open(nk_anytls_pool *p, const char *host, int port, int is_udp,
+                                      char *err, size_t errlen);
+int nk_anytls_stream_begin_down(nk_anytls_stream *st, char *err, size_t errlen);
+void nk_anytls_pool_stop(nk_anytls_pool *p);
+void nk_anytls_pool_free(nk_anytls_pool *p);
 
 #ifdef MSG_NOSIGNAL
 #define NK_MSG_NOSIGNAL MSG_NOSIGNAL
