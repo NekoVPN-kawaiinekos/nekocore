@@ -1473,8 +1473,10 @@ nk_h2mux *nk_h2mux_new_custom(const nk_outbound *ob, const nk_tls_cfg *tls, int 
 #endif
     }
     const char *opt = getenv("NEKOCORE_H2_LOOP");
-    if (!dial && m->o.mode == NK_MODE_STREAM_ONE && opt && !strcmp(opt, "1") && max_conns > 0 &&
-        max_conns <= 65536 && pipe(m->notify) == 0) {
+    /* The socket pump handles raw VLESS frames. Encrypted streams must use nk_link
+     * for both listener and TUN connections. */
+    if (!dial && !m->tls.venc && m->o.mode == NK_MODE_STREAM_ONE && opt && !strcmp(opt, "1") &&
+        max_conns > 0 && max_conns <= 65536 && pipe(m->notify) == 0) {
         m->pump_cap = (unsigned)max_conns + 64; /* listener and TUN streams */
         m->pollset = calloc(m->pump_cap + 1, sizeof(*m->pollset));
         pthread_attr_t attr;

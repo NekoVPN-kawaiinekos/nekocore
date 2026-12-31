@@ -143,8 +143,22 @@ int nk_write_all(int fd, const void *buf, size_t len);
 int nk_fd_write_all(int fd, const void *buf, size_t len);
 int nk_read_full(int fd, void *buf, size_t len);
 
+/* Optional shared proxy payload counters. Each aligned word is atomic even
+ * on ARMv7. Readers compute unsigned deltas modulo 2^32 between samples. */
+typedef struct {
+    uint32_t ready, down, up;
+} nk_traffic;
+
+static inline void nk_count(nk_traffic *t, int down, size_t bytes)
+{
+    if (t)
+        __atomic_fetch_add(down ? &t->down : &t->up, (uint32_t)bytes, __ATOMIC_RELAXED);
+}
+
+void nk_runtime_set_traffic(nk_runtime *rt, nk_traffic *traffic);
+
 typedef struct nk_evloop nk_evloop;
-nk_evloop *nk_evloop_new(int limit, void (*done)(void *), void *arg);
+nk_evloop *nk_evloop_new(int limit, void (*done)(void *), void *arg, nk_traffic *traffic);
 /* On success the loop owns both descriptors and calls done once on close. */
 int nk_evloop_submit(nk_evloop *loop, int client, int remote);
 void nk_evloop_free(nk_evloop *loop);
@@ -1012,8 +1026,8 @@ typedef enum {
 
 int nk_udp_relay(nk_udp_kind kind, int tcp_fd, int udp_fd, const char *fixed_host,
                  int fixed_port, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-                 const nk_router *router, const char *in_tag, volatile int *stop, char *err,
-                 size_t errlen);
+                 const nk_router *router, const char *in_tag, volatile int *stop, nk_traffic *traffic,
+                 char *err, size_t errlen);
 
 /* ---------- crypto primitives (crypto.c) ---------- */
 

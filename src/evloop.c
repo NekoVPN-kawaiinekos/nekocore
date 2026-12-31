@@ -26,6 +26,7 @@ typedef struct {
 } endpoint;
 
 struct nk_evloop {
+    nk_traffic *traffic;
     int queue[2], pipefd[2], epfd;
     unsigned count;
     endpoint *ends;
@@ -139,6 +140,10 @@ static int pump(nk_evloop *loop, endpoint *src, int dest)
             }
         }
     }
+    /* Each pair stores the client first. Count input once, including splice,
+     * before any pending bytes are retried. */
+    if (n > 0)
+        nk_count(loop->traffic, (src - loop->ends) & 1, (size_t)n);
     if (n < 0 && !retryable())
         return -1;
     if (!n) {
@@ -278,7 +283,7 @@ static void *run(void *arg)
     return NULL;
 }
 
-nk_evloop *nk_evloop_new(int limit, void (*done)(void *), void *arg)
+nk_evloop *nk_evloop_new(int limit, void (*done)(void *), void *arg, nk_traffic *traffic)
 {
     if (limit < 1 || limit > 65536)
         return NULL;
@@ -286,6 +291,7 @@ nk_evloop *nk_evloop_new(int limit, void (*done)(void *), void *arg)
     if (!loop)
         return NULL;
     loop->count = (unsigned)limit * 2;
+    loop->traffic = traffic;
     loop->done = done;
     loop->arg = arg;
     loop->epfd = loop->pipefd[0] = -1;

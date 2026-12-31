@@ -64,6 +64,7 @@ struct nk_runtime {
     pthread_cond_t drained;
     struct conn_job *jobs;
     nk_evloop *loop;
+    nk_traffic *traffic;
     int active;
     int stop_pipe[2];
 };
@@ -204,6 +205,7 @@ typedef struct {
     int fd;
     nk_link *xh;
     pthread_t down;
+    nk_traffic *traffic;
     int down_started;
     int stop;
 } relay_ctx;
@@ -228,6 +230,7 @@ static void *download_main(void *arg)
                 break;
             if (write_all_tcp(c->fd, buf, (size_t)n) < 0)
                 break;
+            nk_count(c->traffic, 1, (size_t)n);
         }
     }
     nk_set_stopped(&c->stop);
@@ -263,6 +266,7 @@ static void tunnel(conn_job *j, int fd, const char *host, int port,
             close(remote);
             return;
         }
+        nk_count(rt->traffic, 0, initial_len);
         j->relay = remote;
         return;
     }
@@ -276,6 +280,7 @@ static void tunnel(conn_job *j, int fd, const char *host, int port,
     memset(&ctx, 0, sizeof(ctx));
     ctx.fd = fd;
     ctx.xh = xh;
+    ctx.traffic = rt->traffic;
 
     int post = nk_link_packet_size(xh);
     unsigned char *buf = (unsigned char *)malloc((size_t)post + 320);
@@ -318,6 +323,7 @@ static void tunnel(conn_job *j, int fd, const char *host, int port,
             break;
         }
         first = 0;
+        nk_count(rt->traffic, 0, n);
         ioff += n;
     }
     while (!nk_is_stopped(&ctx.stop)) {
@@ -346,6 +352,7 @@ static void tunnel(conn_job *j, int fd, const char *host, int port,
                 NK_LOGW("upload: %s", err);
             break;
         }
+        nk_count(rt->traffic, 0, got);
     }
     nk_set_stopped(&ctx.stop);
     shutdown(fd, SHUT_RDWR);
@@ -379,6 +386,7 @@ static void tunnel_direct(conn_job *j, int fd, const char *host, int port,
             return;
         }
     }
+    nk_count(rt->traffic, 0, initial_len);
     if (j->use_loop && !rt->direct_frag.enabled) {
         j->relay = remote;
         return;
@@ -430,6 +438,8 @@ static void tunnel_direct(conn_job *j, int fd, const char *host, int port,
             } else if (write_all_tcp(remote, buf, (size_t)n) < 0) {
                 break;
             }
+            if (n > 0)
+                nk_count(rt->traffic, 0, (size_t)n);
         }
         if (ri >= 0 && (pf[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = recv(remote, buf, 16384, 0);
@@ -439,6 +449,8 @@ static void tunnel_direct(conn_job *j, int fd, const char *host, int port,
             } else if (write_all_tcp(fd, buf, (size_t)n) < 0) {
                 break;
             }
+            if (n > 0)
+                nk_count(rt->traffic, 1, (size_t)n);
         }
     }
     free(buf);
@@ -527,7 +539,7 @@ static void handle_socks(conn_job *j, int fd, const char *in_tag, const char *us
             return;
         NK_LOGI("udp associate");
         if (nk_udp_relay(NK_UDP_SOCKS, fd, -1, NULL, 0, rt->ob, &plan.tls, plan.h2,
-                         rt->router, in_tag, &rt->stop, err, sizeof(err)) != 0)
+                         rt->router, in_tag, &rt->stop, rt->traffic, err, sizeof(err)) != 0)
             NK_LOGW("udp: %s", err);
         return;
     }
@@ -1005,7 +1017,7 @@ static void *dns_udp_main(void *arg)
         return NULL;
     }
     nk_udp_relay(NK_UDP_DNS, -1, l->udp_fd, l->in.dest_host, l->in.dest_port, rt->ob,
-                 &plan.tls, plan.h2, rt->router, l->in.tag, &rt->stop, err, sizeof(err));
+                 &plan.tls, plan.h2, rt->router, l->in.tag, &rt->stop, rt->traffic, err, sizeof(err));
     return NULL;
 }
 
@@ -1359,6 +1371,13 @@ static void relay_done(void *arg)
     pthread_mutex_unlock(&rt->lock);
 }
 
+void nk_runtime_set_traffic(nk_runtime *rt, nk_traffic *traffic)
+{
+    rt->traffic = traffic;
+    traffic->down = traffic->up = 0;
+    __atomic_store_n(&traffic->ready, 1, __ATOMIC_RELEASE);
+}
+
 int nk_runtime_run(nk_runtime *rt)
 {
     if (!rt)
@@ -1391,7 +1410,7 @@ int nk_runtime_run(nk_runtime *rt)
     int run_tun_fd = rt->tun_fd;
     int owned_tun_fd = -1, vnet = 0;
     if (rt->hy2 || rt->wg || (!rt->venc && nk_h2mux_has_pump(rt->h2mux)) || nk_router_has_rules(rt->router))
-        rt->loop = nk_evloop_new(rt->max_conns, relay_done, rt);
+        rt->loop = nk_evloop_new(rt->max_conns, relay_done, rt, rt->traffic);
     size_t opened = 0;
     for (size_t i = 0; i < rt->ninbounds; i++) {
         nk_listener *l = &ls[opened++];

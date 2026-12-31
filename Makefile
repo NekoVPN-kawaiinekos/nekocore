@@ -206,6 +206,9 @@ endif
 .PHONY: integration
 integration: $(BIN)
 	python3 tests/tun_integration.py $(BIN)
+ifeq ($(shell uname -s),Linux)
+	python3 -B tests/traffic_integration.py $(BIN)
+endif
 
 .PHONY: dns-cache-test
 dns-cache-test: $(OUT)/dns_cache

@@ -535,6 +535,21 @@ static void test_stop_joins_readers(void)
     pthread_mutex_destroy(&d.lock);
 }
 
+static void test_encrypted_stream_uses_link(void)
+{
+    nk_outbound ob = { .addr = "example.com", .port = 443, .xp_mode = "stream-one" };
+    nk_tls_cfg tls = { 0 };
+    REQUIRE(setenv("NEKOCORE_H2_LOOP", "1", 1) == 0);
+    nk_h2mux *m = nk_h2mux_new(&ob, &tls, 16);
+    REQUIRE(m && nk_h2mux_has_pump(m));
+    nk_h2mux_free(m);
+    /* Construction only checks whether a VLESS encryption context is present. */
+    tls.venc = (nk_venc_client *)&ob;
+    m = nk_h2mux_new(&ob, &tls, 16);
+    REQUIRE(m && !nk_h2mux_has_pump(m));
+    nk_h2mux_free(m);
+}
+
 int main(void)
 {
     alarm(15);
@@ -544,6 +559,7 @@ int main(void)
     test_split_upload_response();
     test_download_recovery();
     test_stop_joins_readers();
+    test_encrypted_stream_uses_link();
     puts("test_h2mux ok");
     return 0;
 }

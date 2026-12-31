@@ -496,9 +496,12 @@ static int parse_anytls_json(nk_outbound *ob, nk_arena *a, const nk_json *jo)
         addr = jstr(srv, "address");
     if (!addr && srv)
         addr = jstr(srv, "server");
-    int port = nk_json_int(nk_json_get(jo, "server_port"), 0);
-    if (port <= 0 && srv)
-        port = nk_json_int(nk_json_get(srv, "port"), 0);
+    const nk_json *specified = nk_json_get(jo, "server_port");
+    if (!specified && srv)
+        specified = nk_json_get(srv, "port");
+    int port = specified ? nk_json_int(specified, 0) : 443;
+    if (specified && specified->type == NK_JSON_NUMBER && specified->u.number != port)
+        return -1;
     const char *pw = jstr(jo, "password");
     if (!pw && srv)
         pw = jstr(srv, "password");

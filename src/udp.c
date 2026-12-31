@@ -39,6 +39,7 @@ typedef struct {
 
 struct udp_ctx {
     nk_udp_kind kind;
+    nk_traffic *traffic;
     int tcp_fd;
     int udp_fd;
     char fixed_host[256];
@@ -60,7 +61,8 @@ static void send_reply(udp_sess *s, const uint8_t *data, size_t len)
     if (len > UDP_ASSEMBLY)
         return;
     if (c->kind == NK_UDP_DNS) {
-        sendto(c->udp_fd, data, len, 0, (struct sockaddr *)&s->client, s->clientlen);
+        if (sendto(c->udp_fd, data, len, 0, (struct sockaddr *)&s->client, s->clientlen) >= 0)
+            nk_count(c->traffic, 1, len);
         return;
     }
     uint8_t out[UDP_ASSEMBLY + 300];
@@ -91,7 +93,8 @@ static void send_reply(udp_sess *s, const uint8_t *data, size_t len)
     out[o++] = (uint8_t)s->port;
     memcpy(out + o, data, len);
     o += len;
-    sendto(c->udp_fd, out, o, 0, (struct sockaddr *)&s->client, s->clientlen);
+    if (sendto(c->udp_fd, out, o, 0, (struct sockaddr *)&s->client, s->clientlen) >= 0)
+        nk_count(c->traffic, 1, len);
 }
 
 static void *udp_down_main(void *arg)
@@ -489,13 +492,17 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
                 continue;
             if (direct) {
                 ssize_t wn = send(s->direct_fd, data, dlen, NK_MSG_NOSIGNAL);
-                if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                if (wn >= 0)
+                    nk_count(c->traffic, 0, (size_t)wn);
+                else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                     sess_stop(s);
             } else {
                 if (nk_link_post_udp(s->xh, c->ubuf, s->hdr, s->sent_header ? 0 : s->hlen, data, dlen))
                     sess_stop(s);
-                else
+                else {
+                    nk_count(c->traffic, 0, dlen);
                     s->sent_header = 1;
+                }
             }
         }
     }
@@ -511,14 +518,15 @@ static int loop(udp_ctx *c, char *err, size_t errlen)
 
 int nk_udp_relay(nk_udp_kind kind, int tcp_fd, int udp_fd, const char *fixed_host,
                  int fixed_port, const nk_outbound *ob, const nk_tls_cfg *tls, int h2,
-                 const nk_router *router, const char *in_tag, volatile int *stop, char *err,
-                 size_t errlen)
+                 const nk_router *router, const char *in_tag, volatile int *stop, nk_traffic *traffic,
+                 char *err, size_t errlen)
 {
     udp_ctx c;
     memset(&c, 0, sizeof(c));
     for (int i = 0; i < UDP_MAX_SESS; i++)
         c.sess[i].direct_fd = -1;
     c.kind = kind;
+    c.traffic = traffic;
     c.tcp_fd = tcp_fd;
     c.udp_fd = udp_fd;
     c.ob = ob;

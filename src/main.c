@@ -18,6 +18,8 @@
 #include <linux/if_tun.h>
 #include <sys/ioctl.h>
 #include <sys/un.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #endif
 
 static nk_runtime *g_rt;
@@ -43,6 +45,9 @@ static void usage(FILE *out)
             "                [--http1] [--tls-fragment] [--tls-record-fragment] [--no-pq]\n"
             "                [--tcp-window-clamp N] [--tcp-cc <algo>] [--quic-cc <algo>]\n"
             "                [--ech <b64|auto|domain[+https://...]>] [--smux] [--smux-padding] [--gid N]\n"
+#ifdef __linux__
+            "                [--traffic-fd N] (shared proxy payload counters)\n"
+#endif
             "                [--tun <ifname>] [--mtu N] [--mark N] [--tun-fd N] [-v|-q]\n"
             "  nekocore run  --tun-socket <abstract-name>  (Android service)\n"
             "  nekocore probe <loopback-port>|--https  (Android latency check, profile on stdin)\n"
@@ -342,6 +347,9 @@ static int cmd_run(int argc, char **argv)
     int smux_padding = 0;
     int test_only = 0;
     int gid = 0;
+#ifdef __linux__
+    int traffic_fd = -1;
+#endif
     int tun_fd = -1;
     int tun_mtu = 0;
     uint32_t fwmark = 0;
@@ -412,6 +420,14 @@ static int cmd_run(int argc, char **argv)
             ech = argv[++i];
         else if (!strcmp(argv[i], "-test") || !strcmp(argv[i], "--test"))
             test_only = 1;
+#ifdef __linux__
+        else if (!strcmp(argv[i], "--traffic-fd") && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 3, INT32_MAX, &traffic_fd) != 0) {
+                fprintf(stderr, "nekocore: invalid --traffic-fd\n");
+                return 1;
+            }
+        }
+#endif
         else if (!strcmp(argv[i], "--gid") && i + 1 < argc) {
             if (parse_int_arg(argv[++i], 1, INT32_MAX, &gid) != 0) {
                 fprintf(stderr, "nekocore: invalid --gid\n");
@@ -460,6 +476,17 @@ static int cmd_run(int argc, char **argv)
         usage(stderr);
         return 1;
     }
+#ifdef __linux__
+    /* Validate inherited descriptors before the runtime opens its own pipes. */
+    if (traffic_fd >= 0) {
+        struct stat st;
+        if (traffic_fd == tun_fd || fstat(traffic_fd, &st) || !S_ISREG(st.st_mode) ||
+            st.st_size != sizeof(nk_traffic)) {
+            fprintf(stderr, "nekocore: --traffic-fd requires a separate 12-byte file\n");
+            return 1;
+        }
+    }
+#endif
     if (!ca) {
         const char *env_ca = getenv("SSL_CERT_FILE");
         if (env_ca && *env_ca)
@@ -543,10 +570,25 @@ static int cmd_run(int argc, char **argv)
     if (!tun_socket)
         sigaction(SIGTERM, &sa, NULL);
 
+#ifdef __linux__
+    nk_traffic *traffic = MAP_FAILED;
+    if (traffic_fd >= 0) {
+        traffic = mmap(NULL, sizeof(*traffic), PROT_READ | PROT_WRITE, MAP_SHARED, traffic_fd, 0);
+        close(traffic_fd);
+        if (traffic != MAP_FAILED)
+            nk_runtime_set_traffic(rt, traffic);
+        else
+            NK_LOGW("proxy counters unavailable");
+    }
+#endif
     __atomic_store_n(&g_rt, rt, __ATOMIC_RELEASE);
     int rc = nk_runtime_run(rt);
     __atomic_store_n(&g_rt, NULL, __ATOMIC_RELEASE);
     nk_runtime_free(rt);
+#ifdef __linux__
+    if (traffic != MAP_FAILED)
+        munmap(traffic, sizeof(*traffic));
+#endif
     nk_config_free(cfg);
     if (owned_tun_fd >= 0)
         close(owned_tun_fd);

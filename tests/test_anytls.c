@@ -240,6 +240,22 @@ static void test_config_and_uri_anytls(void)
     CHECK(strcmp(ob->auth, "p@ss") == 0 && ob->anytls_idle_timeout_s == 45 && ob->anytls_min_idle == 2);
     CHECK(strcmp(ob->sni, "a.test") == 0 && strcmp(ob->ech_config, "a.test") == 0);
     nk_config_free(c);
+
+    const char *defaults[] = {
+        "{\"outbounds\":[{\"type\":\"anytls\",\"server\":\"localhost\",\"password\":\"pw\"}]}",
+        "{\"outbounds\":[{\"protocol\":\"anytls\",\"settings\":{\"servers\":["
+        "{\"address\":\"localhost\",\"password\":\"pw\"}]}}]}"
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        c = nk_config_load_string(defaults[i], strlen(defaults[i]), &err);
+        CHECK(c && c->nprofiles && c->profiles[0].nout && c->profiles[0].outbounds[0].port == 443);
+        nk_config_free(c);
+    }
+    const char *invalid = "{\"outbounds\":[{\"type\":\"anytls\",\"server\":\"localhost\","
+                          "\"server_port\":0,\"password\":\"pw\"}]}";
+    c = nk_config_load_string(invalid, strlen(invalid), &err);
+    CHECK(!c || !c->nprofiles || !c->profiles[0].nout);
+    nk_config_free(c);
 }
 
 int main(void)
